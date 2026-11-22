@@ -130,41 +130,14 @@ private struct ReaderThemeSwatch: View {
     var image: UIImage? = nil
     /// 右下角小图标（「自定义」色块用来提示可以编辑）。
     var badge: String? = nil
+    /// 长按菜单：只挂在色块本身上，预览就是这块圆角色块，不再带出整块白底（之前长按会看到白边）。
+    var menu: AnyView? = nil
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             VStack(spacing: 6) {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color(uiColor: background))
-                    .frame(width: 50, height: 50)
-                    .overlay {
-                        if let image {
-                            Image(uiImage: image).resizable().scaledToFill()
-                                .frame(width: 50, height: 50)
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        }
-                    }
-                    .overlay(alignment: .bottomTrailing) {
-                        if let badge {
-                            Image(systemName: badge)
-                                .font(.system(size: 8, weight: .bold))
-                                .foregroundStyle(Color(uiColor: background))
-                                .frame(width: 15, height: 15)
-                                .background(Circle().fill(Color(uiColor: foreground).opacity(0.75)))
-                                .padding(3)
-                        }
-                    }
-                    .overlay {
-                        Text("文")
-                            .font(.system(size: 19, weight: .medium))
-                            .foregroundStyle(Color(uiColor: foreground))
-                    }
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(selected ? palette.accent : Color(uiColor: foreground).opacity(0.14),
-                                          lineWidth: selected ? 2 : 0.75)
-                    }
+                tileWithMenu
                 Text(name)
                     .font(AppFontStyle.caption.themed)
                     .foregroundStyle(selected ? palette.primary : palette.secondary)
@@ -175,6 +148,50 @@ private struct ReaderThemeSwatch: View {
         .buttonStyle(.plain)
         .accessibilityLabel(name)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder private var tileWithMenu: some View {
+        if let menu {
+            tile
+                .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .contextMenu { menu }
+        } else {
+            tile
+        }
+    }
+
+    private var tile: some View {
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .fill(Color(uiColor: background))
+            .frame(width: 50, height: 50)
+            .overlay {
+                if let image {
+                    Image(uiImage: image).resizable().scaledToFill()
+                        .frame(width: 50, height: 50)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if let badge {
+                    Image(systemName: badge)
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(Color(uiColor: background))
+                        .frame(width: 15, height: 15)
+                        .background(Circle().fill(Color(uiColor: foreground).opacity(0.75)))
+                        .padding(3)
+                }
+            }
+            .overlay {
+                Text("文")
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(Color(uiColor: foreground))
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(selected ? palette.accent : Color(uiColor: foreground).opacity(0.14),
+                                  lineWidth: selected ? 2 : 0.75)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 
@@ -280,6 +297,7 @@ private struct ReaderThemeSettingsTab: View {
     @AppStorage(ReaderThemeLibrary.overridesKey) private var presetOverridesData = Data()
     @AppStorage(ReaderThemeLibrary.userThemesKey) private var userThemesData = Data()
     @AppStorage(ReaderThemeLibrary.hiddenKey) private var hiddenThemes = ""
+    @AppStorage(ReaderThemeLibrary.deletedKey) private var deletedPresets = ""
     @State private var showsBackgroundPicker = false
     /// 字体文件与主题包共用一个文件选择器（同一页面上多个 fileImporter 在旧系统上会互相抢）。
     @State private var showsImporter = false
@@ -408,11 +426,11 @@ private struct ReaderThemeSettingsTab: View {
             }
             AppearanceGroup("深色主题", prominent: true) {
                 swatchCard(dark: true)
-                ReaderSettingsFootnote(text: "轻点选用；再点一次已选中的色块可以直接改它的文字颜色、背景颜色和背景图。「新建」做一套自己的主题，长按色块可编辑、隐藏或删除。")
+                ReaderSettingsFootnote(text: "轻点选用；再点一次已选中的色块可以直接改它的文字颜色、背景颜色和背景图。「新建」做一套自己的主题；长按色块可编辑、隐藏或删除（内置预设删除后可在「管理主题」里恢复）。")
             }
             AppearanceGroup {
                 Button { showsThemeManager = true } label: {
-                    AppearanceRowLabel(title: "管理主题（显示 / 隐藏）", icon: "eye", chevron: true)
+                    AppearanceRowLabel(title: "管理主题（显示 / 隐藏 / 恢复）", icon: "eye", chevron: true)
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("reader.theme.manage")
@@ -445,7 +463,7 @@ private struct ReaderThemeSettingsTab: View {
     }
 
     private func swatchCard(dark: Bool) -> some View {
-        _ = (presetOverridesData, userThemesData, hiddenThemes)
+        _ = (presetOverridesData, userThemesData, hiddenThemes, deletedPresets)
         let selectedIDs: Set<String> = [theme, dark ? darkTheme : previousDayTheme]
         let items = ReaderThemeLibrary.visibleThemes(dark: dark, selected: selectedIDs)
         return ScrollView(.horizontal, showsIndicators: false) {
@@ -456,7 +474,8 @@ private struct ReaderThemeSettingsTab: View {
                     ReaderThemeSwatch(name: preset.name, background: preset.background, foreground: preset.foreground,
                                       selected: selected,
                                       image: usesImage ? swatchImages[preset.id] : nil,
-                                      badge: selected ? "slider.horizontal.3" : nil) {
+                                      badge: selected ? "slider.horizontal.3" : nil,
+                                      menu: AnyView(swatchMenu(preset, dark: dark))) {
                         if selected {
                             // 再点已选中的色块：直接编辑它本身（预设改的就是这个预设）。
                             UISelectionFeedbackGenerator().selectionChanged()
@@ -465,7 +484,6 @@ private struct ReaderThemeSettingsTab: View {
                             select(preset.id, dark: dark)
                         }
                     }
-                    .contextMenu { swatchMenu(preset, dark: dark) }
                     .accessibilityIdentifier("reader.theme.\(preset.id)")
                 }
                 // 「新建」：做一套新的浅色 / 深色主题，保存后出现在这一排。
@@ -506,19 +524,21 @@ private struct ReaderThemeSettingsTab: View {
             } label: { Label("恢复预设原色", systemImage: "arrow.uturn.backward") }
         }
         Button {
+            let wasSelected = isSelected(preset, dark: dark)
             ReaderThemeLibrary.setHidden(preset.id, true)
             hiddenThemes = UserDefaults.standard.string(forKey: ReaderThemeLibrary.hiddenKey) ?? ""
+            if wasSelected { select(ReaderThemeLibrary.fallbackTheme(dark: dark, excluding: preset.id), dark: dark) }
         } label: { Label("隐藏", systemImage: "eye.slash") }
-        if ReaderThemeLibrary.userTheme(preset.id) != nil {
-            Button(role: .destructive) {
-                let wasSelected = isSelected(preset, dark: dark)
-                ReaderThemeLibrary.deleteUserTheme(preset.id)
-                userThemesData = UserDefaults.standard.data(forKey: ReaderThemeLibrary.userThemesKey) ?? Data()
-                if wasSelected { select(dark ? "night" : "wechat", dark: dark) }
-                reloadBackgroundImages()
-                backgroundRevision &+= 1
-            } label: { Label("删除", systemImage: "trash") }
-        }
+        Button(role: .destructive) {
+            let wasSelected = isSelected(preset, dark: dark)
+            ReaderThemeLibrary.deleteTheme(preset.id)
+            userThemesData = UserDefaults.standard.data(forKey: ReaderThemeLibrary.userThemesKey) ?? Data()
+            presetOverridesData = UserDefaults.standard.data(forKey: ReaderThemeLibrary.overridesKey) ?? Data()
+            deletedPresets = UserDefaults.standard.string(forKey: ReaderThemeLibrary.deletedKey) ?? ""
+            if wasSelected { select(ReaderThemeLibrary.fallbackTheme(dark: dark, excluding: preset.id), dark: dark) }
+            reloadBackgroundImages()
+            backgroundRevision &+= 1
+        } label: { Label("删除", systemImage: "trash") }
     }
 
     /// 选中某一侧的自定义主题（关闭旧版全局背景图开关，背景图由自定义主题自己决定）。
@@ -859,22 +879,16 @@ private struct ReaderThemeSettingsTab: View {
     // MARK: 章节标题
 
     private var titleSection: some View {
-        AppearanceGroup("章节标题样式", prominent: true) {
-            AppearanceSegmentedCard(title: "标题位置", options: [(0, "左对齐"), (1, "居中"), (2, "隐藏")], selection: $titleMode)
-            AppearanceSliderRow(title: "标题字号增量", value: $titleSize, range: -10...30, step: 1) { String(format: "%+.0f", $0) }
-            AppearanceToggleRow(title: "标题加粗", isOn: $titleBold)
-            AppearanceColorRow(title: "标题颜色", hex: titleColorHex.isEmpty ? currentStyle.foreground.readerHex : titleColorHex) { hex in
-                titleColorHex = hex
-            }
-            if !titleColorHex.isEmpty {
-                Button { titleColorHex = "" } label: {
-                    AppearanceRowLabel(title: "标题颜色跟随正文", icon: "arrow.uturn.backward")
-                }
-                .buttonStyle(.plain)
-            }
-            AppearanceSliderRow(title: "标题上间距", value: $titleTopSpacing, range: 0...100, step: 1) { "\(Int($0))" }
-            AppearanceSliderRow(title: "标题下间距", value: $titleBottomSpacing, range: 0...100, step: 1) { "\(Int($0))" }
-        }
+        let lightID = ReaderStylePreset.isDarkID(theme) ? previousDayTheme : theme
+        let light = ReaderStylePreset.resolve(ReaderStylePreset.isDarkID(lightID) ? "wechat" : lightID)
+        let dark = ReaderStylePreset.resolve(ReaderStylePreset.isDarkID(darkTheme) ? darkTheme : "night")
+        return ReaderTitleStyleSection(
+            foregroundLight: light.foreground,
+            backgroundLight: light.background,
+            foregroundDark: dark.foreground,
+            backgroundDark: dark.background,
+            currentIsDark: currentStyle.isDark
+        )
     }
 
     // MARK: 排版
@@ -1650,6 +1664,7 @@ private struct ReaderThemeManagerSheet: View {
     @ThemePalette private var palette
     @AppStorage(ReaderThemeLibrary.hiddenKey) private var hiddenThemes = ""
     @AppStorage(ReaderThemeLibrary.userThemesKey) private var userThemesData = Data()
+    @AppStorage(ReaderThemeLibrary.deletedKey) private var deletedPresets = ""
 
     var body: some View {
         ReadingNavigationStack {
@@ -1657,7 +1672,19 @@ private struct ReaderThemeManagerSheet: View {
                 VStack(alignment: .leading, spacing: 22) {
                     group("浅色主题", dark: false)
                     group("深色主题", dark: true)
-                    ReaderSettingsFootnote(text: "关掉的主题不会出现在阅读设置和「大小」面板的色块里；当前正在用的主题始终显示。新建的主题可以长按色块删除。")
+                    if !deletedPresets.isEmpty {
+                        AppearanceGroup {
+                            Button {
+                                ReaderThemeLibrary.restoreDeletedPresets()
+                                deletedPresets = ""
+                                onChange()
+                            } label: {
+                                AppearanceRowLabel(title: "恢复已删除的内置预设", icon: "arrow.uturn.backward")
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    ReaderSettingsFootnote(text: "关掉的主题不会出现在阅读设置和「大小」面板的色块里；当前正在用的主题始终显示。长按色块可以删除主题，删掉的内置预设可以在这里恢复。")
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
@@ -1675,7 +1702,7 @@ private struct ReaderThemeManagerSheet: View {
     }
 
     private func group(_ title: String, dark: Bool) -> some View {
-        _ = (hiddenThemes, userThemesData)
+        _ = (hiddenThemes, userThemesData, deletedPresets)
         let hidden = ReaderThemeLibrary.hiddenIDs()
         return AppearanceGroup(title, prominent: true) {
             ForEach(ReaderThemeLibrary.allThemes(dark: dark)) { item in
@@ -1995,6 +2022,8 @@ struct ReaderQuickStylePanel: View {
     @AppStorage("paddingRight") private var paddingRight = 16.0
     @AppStorage("paddingTop") private var paddingTop = 6.0
     @AppStorage("paddingBottom") private var paddingBottom = 6.0
+    @AppStorage(ReaderThemeLibrary.deletedKey) private var deletedPresets = ""
+    @AppStorage(ReaderThemeLibrary.hiddenKey) private var quickHiddenThemes = ""
     @State private var showsSpacing = false
 
     private static let pageModes: [(Int, String)] = [(2, "仿真"), (1, "滑动"), (0, "平移"), (4, "无动画"), (3, "上下滚动")]
@@ -2020,7 +2049,8 @@ struct ReaderQuickStylePanel: View {
     // MARK: 主页
 
     private var mainPage: some View {
-        VStack(spacing: 12) {
+        _ = (deletedPresets, quickHiddenThemes)
+        return VStack(spacing: 12) {
             fontRow
             swatchRow(ReaderThemeLibrary.visibleThemes(dark: false, selected: [theme, previousDayTheme]), dark: false, icon: "sun.max")
             swatchRow(ReaderThemeLibrary.visibleThemes(dark: true, selected: [theme, darkTheme]), dark: true, icon: "moon")

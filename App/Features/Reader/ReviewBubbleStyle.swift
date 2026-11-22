@@ -67,8 +67,8 @@ struct BubbleStyle: Codable, Identifiable, Equatable {
         }
     }
 
-    /// 白色糖果模板的数字颜色固定为深灰。
-    var usesFixedNumberColor: Bool { mode == "template" && template == "candy" }
+    /// 实心胶囊：数字画成反色（底色深就用白字，底色浅就用深字）。
+    var usesFixedNumberColor: Bool { mode == "template" && template == "square" }
 }
 
 /// 模板（也是三个内置样式）：名称、说明、图标和等价的 SVG（「填入当前模板」用）。
@@ -79,28 +79,26 @@ struct BubbleTemplate: Identifiable {
     let icon: String
     let svg: String
 
+    // 三个内置样式（重新设计）：圆润的轻气泡、实心胶囊、带小尖角的简约方签。id 保持不变，旧设置照常可用。
     static let bubble = BubbleTemplate(
-        id: "bubble", name: "气泡", detail: "只保留一个气泡轮廓，把其他装饰全部去掉。", icon: "bubble.left",
+        id: "bubble", name: "轻盈气泡", detail: "圆润的气泡，浅浅一层底色，跟随正文颜色。", icon: "bubble.left",
         svg: """
         <svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 96'>
-            <path d='M64 12C95 12 119 29 119 48C119 67 95 82 64 82C55 82 47 81 40 78L14 88L23 69C14 63 9 56 9 48C9 29 33 12 64 12Z' fill='none' stroke='__TEXT__' stroke-width='8' stroke-linecap='round' stroke-linejoin='round'/>
+            <path d='M34 12H94C108 12 118 22 118 36V54C118 68 108 78 94 78H52L33 90C30.5 91.6 27.4 89.4 28.2 86.5L30.4 77.6C17.6 75.6 10 66 10 54V36C10 22 20 12 34 12Z' fill='__TEXT__' fill-opacity='0.12' stroke='__TEXT__' stroke-width='5.5' stroke-linejoin='round'/>
         </svg>
         """)
     static let square = BubbleTemplate(
-        id: "square", name: "方泡", detail: "更方一些，尾巴放在左侧。", icon: "text.bubble",
+        id: "square", name: "实心胶囊", detail: "实心圆角胶囊，数字反白，醒目但不突兀。", icon: "capsule.fill",
         svg: """
         <svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 96'>
-            <path d='M24 14H101C111 14 119 22 119 32V62C119 72 111 80 101 80H39L14 90L22 71C13 68 9 61 9 53V32C9 22 17 14 27 14H24Z' fill='none' stroke='__TEXT__' stroke-width='8' stroke-linecap='round' stroke-linejoin='round'/>
+            <rect x='8' y='16' width='112' height='64' rx='32' fill='__TEXT__' fill-opacity='0.82'/>
         </svg>
         """)
     static let candy = BubbleTemplate(
-        id: "candy", name: "白色糖果", detail: "白底黑边的糖果样式，数字颜色固定为深灰。", icon: "capsule",
+        id: "candy", name: "简约方签", detail: "细线方签，底部居中小尖角，干净利落。", icon: "text.bubble",
         svg: """
         <svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 96'>
-            <path d='M33 40L9 25C13 39 13 57 9 71L33 56Z' fill='#FFFFFF' stroke='#1A1A1A' stroke-width='5' stroke-linejoin='round'/>
-            <path d='M95 40L119 25C115 39 115 57 119 71L95 56Z' fill='#FFFFFF' stroke='#1A1A1A' stroke-width='5' stroke-linejoin='round'/>
-            <rect x='31' y='20' width='66' height='56' rx='26' fill='#FFFFFF' stroke='#1A1A1A' stroke-width='6'/>
-            <path d='M21 37L23 59M107 37L105 59' fill='none' stroke='#1A1A1A' stroke-width='3' stroke-linecap='round'/>
+            <path d='M24 12H104C112.8 12 118 17.2 118 26V58C118 66.8 112.8 72 104 72H75L64 85L53 72H24C15.2 72 10 66.8 10 58V26C10 17.2 15.2 12 24 12Z' fill='__TEXT__' fill-opacity='0.06' stroke='__TEXT__' stroke-width='4.5' stroke-linejoin='round'/>
         </svg>
         """)
 
@@ -405,17 +403,17 @@ enum BubbleStyleRenderer {
                 switch style.template {
                 case "square":
                     BubbleSVG.draw(BubbleTemplate.square.svg, in: rect, color: ink)
-                    center = CGPoint(x: rect.minX + rect.width * 64 / 128, y: rect.minY + rect.height * 47 / 96)
+                    center = CGPoint(x: rect.minX + rect.width * 64 / 128, y: rect.minY + rect.height * 48 / 96)
                 case "candy":
                     BubbleSVG.draw(BubbleTemplate.candy.svg, in: rect, color: ink)
-                    center = CGPoint(x: rect.minX + rect.width * 64 / 128, y: rect.minY + rect.height * 48 / 96)
+                    center = CGPoint(x: rect.minX + rect.width * 64 / 128, y: rect.minY + rect.height * 42 / 96)
                 default:
-                    drawOutline(in: context, canvas: size, scale: s, aspect: aspect, color: ink)
-                    center = CGPoint(x: 54.5 / 3 * s * aspect, y: 42 / 3 * s)
+                    BubbleSVG.draw(BubbleTemplate.bubble.svg, in: rect, color: ink)
+                    center = CGPoint(x: rect.minX + rect.width * 64 / 128, y: rect.minY + rect.height * 45 / 96)
                 }
             }
             if style.showNumber {
-                let textColor = style.usesFixedNumberColor && sourceImage == nil ? UIColor(red: 0.29, green: 0.29, blue: 0.29, alpha: 1) : ink
+                let textColor = style.usesFixedNumberColor && sourceImage == nil ? contrasting(ink) : ink
                 let fontSize = 10.8 * s * CGFloat(numberScale / BubbleStyleStore.defaultNumberScale)
                 drawNumber(style.label(count), center: center, fontSize: fontSize, maxWidth: size.width * 0.74,
                            color: textColor, canvasHeight: size.height, context: context)
@@ -423,7 +421,14 @@ enum BubbleStyleRenderer {
         }.withRenderingMode(.alwaysOriginal)
     }
 
-    /// 内置「气泡」的轮廓（参考图描出的空心气泡，奇偶填充）。
+    /// 实心底上的数字颜色：底色偏深用白字，偏浅用深灰字。
+    static func contrasting(_ color: UIColor) -> UIColor {
+        var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
+        guard color.getRed(&red, green: &green, blue: &blue, alpha: &alpha) else { return .white }
+        return 0.299 * red + 0.587 * green + 0.114 * blue > 0.6 ? UIColor(white: 0.12, alpha: 1) : .white
+    }
+
+    /// 旧版「气泡」的轮廓（参考图描出的空心气泡，奇偶填充）。
     static func drawOutline(in context: CGContext, canvas: CGSize, scale s: CGFloat, aspect: CGFloat, color: UIColor) {
         context.saveGState()
         context.translateBy(x: 0, y: canvas.height)

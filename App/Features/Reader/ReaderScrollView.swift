@@ -527,7 +527,7 @@ final class ReaderScrollChapterLayout {
         container.lineFragmentPadding = 0
         let attributed = NSMutableAttributedString(string: "")
         if configuration.titleMode != 2, !chapter.title.isEmpty {
-            attributed.append(NSAttributedString(string: chapter.title + "\n", attributes: typography.headingAttributes))
+            attributed.append(typography.heading(chapter.title, fallback: chapter.title + "\n"))
         }
         let bodyLocation = attributed.length
         bodyStart = bodyLocation
@@ -614,6 +614,17 @@ private final class ReaderScrollCanvas: UIView {
 struct ReaderTypography {
     let bodyAttributes: [NSAttributedString.Key: Any]
     let headingAttributes: [NSAttributedString.Key: Any]
+    /// 章节标题样式开了「高级样式」时，用预设 / 设计器的元素排版标题。
+    let titleStyle: ReaderTitleRenderContext?
+
+    /// 一章的标题块（以换行结尾）。fallback 为空（隐藏标题）时不画。
+    func heading(_ title: String, fallback: String) -> NSAttributedString {
+        guard !fallback.isEmpty else { return NSAttributedString(string: "") }
+        if let titleStyle, !title.isEmpty {
+            return ReaderTitleRenderer.attributedTitle(title, context: titleStyle)
+        }
+        return NSAttributedString(string: fallback, attributes: headingAttributes)
+    }
 
     init(configuration c: ReaderTextView) {
         let weight: UIFont.Weight = switch c.fontWeight { case 1: .bold; case 2: .light; default: .regular }
@@ -651,11 +662,19 @@ struct ReaderTypography {
         heading.paragraphSpacingBefore = CGFloat(c.titleTopSpacing)
         heading.paragraphSpacing = CGFloat(c.titleBottomSpacing)
         headingAttributes = [.font: headingFont, .foregroundColor: c.titleColor ?? c.foregroundColor, .paragraphStyle: heading]
+        titleStyle = ReaderTitleRenderContext.current(
+            bodyFont: font,
+            fontPath: c.fontPath,
+            fontSize: CGFloat(c.fontSize),
+            foreground: c.foregroundColor,
+            background: c.backgroundColor,
+            contentWidth: 0
+        )
     }
 }
 
 extension ReaderTextView {
     var scrollTypographyKey: String {
-        "\(fontSize)|\(fontPath)|\(letterSpacing)|\(lineSpacing)|\(paragraphSpacing)|\(paragraphIndent)|\(paddingLeft)|\(paddingRight)|\(paddingTop)|\(paddingBottom)|\(fontWeight)|\(titleMode)|\(titleSize)|\(titleTopSpacing)|\(titleBottomSpacing)|\(underlineMode)|\(fullJustify)|\(foregroundColor.hash)|\(titleColor?.readerHex ?? "")|\(titleBold)|\(showsReviewBubbles)|\(reviewBubbleStyle)|\(reviewBubbleAccent)|\(reviewBubbleImageRevision)|\(highlightRevision)|\(paragraphBlankLines)|\(centerText)"
+        "\(fontSize)|\(fontPath)|\(letterSpacing)|\(lineSpacing)|\(paragraphSpacing)|\(paragraphIndent)|\(paddingLeft)|\(paddingRight)|\(paddingTop)|\(paddingBottom)|\(fontWeight)|\(titleMode)|\(titleSize)|\(titleTopSpacing)|\(titleBottomSpacing)|\(underlineMode)|\(fullJustify)|\(foregroundColor.hash)|\(titleColor?.readerHex ?? "")|\(titleBold)|\(showsReviewBubbles)|\(reviewBubbleStyle)|\(reviewBubbleAccent)|\(reviewBubbleImageRevision)|\(highlightRevision)|\(paragraphBlankLines)|\(centerText)|\(titleStyleRevision)"
     }
 }

@@ -6,7 +6,7 @@ import XCTest
 @MainActor
 final class ReviewBubbleTests: XCTestCase {
     func testTemplatesAndTheirSVGRender() {
-        XCTAssertEqual(BubbleTemplate.all.map(\.name), ["气泡", "方泡", "白色糖果"])
+        XCTAssertEqual(BubbleTemplate.all.map(\.name), ["轻盈气泡", "实心胶囊", "简约方签"])
         for template in BubbleTemplate.all {
             XCTAssertNil(BubbleSVG.validate(template.svg), template.name)
             var style = BubbleStyle()
@@ -71,9 +71,9 @@ final class ReviewBubbleTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let store = BubbleStyleStore(defaults: defaults, runtime: false)
         XCTAssertEqual(store.effectiveSelectedID, "builtin.bubble")
-        XCTAssertEqual(store.selectedName, "气泡")
+        XCTAssertEqual(store.selectedName, "轻盈气泡")
         try store.select("builtin.candy")
-        XCTAssertEqual(store.selectedName, "白色糖果")
+        XCTAssertEqual(store.selectedName, "简约方签")
         try store.setCurrentScale(1.4)
         XCTAssertEqual(store.currentScale, 1.4, accuracy: 0.001)
         XCTAssertEqual(store.resolvedStyle.template, "candy")

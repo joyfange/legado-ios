@@ -204,6 +204,8 @@ struct ReaderTextView: UIViewRepresentable {
     /// 朗读高亮：正在朗读的段落（本章正文里的 UTF-16 范围）和高亮色；nil 不高亮。
     var speechHighlight: NSRange? = nil
     var speechHighlightColor: UIColor? = nil
+    /// 章节标题样式（预设 / 设计器 / 模板）的版本：改了就重新排版。
+    var titleStyleRevision: Int = 0
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -285,7 +287,7 @@ struct ReaderTextView: UIViewRepresentable {
         let adjacentContentKey = "\(showsPrevious)|\(previousTitle ?? "")|\(previousText)|\(showsContinuation)|\(continuationTitle ?? "")|\(continuationText)".hashValue
         let displaysTitle = titleMode != 2 || isVolume
         let titlePrefix = displaysTitle && !title.isEmpty ? title + "\n" : ""
-        let styleKey = "\(contentKey)|\(adjacentContentKey)|\(title)|\(isVolume)|\(fontSize)|\(fontPath)|\(letterSpacing)|\(lineSpacing)|\(paragraphSpacing)|\(paragraphIndent)|\(paddingLeft)|\(paddingRight)|\(paddingTop)|\(paddingBottom)|\(headerInset)|\(footerInset)|\(fontWeight)|\(titleMode)|\(titleSize)|\(titleTopSpacing)|\(titleBottomSpacing)|\(underlineMode)|\(isSelectable)|\(fullJustify)|\(effectivePageAnimation)|\(foregroundColor.hash)|\(titleColor?.readerHex ?? "")|\(titleBold)|\(showsReviewBubbles)|\(reviewBubbleStyle)|\(reviewBubbleAccent)|\(reviewBubbleImageRevision)|\(highlightRevision)|\(paragraphBlankLines)|\(centerText)"
+        let styleKey = "\(contentKey)|\(adjacentContentKey)|\(title)|\(isVolume)|\(fontSize)|\(fontPath)|\(letterSpacing)|\(lineSpacing)|\(paragraphSpacing)|\(paragraphIndent)|\(paddingLeft)|\(paddingRight)|\(paddingTop)|\(paddingBottom)|\(headerInset)|\(footerInset)|\(fontWeight)|\(titleMode)|\(titleSize)|\(titleTopSpacing)|\(titleBottomSpacing)|\(underlineMode)|\(isSelectable)|\(fullJustify)|\(effectivePageAnimation)|\(foregroundColor.hash)|\(titleColor?.readerHex ?? "")|\(titleBold)|\(showsReviewBubbles)|\(reviewBubbleStyle)|\(reviewBubbleAccent)|\(reviewBubbleImageRevision)|\(highlightRevision)|\(paragraphBlankLines)|\(centerText)|\(titleStyleRevision)"
         if context.coordinator.styleKey != styleKey {
             if context.coordinator.shouldDeferRender(in: view) {
                 context.coordinator.needsDeferredRender = true
@@ -315,7 +317,7 @@ struct ReaderTextView: UIViewRepresentable {
             context.coordinator.continuationBodyStart = nil
             if showsPrevious {
                 let previousHeading = displaysTitle ? (previousTitle ?? "") + "\n" : ""
-                rendered.append(NSAttributedString(string: previousHeading, attributes: typography.headingAttributes))
+                rendered.append(typography.heading(previousTitle ?? "", fallback: previousHeading))
                 context.coordinator.previousBodyStart = rendered.length
                 rendered.append(NSAttributedString(
                     string: previousText.isEmpty ? String(repeating: "\n", count: 80) : previousText,
@@ -326,7 +328,7 @@ struct ReaderTextView: UIViewRepresentable {
             }
             context.coordinator.currentSectionStart = rendered.length
             if !titlePrefix.isEmpty {
-                rendered.append(NSAttributedString(string: titlePrefix, attributes: typography.headingAttributes))
+                rendered.append(typography.heading(title, fallback: titlePrefix))
             }
             context.coordinator.renderedPrefixLength = rendered.length
             rendered.append(NSAttributedString(string: text, attributes: bodyAttributes))
@@ -335,7 +337,7 @@ struct ReaderTextView: UIViewRepresentable {
                 rendered.append(NSAttributedString(string: "\n\n", attributes: bodyAttributes))
                 context.coordinator.continuationSectionStart = rendered.length
                 let continuationHeading = displaysTitle ? (continuationTitle ?? "") + "\n" : ""
-                rendered.append(NSAttributedString(string: continuationHeading, attributes: typography.headingAttributes))
+                rendered.append(typography.heading(continuationTitle ?? "", fallback: continuationHeading))
                 context.coordinator.continuationBodyStart = rendered.length
                 rendered.append(NSAttributedString(
                     string: continuationText.isEmpty ? String(repeating: "\n", count: 80) : continuationText,

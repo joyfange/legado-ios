@@ -53,10 +53,10 @@ final class ReaderScrollGestureTests: XCTestCase {
         XCTAssertEqual(try backgroundRGB(in: app), imageColor)
 
         openAppearance()
-        app.buttons["预设2"].tap()
+        app.buttons["羊皮纸"].tap()
         XCTAssertEqual(useBackground.value as? String, "0")
         app.buttons["完成"].tap()
-        XCTAssertEqual(try backgroundRGB(in: app), [221, 192, 144])
+        XCTAssertEqual(try backgroundRGB(in: app), [241, 228, 198])
     }
 
     private func backgroundRGB(in app: XCUIApplication) throws -> [Int] {

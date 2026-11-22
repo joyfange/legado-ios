@@ -442,7 +442,7 @@ final class ReaderLegacySettingsDecodingTests: XCTestCase {
     func testThemeIDsFromOlderVersionsResolve() {
         XCTAssertEqual(ReaderStylePreset.resolve("dark").id, "night")
         XCTAssertEqual(ReaderStylePreset.resolve("light").id, "preset1")
-        XCTAssertEqual(ReaderStylePreset.resolve("paper").id, "preset2")
+        XCTAssertEqual(ReaderStylePreset.resolve("paper").id, "parchment")
         XCTAssertEqual(ReaderStylePreset.resolve("removed").id, "wechat")
         XCTAssertTrue(ReaderStylePreset.resolve("dark").isDark)
     }

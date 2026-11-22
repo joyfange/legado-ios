@@ -15,30 +15,37 @@ struct ReaderStylePreset: Identifiable {
     /// 用户新建的主题自己记录深浅；预设按 id 判断。
     var darkFlag: Bool? = nil
 
+    /// 内置预设：浅色、深色各 5 个，只保留观感最好的几套（参考微信读书 / Apple 图书的纸色与夜间色）。
     static let legadoDefaults: [ReaderStylePreset] = [
         .init(id: "wechat", name: "微信读书", background: UIColor(hex: 0xC0EDC6), foreground: UIColor(hex: 0x0B0B0B)),
-        .init(id: "preset1", name: "预设1", background: UIColor(hex: 0xFFFFFF), foreground: UIColor(hex: 0x000000)),
-        .init(id: "preset2", name: "预设2", background: UIColor(hex: 0xDDC090), foreground: UIColor(hex: 0x3E3422)),
-        .init(id: "preset3", name: "预设3", background: UIColor(hex: 0xC2D8AA), foreground: UIColor(hex: 0x596C44)),
-        .init(id: "preset4", name: "预设4", background: UIColor(hex: 0xDBB8E2), foreground: UIColor(hex: 0x68516C)),
-        .init(id: "preset5", name: "预设5", background: UIColor(hex: 0xABCEE0), foreground: UIColor(hex: 0x3D4C54)),
+        .init(id: "preset1", name: "纯白", background: UIColor(hex: 0xFFFFFF), foreground: UIColor(hex: 0x1F1F1F)),
         .init(id: "warmWhite", name: "暖白", background: UIColor(hex: 0xFAF6EE), foreground: UIColor(hex: 0x37322B)),
         .init(id: "parchment", name: "羊皮纸", background: UIColor(hex: 0xF1E4C6), foreground: UIColor(hex: 0x4A3A22)),
+        .init(id: "preset5", name: "天青", background: UIColor(hex: 0xD9E8EF), foreground: UIColor(hex: 0x2F3E46)),
         .init(id: "night", name: "夜间", background: UIColor(hex: 0x000000), foreground: UIColor(hex: 0xADADAD)),
+        .init(id: "graphite", name: "石墨", background: UIColor(hex: 0x1C1C1E), foreground: UIColor(hex: 0xC4C4C8)),
         .init(id: "deepBlue", name: "深蓝", background: UIColor(hex: 0x111B2A), foreground: UIColor(hex: 0xA9B8CB)),
-        .init(id: "inkGreen", name: "墨绿", background: UIColor(hex: 0x0F2018), foreground: UIColor(hex: 0xA8C4B2))
+        .init(id: "inkGreen", name: "墨绿", background: UIColor(hex: 0x0F2018), foreground: UIColor(hex: 0xA8C4B2)),
+        .init(id: "mocha", name: "暮褐", background: UIColor(hex: 0x1F1A15), foreground: UIColor(hex: 0xC5B69C))
     ]
 
-    /// 深色阅读主题（夜间、深蓝、墨绿、自定义深色）：阅读页的系统控件随之用深色外观。
-    static let darkIDs: Set<String> = ["night", "deepBlue", "inkGreen", customDarkID]
+    /// 深色阅读主题（夜间、石墨、深蓝、墨绿、暮褐、自定义深色）：阅读页的系统控件随之用深色外观。
+    static let darkIDs: Set<String> = ["night", "graphite", "deepBlue", "inkGreen", "mocha", customDarkID]
     var isDark: Bool { darkFlag ?? Self.darkIDs.contains(id) }
     /// 某个主题 id 是否是深色主题（含用户新建的深色主题）。
     static func isDarkID(_ id: String) -> Bool {
         darkIDs.contains(id) || ReaderThemeLibrary.userTheme(id)?.dark == true
     }
     /// 内置预设（已套用用户改过的颜色）。
-    static var lightPresets: [ReaderStylePreset] { legadoDefaults.filter { !$0.isDark }.map { resolve($0.id) } }
-    static var darkPresets: [ReaderStylePreset] { legadoDefaults.filter(\.isDark).map { resolve($0.id) } }
+    /// 用户删除过的内置预设不再出现（可在「管理主题」里恢复）。
+    static var lightPresets: [ReaderStylePreset] {
+        let deleted = ReaderThemeLibrary.deletedPresetIDs()
+        return legadoDefaults.filter { !$0.isDark && !deleted.contains($0.id) }.map { resolve($0.id) }
+    }
+    static var darkPresets: [ReaderStylePreset] {
+        let deleted = ReaderThemeLibrary.deletedPresetIDs()
+        return legadoDefaults.filter { $0.isDark && !deleted.contains($0.id) }.map { resolve($0.id) }
+    }
     static let eInk = ReaderStylePreset(
         id: "eink",
         name: "E-Ink",
@@ -50,7 +57,10 @@ struct ReaderStylePreset: Identifiable {
         let migratedID = switch id {
         case "dark": "night"
         case "light": "preset1"
-        case "paper": "preset2"
+        case "paper", "preset2": "parchment"
+        // 精简预设后去掉的几个旧色：换成最接近的保留预设。
+        case "preset3": "wechat"
+        case "preset4": "preset5"
         default: id
         }
         if migratedID == customID { return custom() }
@@ -222,6 +232,45 @@ enum ReaderThemeLibrary {
     }
 
     static func newUserThemeID() -> String { userPrefix + UUID().uuidString.lowercased() }
+
+    // MARK: 删除内置预设
+
+    static let deletedKey = "readerDeletedPresets"
+
+    /// 删除了的内置预设 id（逗号分隔，设置页用 @AppStorage 跟随刷新）。
+    static func deletedPresetIDs() -> Set<String> {
+        Set((defaults.string(forKey: deletedKey) ?? "").split(separator: ",").map(String.init).filter { !$0.isEmpty })
+    }
+
+    /// 删除一个主题：用户新建的直接删掉；内置预设记为已删除（连同改过的颜色、背景图一起清掉）。
+    static func deleteTheme(_ id: String) {
+        if userTheme(id) != nil {
+            deleteUserTheme(id)
+        } else if ReaderStylePreset.original(id) != nil {
+            resetPreset(id)
+            var ids = deletedPresetIDs()
+            ids.insert(id)
+            defaults.set(ids.sorted().joined(separator: ","), forKey: deletedKey)
+        } else if id == ReaderStylePreset.customID || id == ReaderStylePreset.customDarkID {
+            let keys = ReaderStylePreset.customKeys(dark: id == ReaderStylePreset.customDarkID)
+            defaults.removeObject(forKey: keys.background)
+            defaults.removeObject(forKey: keys.foreground)
+            defaults.set(false, forKey: keys.useImage)
+        }
+        setHidden(id, false)
+    }
+
+    /// 恢复全部删除过的内置预设。
+    static func restoreDeletedPresets() {
+        defaults.removeObject(forKey: deletedKey)
+    }
+
+    /// 这一侧删掉 / 隐藏某个主题后改选哪一个：这一侧第一个还显示的主题，都没有时用默认预设。
+    static func fallbackTheme(dark: Bool, excluding id: String) -> String {
+        let hidden = hiddenIDs()
+        return allThemes(dark: dark).first { $0.id != id && !hidden.contains($0.id) }?.id
+            ?? (dark ? "night" : "wechat")
+    }
 
     // MARK: 隐藏
 

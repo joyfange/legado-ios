@@ -384,22 +384,29 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         let settings = allowsRoleAnalysis ? AIRoleSpeechSettings.load() : nil
         roleSettings = settings?.isActive == true ? settings : nil
         segmentRoles = [:]
+        // 片段 → 段落按原文的行号对应（只有空白的行不读，但仍占一个段落序号），跟读高亮不会错位。
         guard roleSettings != nil else {
-            let values = segments(for: text)
-            segmentParagraphs = Array(values.indices).map { readByPage ? 0 : $0 }
+            var values: [String] = []
+            var paragraphs: [Int] = []
+            let lines = readByPage ? [text] : text.components(separatedBy: .newlines)
+            for (line, raw) in lines.enumerated() {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                values.append(trimmed)
+                paragraphs.append(readByPage ? 0 : line)
+            }
+            segmentParagraphs = paragraphs
             return values
         }
         var texts: [String] = []
         var paragraphs: [Int] = []
-        var paragraph = 0
-        for line in text.components(separatedBy: .newlines) {
+        for (paragraph, line) in text.components(separatedBy: .newlines).enumerated() {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
             for piece in AIRoleText.split(trimmed) {
                 texts.append(piece)
                 paragraphs.append(readByPage ? 0 : paragraph)
             }
-            paragraph += 1
         }
         segmentParagraphs = paragraphs
         return texts
@@ -689,6 +696,44 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         remoteCommandTargets.append((command, target))
     }
 
+    /// 朗读面板的暂停 / 继续（不重新开始）。
+    func togglePause() {
+        if isPaused {
+            resumePlayback()
+        } else if isSpeaking {
+            if httpEngine != nil, audioPlayer == nil, streamPlayer == nil {
+                httpTask?.cancel()
+                httpTask = nil
+                isSpeaking = false
+                isPaused = true
+                updateNowPlaying()
+            } else {
+                pausePlayback()
+            }
+        }
+    }
+
+    var isActive: Bool { isSpeaking || isPaused }
+
+    /// 朗读面板调语速：系统 TTS 从当前片段按新语速重读；在线朗读从下一段起生效。
+    func updateRate(followsSystem: Bool, rate: Int) {
+        followsSystemRate = followsSystem
+        speechRate = min(max(rate, 0), 45)
+        if !systemSegments.isEmpty, isSpeaking, systemSegments.indices.contains(systemSegmentIndex) {
+            changeSystemSegment(to: systemSegmentIndex)
+        }
+    }
+
+    /// 封面回调会在系统的后台线程里调用：放在非隔离的静态方法里创建，闭包不继承主线程隔离（否则 Swift 6 会在运行时断言崩溃）。
+    nonisolated private static func makeArtwork(_ image: UIImage) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+    }
+
+    /// 锁屏 / 控制中心显示的封面。
+    var artwork: UIImage? {
+        didSet { updateNowPlaying() }
+    }
+
     func nextSegment() {
         guard isSpeaking || isPaused else { return }
         skipForward(usesChapterPreference: false)
@@ -776,12 +821,16 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             return
         }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+        var info: [String: Any] = [
             MPMediaItemPropertyTitle: chapterTitle,
             MPMediaItemPropertyAlbumTitle: bookName,
             MPMediaItemPropertyArtist: author,
             MPNowPlayingInfoPropertyPlaybackRate: isSpeaking ? 1 : 0
         ]
+        if let artwork {
+            info[MPMediaItemPropertyArtwork] = Self.makeArtwork(artwork)
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
     private func playCurrentHTTPSegment() {

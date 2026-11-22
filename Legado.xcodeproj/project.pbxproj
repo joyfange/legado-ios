@@ -56,6 +56,9 @@
 		A100000000000000000000B1 /* ReviewBubbleStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000000B1 /* ReviewBubbleStyle.swift */; };
 		C5A100000000000000000001 /* ReaderHighlight.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5A200000000000000000001 /* ReaderHighlight.swift */; };
 		C5A100000000000000000002 /* ReaderHighlightSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5A200000000000000000002 /* ReaderHighlightSettingsView.swift */; };
+		D7A1000000000000000000A1 /* ReaderTitleStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7A2000000000000000000A1 /* ReaderTitleStyle.swift */; };
+		D7A1000000000000000000A2 /* ReaderSpeechPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7A2000000000000000000A2 /* ReaderSpeechPanel.swift */; };
+		D7A1000000000000000000A3 /* ReaderTitleDesigner.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7A2000000000000000000A3 /* ReaderTitleDesigner.swift */; };
 		C5A100000000000000000003 /* ReaderSettingsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5A200000000000000000003 /* ReaderSettingsPage.swift */; };
 		A10000000000000000000025 /* ReaderViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000002C /* ReaderViewModel.swift */; };
 		A10000000000000000000026 /* ReadingStatisticsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000002D /* ReadingStatisticsView.swift */; };
@@ -220,6 +223,9 @@
 		A200000000000000000000B1 /* ReviewBubbleStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewBubbleStyle.swift; sourceTree = "<group>"; };
 		C5A200000000000000000001 /* ReaderHighlight.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderHighlight.swift; sourceTree = "<group>"; };
 		C5A200000000000000000002 /* ReaderHighlightSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderHighlightSettingsView.swift; sourceTree = "<group>"; };
+		D7A2000000000000000000A1 /* ReaderTitleStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderTitleStyle.swift; sourceTree = "<group>"; };
+		D7A2000000000000000000A2 /* ReaderSpeechPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderSpeechPanel.swift; sourceTree = "<group>"; };
+		D7A2000000000000000000A3 /* ReaderTitleDesigner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderTitleDesigner.swift; sourceTree = "<group>"; };
 		C5A200000000000000000003 /* ReaderSettingsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderSettingsPage.swift; sourceTree = "<group>"; };
 		A2000000000000000000002C /* ReaderViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderViewModel.swift; sourceTree = "<group>"; };
 		A2000000000000000000002D /* ReadingStatisticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadingStatisticsView.swift; sourceTree = "<group>"; };
@@ -480,6 +486,9 @@
 				A200000000000000000000B1 /* ReviewBubbleStyle.swift */,
 				C5A200000000000000000001 /* ReaderHighlight.swift */,
 				C5A200000000000000000002 /* ReaderHighlightSettingsView.swift */,
+				D7A2000000000000000000A1 /* ReaderTitleStyle.swift */,
+				D7A2000000000000000000A2 /* ReaderSpeechPanel.swift */,
+				D7A2000000000000000000A3 /* ReaderTitleDesigner.swift */,
 				C5A200000000000000000003 /* ReaderSettingsPage.swift */,
 				EB2000000000000000000003 /* EPUBIllustrationsView.swift */,
 			);
@@ -889,6 +898,9 @@
 				A100000000000000000000B1 /* ReviewBubbleStyle.swift in Sources */,
 				C5A100000000000000000001 /* ReaderHighlight.swift in Sources */,
 				C5A100000000000000000002 /* ReaderHighlightSettingsView.swift in Sources */,
+				D7A1000000000000000000A1 /* ReaderTitleStyle.swift in Sources */,
+				D7A1000000000000000000A2 /* ReaderSpeechPanel.swift in Sources */,
+				D7A1000000000000000000A3 /* ReaderTitleDesigner.swift in Sources */,
 				C5A100000000000000000003 /* ReaderSettingsPage.swift in Sources */,
 				A10000000000000000000025 /* ReaderViewModel.swift in Sources */,
 				A10000000000000000000026 /* ReadingStatisticsView.swift in Sources */,

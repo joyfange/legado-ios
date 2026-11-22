@@ -419,7 +419,7 @@ final class ReaderAppearanceTests: XCTestCase {
         XCTAssertEqual(custom.id, ReaderStylePreset.customID)
         XCTAssertEqual(custom.background.readerHex, "112233")
         XCTAssertEqual(custom.foreground.readerHex, ReaderStylePreset.defaultCustomForeground)
-        XCTAssertEqual(ReaderStylePreset.resolve("preset2").id, "preset2")
+        XCTAssertEqual(ReaderStylePreset.resolve("preset2").id, "parchment")
         defaults.removePersistentDomain(forName: "ReaderAppearanceTests")
     }
 }

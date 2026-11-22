@@ -80,6 +80,9 @@ struct ReaderView: View {
     @State private var progressSaveGeneration = 0
     @State private var speechStartGeneration = 0
     @State private var speechTimerRemaining = 0
+    /// 朗读面板 / 播放器 / 角色配音的显示状态（合成一个状态，阅读页少存几个属性）。
+    @State private var speechUI = ReaderSpeechUIState()
+    @AppStorage(ReaderTitleStyleStore.revisionKey) private var titleStyleRevision = 0
     @State private var isSavingBookmark = false
     @ScaledMetric(relativeTo: .body) private var toolbarIconSize = 21
     @AppStorage("textSize") private var fontSize = 20.0
@@ -368,7 +371,9 @@ struct ReaderView: View {
         .overlay(alignment: .bottom) {
             if showsReaderMenu {
                 Group {
-                    if showsQuickStyle {
+                    if speechUI.showsPanel {
+                        readerSpeechPanelChrome
+                    } else if showsQuickStyle {
                         readerQuickStyleChrome
                     } else if appTheme.customization?.readerBarStyle == .chat {
                         readerChatBottomChrome
@@ -393,7 +398,12 @@ struct ReaderView: View {
             if !shown {
                 showsQuickStyle = false
                 showsBookActions = false
+                speechUI.showsPanel = false
             }
+        }
+        .fullScreenCover(isPresented: $speechUI.showsPlayer) { readerSpeechPlayer }
+        .sheet(isPresented: $speechUI.showsRoles) {
+            ReaderRoleDubbingSheet(bookName: model.book.name) { restartSpeechAtCurrentParagraph() }
         }
         .sheet(item: $quickStyleDestination) { destination in
             quickStyleSheet(destination).readerPanelAppearance(followsPanelTheme)
@@ -537,7 +547,10 @@ struct ReaderView: View {
         .onChange(of: speech.currentSegmentIndex) { index in
             guard model.paragraphs.indices.contains(index), !readAloudByPage else { return }
             readerJumpPosition = nil
-            DispatchQueue.main.async { readerJumpPosition = model.paragraphs[index].id }
+            // 第一段只读本页部分时跳到本页页首，不翻回上一页。
+            let target = speechUI.firstSegmentParagraph == index && speechUI.firstSegmentStart != nil
+                ? speechUI.firstSegmentStart! : model.paragraphs[index].id
+            DispatchQueue.main.async { readerJumpPosition = target }
         }
         .onChange(of: readAloudByPage) { _ in
             restartSpeechAfterReaderLayoutChange()
@@ -886,7 +899,8 @@ struct ReaderView: View {
             centerText: centerText,
             onSwipeUp: swipeUpExit ? { leaveReader() } : nil,
             speechHighlight: speechHighlightRange,
-            speechHighlightColor: speechHighlightColor
+            speechHighlightColor: speechHighlightColor,
+            titleStyleRevision: titleStyleRevision
         )
     }
 
@@ -896,6 +910,10 @@ struct ReaderView: View {
         let index = speech.currentSegmentIndex
         guard model.paragraphs.indices.contains(index) else { return nil }
         let paragraph = model.paragraphs[index]
+        if speechUI.firstSegmentParagraph == index, let start = speechUI.firstSegmentStart,
+           start > paragraph.id, start < paragraph.id + paragraph.text.utf16.count {
+            return NSRange(location: start, length: paragraph.id + paragraph.text.utf16.count - start)
+        }
         return NSRange(location: paragraph.id, length: paragraph.text.utf16.count)
     }
 
@@ -1160,6 +1178,19 @@ struct ReaderView: View {
         }
     }
 
+    /// 大块面板（底栏、书籍操作、「大小」、朗读面板）的底：磨砂 + 阅读底色，不带 Liquid Glass 外圈的投影。
+    /// 系统玻璃的投影即使按形状裁掉也会在浅色纸色上留下一圈灰影（书籍操作面板、底栏下沿都能看到）。
+    @ViewBuilder
+    private func readerPanelGlass<S: InsettableShape>(_ shape: S) -> some View {
+        if followsPanelTheme {
+            ThemeSurface(shape: shape, isCard: true)
+                .environment(\.colorScheme, resolvedStyle.isDark ? .dark : .light)
+        } else {
+            ReaderPanelSurface(shape: shape, tint: backgroundColor, dark: resolvedStyle.isDark,
+                               reduceTransparency: reduceTransparency)
+        }
+    }
+
     private var followsPanelTheme: Bool { appTheme.customization?.readerPanelFollowsTheme == true }
 
     private var readerIsDark: Bool { resolvedStyle.isDark }
@@ -1193,7 +1224,7 @@ struct ReaderView: View {
                 .padding(.horizontal, 8)
                 .padding(.top, 8)
                 .padding(.bottom, 2)
-                .background { readerGlass(RoundedRectangle(cornerRadius: 22, style: .continuous)) }
+                .background { readerPanelGlass(RoundedRectangle(cornerRadius: 22, style: .continuous)) }
             HStack(spacing: 8) {
                 readerChatButton(.toc, symbol: "list.bullet", label: "目录") {
                     showsReaderMenu = false
@@ -1219,10 +1250,10 @@ struct ReaderView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("搜索正文")
-                if speech.isSpeaking {
-                    readerChatButton(nil, symbol: "stop.fill", label: "停止") { toggleSpeech() }
+                if speech.isActive {
+                    readerChatButton(nil, symbol: speech.isSpeaking ? "pause.fill" : "play.fill", label: "朗读面板") { openSpeechPanel() }
                 } else {
-                    readerChatButton(.tts, symbol: "speaker.wave.2", label: "朗读") { toggleSpeech() }
+                    readerChatButton(.tts, symbol: "waveform", label: "朗读") { openSpeechPanel() }
                 }
                 readerChatButton(.style, symbol: "textformat.size", label: "外观") {
                     showsReaderMenu = false
@@ -1417,7 +1448,7 @@ struct ReaderView: View {
         .foregroundStyle(readerChromeTint)
         .padding(14)
         .frame(maxWidth: 560)
-        .background { readerGlass(RoundedRectangle(cornerRadius: 24, style: .continuous)) }
+        .background { readerPanelGlass(RoundedRectangle(cornerRadius: 24, style: .continuous)) }
         .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .onTapGesture {}
         .padding(.horizontal, 12)
@@ -1530,10 +1561,10 @@ struct ReaderView: View {
                     showsTableOfContents = true
                 }
                 .accessibilityIdentifier("reader.toolbar.toc")
-                readerBarIcon(speech.isSpeaking ? nil : .tts,
-                              symbol: speech.isSpeaking ? "stop.fill" : "speaker.wave.2",
-                              label: speech.isSpeaking ? "停止朗读" : "朗读",
-                              isActive: speech.isSpeaking) { toggleSpeech() }
+                readerBarIcon(speech.isActive ? nil : .tts,
+                              symbol: speech.isSpeaking ? "pause.fill" : (speech.isPaused ? "play.fill" : "waveform"),
+                              label: speech.isActive ? "朗读面板" : "朗读",
+                              isActive: speech.isActive) { openSpeechPanel() }
                 .accessibilityIdentifier("reader.toolbar.speech")
                 readerBarIcon(.search, symbol: "magnifyingglass", label: "搜索") {
                     showsReaderMenu = false
@@ -1566,7 +1597,7 @@ struct ReaderView: View {
         .padding(.top, 12)
         .padding(.bottom, 4)
         .frame(maxWidth: 560)
-        .background { readerGlass(RoundedRectangle(cornerRadius: 26, style: .continuous)) }
+        .background { readerPanelGlass(RoundedRectangle(cornerRadius: 26, style: .continuous)) }
         .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
         .onTapGesture {}
         .padding(.horizontal, 12)
@@ -1600,7 +1631,7 @@ struct ReaderView: View {
         }
         .padding(14)
         .frame(maxWidth: 560)
-        .background { readerGlass(RoundedRectangle(cornerRadius: 26, style: .continuous)) }
+        .background { readerPanelGlass(RoundedRectangle(cornerRadius: 26, style: .continuous)) }
         .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
         .onTapGesture {}
         .padding(.horizontal, 12)
@@ -1609,6 +1640,83 @@ struct ReaderView: View {
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
         .background { Color.white.opacity(0.001).ignoresSafeArea(edges: .bottom).onTapGesture {} }
         .accessibilityIdentifier("reader.quickStyle")
+    }
+
+    /// 朗读面板（参考应用 1:1）：替换底栏显示；关掉面板继续朗读，底栏朗读按钮变成暂停 / 继续图标。
+    private var readerSpeechPanelChrome: some View {
+        ReaderSpeechPanel(
+            speech: speech,
+            chapterTitle: model.title,
+            paragraphCount: model.paragraphs.count,
+            tint: readerChromeTint,
+            multiplier: ReaderSpeechRate.multiplier(rate: ttsSpeechRate, followsSystem: ttsFollowSystem),
+            timerMinutes: speechTimerRemaining,
+            timerRemaining: speechTimerRemaining,
+            stopsAtChapterEnd: speechUI.stopsAtChapterEnd,
+            voices: speechVoiceOptions,
+            selectedVoiceID: selectedSpeechVoiceID,
+            onClose: { withAnimation(.easeOut(duration: 0.2)) { speechUI.showsPanel = false } },
+            onRateChange: { changeSpeechRate($0) },
+            onTimerStep: { direction in
+                let current = speechUI.stopsAtChapterEnd ? 0 : speechTimerRemaining
+                setSpeechTimer(ReaderSpeechTimer.next(after: current, direction: direction))
+            },
+            onToggleChapterEnd: { setSpeechTimer(speechUI.stopsAtChapterEnd ? 0 : -1) },
+            onSelectVoice: { selectSpeechVoice($0) },
+            onOpenPlayer: { speechUI.showsPlayer = true },
+            onOpenRoles: { speechUI.showsRoles = true },
+            onOpenSettings: {
+                showsReaderMenu = false
+                quickStyleDestination = .speech
+            },
+            onStart: { toggleSpeech() }
+        )
+        .frame(maxWidth: 560)
+        .background { readerPanelGlass(RoundedRectangle(cornerRadius: 26, style: .continuous)) }
+        .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .onTapGesture {}
+        .padding(.horizontal, 12)
+        .padding(.bottom, 6)
+        .frame(maxWidth: .infinity)
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+        .background { Color.white.opacity(0.001).ignoresSafeArea(edges: .bottom).onTapGesture {} }
+    }
+
+    private var readerSpeechPlayer: some View {
+        ReaderSpeechPlayerView(
+            speech: speech,
+            bookName: book.name,
+            author: book.author,
+            coverURL: book.displayCoverUrl,
+            chapterTitle: model.title,
+            chapterNumber: model.readableNumber(at: model.currentIndex),
+            chapterCount: model.readableChapterCount,
+            paragraphCount: model.paragraphs.count,
+            chapters: model.chapters.enumerated().compactMap { item in
+                item.element.isVolume ? nil : ReaderSpeechChapterItem(id: item.offset, title: item.element.title)
+            },
+            currentChapterIndex: model.currentIndex,
+            multiplier: ReaderSpeechRate.multiplier(rate: ttsSpeechRate, followsSystem: ttsFollowSystem),
+            timerMinutes: speechTimerRemaining,
+            stopsAtChapterEnd: speechUI.stopsAtChapterEnd,
+            onRateChange: { changeSpeechRate($0) },
+            onSelectTimer: { setSpeechTimer($0) },
+            onSeekParagraph: { index in
+                guard model.paragraphs.indices.contains(index) else { return }
+                restartSpeech(at: model.paragraphs[index].id)
+            },
+            onSelectChapter: { speakChapter($0) },
+            onOpenSettings: {
+                speechUI.showsPlayer = false
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    showsReaderMenu = false
+                    quickStyleDestination = .speech
+                }
+            },
+            onStart: { toggleSpeech() },
+            onStop: { stopSpeechFromPanel() }
+        )
     }
 
     private func handleQuickStyleAction(_ action: ReaderQuickStyleAction) {
@@ -2450,7 +2558,117 @@ struct ReaderView: View {
         startConfiguredSpeech()
     }
 
-    private func startConfiguredSpeech() {
+    /// 底栏「朗读」：没在朗读就从本页开头开始读，并打开朗读面板。
+    private func openSpeechPanel() {
+        showsQuickStyle = false
+        showsBookActions = false
+        if !speech.isActive { toggleSpeech() }
+        withAnimation(.easeOut(duration: 0.2)) { speechUI.showsPanel = true }
+    }
+
+    private func stopSpeechFromPanel() {
+        speechStartGeneration &+= 1
+        speech.stop()
+        speechTimerTask?.cancel()
+        speechTimerRemaining = 0
+        speechUI.stopsAtChapterEnd = false
+        speechUI.showsPanel = false
+    }
+
+    private func changeSpeechRate(_ multiplier: Double) {
+        ttsFollowSystem = false
+        ttsSpeechRate = ReaderSpeechRate.rate(for: multiplier)
+        speech.updateRate(followsSystem: false, rate: ttsSpeechRate)
+    }
+
+    /// 定时关闭：分钟数；-1 表示本章读完停止；0 关闭定时。
+    private func setSpeechTimer(_ minutes: Int) {
+        speechTimerTask?.cancel()
+        speechTimerRemaining = 0
+        speechUI.stopsAtChapterEnd = minutes < 0
+        guard minutes > 0 else { return }
+        scheduleSpeechTimer(minutes: minutes)
+    }
+
+    private var speechVoiceOptions: [ReaderVoiceOption] {
+        var items = [ReaderVoiceOption(id: "sys:", title: "系统默认", group: "系统语音")]
+        items += SpeechVoiceCatalog.chineseVoices.map { voice in
+            let region: String = switch voice.language {
+            case "zh-CN": "普通话"
+            case "zh-HK": "粤语"
+            case "zh-TW": "台湾"
+            default: voice.language
+            }
+            return ReaderVoiceOption(id: "sys:" + voice.identifier, title: "\(voice.name) (\(region))", group: "系统语音")
+        }
+        items += httpTTSEngines.map { ReaderVoiceOption(id: "http:\($0.id)", title: $0.name, group: "在线朗读") }
+        return items
+    }
+
+    private var selectedSpeechVoiceID: String {
+        if let engine = selectedHTTPEngine { return "http:\(engine.id)" }
+        return "sys:" + systemTTSVoice
+    }
+
+    /// 「切换语音」：本书单独设过引擎就改本书的，否则改全局；正在朗读时从当前段落换声音接着读。
+    private func selectSpeechVoice(_ id: String) {
+        let engine: String
+        if id.hasPrefix("http:") {
+            engine = String(id.dropFirst(5))
+        } else {
+            engine = ""
+            systemTTSVoice = String(id.dropFirst(4))
+        }
+        if model.book.readConfig?.ttsEngine != nil {
+            let updated = model.setTTSEngine(engine)
+            Task { await library.addOrUpdate(updated) }
+        } else {
+            appTTSEngine = engine
+        }
+        restartSpeechAtCurrentParagraph()
+    }
+
+    /// 从正在读的段落重新开始（换声音、角色重新分析后）。
+    private func restartSpeechAtCurrentParagraph() {
+        guard speech.isActive else { return }
+        let index = speech.currentSegmentIndex
+        let position = model.paragraphs.indices.contains(index)
+            ? max(model.paragraphs[index].id, speechUI.firstSegmentStart ?? 0)
+            : readerPosition
+        restartSpeech(at: position)
+    }
+
+    private func restartSpeech(at position: Int) {
+        speechStartGeneration &+= 1
+        speech.stop()
+        readerPosition = min(max(position, 0), model.content.utf16.count)
+        configureSpeech()
+        startConfiguredSpeech(from: readerPosition)
+    }
+
+    /// 播放器目录里选一章：跳到那一章，从章首开始朗读。
+    private func speakChapter(_ index: Int) {
+        guard model.chapters.indices.contains(index) else { return }
+        speechStartGeneration &+= 1
+        speech.stop()
+        saveProgress(immediate: true)
+        resumesSpeechAfterChapterLoad = true
+        readerJumpPosition = nil
+        model.select(index: index)
+        readerPosition = 0
+    }
+
+    /// 朗读起点：当前页第一个字。翻页模式按本页的排版范围取页首，滚动模式取屏幕顶部的字。
+    /// （之前取「包含页首的那一段」的段首，这一段如果从上一页开始，就会翻回上一页从末尾那一行读起。）
+    private var speechStartPosition: Int {
+        if pageAnimation != 3,
+           let range = readerPageRanges.first(where: { readerPosition >= $0.location && readerPosition < NSMaxRange($0) }) {
+            return range.location
+        }
+        return readerPosition
+    }
+
+    private func startConfiguredSpeech(from explicitPosition: Int? = nil) {
         if readAloudByPage {
             guard !readerPageRanges.isEmpty else {
                 guard !model.content.isEmpty else { return }
@@ -2464,16 +2682,32 @@ struct ReaderView: View {
                 }
                 return
             }
-            let pageIndex = readerPageRanges.firstIndex { readerPosition < NSMaxRange($0) }
+            let position = explicitPosition ?? readerPosition
+            let pageIndex = readerPageRanges.firstIndex { position < NSMaxRange($0) }
                 ?? max(readerPageRanges.count - 1, 0)
             speechPageIndex = pageIndex
-            speakPage(at: pageIndex, from: readerPosition)
+            speakPage(at: pageIndex, from: explicitPosition ?? readerPageRanges[pageIndex].location)
             return
         }
-        let start = model.paragraphs.lastIndex(where: { $0.id <= readerPosition }) ?? 0
-        let text = model.paragraphs.indices.contains(start)
-            ? model.paragraphs[start...].map(\.text).joined(separator: "\n")
-            : model.content
+        let position = explicitPosition ?? speechStartPosition
+        let start = model.paragraphs.lastIndex(where: { $0.id <= position }) ?? 0
+        var lines = model.paragraphs.indices.contains(start) ? model.paragraphs[start...].map(\.text) : []
+        speechUI.firstSegmentStart = nil
+        if model.paragraphs.indices.contains(start), !lines.isEmpty {
+            // 起点在段落中间（这一段从上一页开始）：第一段只读本页这部分。
+            let paragraph = model.paragraphs[start]
+            let offset = position - paragraph.id
+            let length = (paragraph.text as NSString).length
+            if offset > 0, offset < length {
+                let rest = (paragraph.text as NSString).substring(from: offset)
+                if !rest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    lines[0] = rest
+                    speechUI.firstSegmentStart = position
+                    speechUI.firstSegmentParagraph = start
+                }
+            }
+        }
+        let text = lines.isEmpty ? model.content : lines.joined(separator: "\n")
         if let engine = selectedHTTPEngine {
             speech.speakHTTP(
                 engine: engine,
@@ -2539,6 +2773,13 @@ struct ReaderView: View {
     }
 
     private func continueSpeechToNextChapter() {
+        if speechUI.stopsAtChapterEnd {
+            // 定时「本章结束」：读完这一章就停。
+            speechUI.stopsAtChapterEnd = false
+            speechStartGeneration &+= 1
+            speech.stop()
+            return
+        }
         guard model.canGoNext else {
             speechTimerTask?.cancel()
             speechTimerRemaining = 0
@@ -2562,9 +2803,9 @@ struct ReaderView: View {
         readerPosition = model.requestedPosition
     }
 
-    private func scheduleSpeechTimer() {
+    private func scheduleSpeechTimer(minutes: Int? = nil) {
         speechTimerTask?.cancel()
-        speechTimerRemaining = ttsTimer
+        speechTimerRemaining = minutes ?? ttsTimer
         guard speechTimerRemaining > 0 else { return }
         speechTimerTask = Task { @MainActor in
             do {
@@ -2585,6 +2826,9 @@ struct ReaderView: View {
     }
 
     private func configureSpeech() {
+        if speech.artwork == nil, let cover = book.displayCoverUrl, let url = URL(string: cover) {
+            speech.artwork = CoverImageCache.shared.cachedImage(for: url)
+        }
         speech.allowsRoleAnalysis = true
         speech.availableHTTPEngines = httpTTSEngines
         speech.configure(
