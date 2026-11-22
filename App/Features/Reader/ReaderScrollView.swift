@@ -277,6 +277,8 @@ struct ReaderScrollView: UIViewRepresentable {
             let position: Int
             let inHeading: Bool
             let screenY: CGFloat
+            /// 锚点落在标题里时的字符位置（高级标题样式会把标题排成多行）。
+            var headingCharacter: Int = 0
         }
 
         private func captureAnchor() -> Anchor? {
@@ -298,13 +300,14 @@ struct ReaderScrollView: UIViewRepresentable {
                 chapter: chapter.chapter.id,
                 position: min(max(character - chapter.bodyStart, 0), chapter.chapter.content.utf16.count),
                 inHeading: character < chapter.bodyStart,
-                screenY: layout.frames[row].minY + lineY - block.top - view.contentOffset.y
+                screenY: layout.frames[row].minY + lineY - block.top - view.contentOffset.y,
+                headingCharacter: character < chapter.bodyStart ? character : 0
             )
         }
 
         private func offset(for anchor: Anchor, blocks: [ReaderScrollBlock], frames: [CGRect]) -> CGFloat? {
             guard let chapter = blocks.first(where: { $0.chapter.chapter.id == anchor.chapter })?.chapter else { return nil }
-            let character = anchor.inHeading ? 0 : ReaderPositionResolver.renderedLocation(
+            let character = anchor.inHeading ? min(anchor.headingCharacter, max(chapter.bodyStart - 1, 0)) : ReaderPositionResolver.renderedLocation(
                 position: anchor.position, prefixLength: chapter.bodyStart, renderedLength: chapter.storage.length
             )
             let glyph = chapter.manager.glyphIndexForCharacter(at: character)
