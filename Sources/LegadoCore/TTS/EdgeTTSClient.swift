@@ -52,6 +52,27 @@ public enum EdgeTTSClient {
         url.scheme?.lowercased() == scheme
     }
 
+    /// 第三方「微软发言人转发」网址（形如 `http://主机/tts?t=文字&v=zh-CN-XiaoxiaoNeural&r=0&p=0`）对应的内置 Edge 网址；
+    /// 不是这类网址时返回 nil。
+    public static func edgeEquivalent(of url: URL) -> URL? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              url.path.lowercased().hasSuffix("/tts"),
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
+        func value(_ name: String) -> String? { items.first { $0.name == name }?.value }
+        guard value("t") != nil,
+              let voice = value("v")?.trimmingCharacters(in: .whitespacesAndNewlines),
+              voice.hasSuffix("Neural"), voice.contains("-") else { return nil }
+        var components = URLComponents()
+        components.scheme = Self.scheme
+        components.host = "tts"
+        components.queryItems = [
+            URLQueryItem(name: "v", value: voice),
+            URLQueryItem(name: "r", value: value("r") ?? "0"),
+            URLQueryItem(name: "p", value: value("p") ?? "0")
+        ]
+        return components.url
+    }
+
     static func escapeXML(_ text: String) -> String {
         var output = ""
         output.reserveCapacity(text.count)

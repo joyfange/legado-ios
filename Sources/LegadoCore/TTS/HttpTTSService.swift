@@ -142,9 +142,6 @@ public actor HttpTTSService {
         try Self.requireLoginFields(engine)
         let source = engine.bookSourceAdapter
         let cacheKey = try Self.cacheKey(engine: engine, text: text, speechRate: speechRate)
-        if let data = await cache.data(for: cacheKey) {
-            return .init(data: data, contentType: engine.contentType, finalURL: cacheURL(engine: engine))
-        }
         let context = URLTemplateContext(
             key: text,
             variables: [
@@ -153,6 +150,21 @@ public actor HttpTTSService {
             ],
             source: source
         )
+        // Next 引擎一类的「微软发言人转发服务器」（…/tts?t=文字&v=zh-CN-…Neural）大多已失效或改成返回自己的广告音频，
+        // 读一段就卡住、一直播放无关内容。识别出这类网址时直接连内置的微软 Edge 朗读（同一个发言人和语速），
+        // 并且不用旧缓存（旧缓存里可能存的就是广告音频）。
+        if let edgeURL = edgeForwardURL(engine: engine, text: text, speechRate: speechRate) {
+            let edgeKey = cacheKey + "#edge"
+            if let data = await cache.data(for: edgeKey) {
+                return .init(data: data, contentType: "audio/mpeg", finalURL: edgeURL)
+            }
+            let data = try await EdgeTTSClient.synthesize(text: text, options: .init(url: edgeURL))
+            await cache.store(data, for: edgeKey)
+            return .init(data: data, contentType: "audio/mpeg", finalURL: edgeURL)
+        }
+        if let data = await cache.data(for: cacheKey) {
+            return .init(data: data, contentType: engine.contentType, finalURL: cacheURL(engine: engine))
+        }
         var lastError: Error = HttpTTSServiceError.emptyText
         for attempt in 0..<6 {
             try Task.checkCancellation()
@@ -232,6 +244,11 @@ public actor HttpTTSService {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw HttpTTSServiceError.emptyText }
         try Self.requireLoginFields(engine)
+        if edgeForwardURL(engine: engine, text: text, speechRate: speechRate) != nil {
+            // 转发服务器网址改走内置 Edge（见 audio(...)）。
+            let value = try await audio(engine: engine, text: text, speechRate: speechRate)
+            return Self.bufferedStream(data: value.data, contentType: value.contentType, finalURL: value.finalURL)
+        }
         let cacheKey = try Self.cacheKey(engine: engine, text: text, speechRate: speechRate)
         if let data = await cache.data(for: cacheKey) {
             return Self.bufferedStream(
@@ -323,6 +340,19 @@ public actor HttpTTSService {
         if !missing.isEmpty {
             throw HttpTTSServiceError.missingLoginFields(engine: engine.name, fields: missing)
         }
+    }
+
+    /// 朗读源拼出的网址是第三方微软发言人转发服务器时，返回对应的内置 Edge 网址。
+    private func edgeForwardURL(engine: HttpTTS, text: String, speechRate: Int) -> URL? {
+        let source = engine.bookSourceAdapter
+        let context = URLTemplateContext(
+            key: text,
+            variables: ["speakText": text, "speakSpeed": String(speechRate)],
+            source: source
+        )
+        guard let headers = try? BookSourceHeaderResolver().resolve(source),
+              let probe = try? urlBuilder.prepare(engine.url, context: context, defaultHeaders: headers) else { return nil }
+        return EdgeTTSClient.edgeEquivalent(of: probe.url)
     }
 
     private static func cacheKey(engine: HttpTTS, text: String, speechRate: Int) throws -> String {

@@ -137,11 +137,13 @@ struct ReaderView: View {
     @AppStorage("readerTextCenter") private var centerText = false
     @AppStorage("readerParagraphBlankLines") private var paragraphBlankLines = 0
     @AppStorage("readerTipCustomFont") private var tipCustomFont = false
+    @AppStorage(ReaderTipLayoutStore.revisionKey) private var tipLayoutRevision = 0
+    @State private var tipEditor = ReaderTipEditorState()
     @AppStorage("readerBackgroundRevision") private var backgroundRevision = 0
     @AppStorage(ReaderThemeLibrary.overridesKey) private var presetOverridesData = Data()
     @AppStorage(ReaderThemeLibrary.userThemesKey) private var userThemesData = Data()
     @AppStorage("autoReadSpeed") private var autoReadSpeed = 10
-    @AppStorage("ttsFollowSys") private var ttsFollowSystem = true
+    @AppStorage("ttsFollowSys") private var ttsFollowSystem = false
     @AppStorage("ttsSpeechRate") private var ttsSpeechRate = 5
     @AppStorage("appTtsEngine") private var appTTSEngine = ""
     @AppStorage("systemTtsVoice") private var systemTTSVoice = ""
@@ -262,8 +264,12 @@ struct ReaderView: View {
                 VStack(spacing: 0) {
                     readerTopChrome
                     if showsBookActions {
+                        // 参考应用：卡片从右上角的封面按钮处缩放 + 淡入展开，收起时缩回按钮；整张卡片作为一层动画，
+                        // 不再从顶部滑下（之前图标先出现、底板后出现，收起时还会在左上角留下残影）。
                         bookActionsCard
-                            .transition(.move(edge: .top).combined(with: .opacity))
+                            .compositingGroup()
+                            .transition(.scale(scale: 0.72, anchor: .topTrailing).combined(with: .opacity))
+                            .zIndex(1)
                     }
                 }
                 .transition(.move(edge: .top).combined(with: .opacity))
@@ -291,7 +297,7 @@ struct ReaderView: View {
             }
         }
         .animation(.easeOut(duration: 0.2), value: readerNotice)
-        .animation(.easeOut(duration: 0.2), value: showsBookActions)
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: showsBookActions)
         .animation(.easeOut(duration: 0.22), value: showsReaderMenu)
         .onAppear {
             LegadoCrashLog.mark("阅读页出现 翻页 \(pageAnimation) 主题 \(theme) 方向 \(screenOrientation) 亮度 \(storedReaderBrightness) 简繁 \(chineseConverterType)")
@@ -555,6 +561,13 @@ struct ReaderView: View {
         .onChange(of: readAloudByPage) { _ in
             restartSpeechAfterReaderLayoutChange()
         }
+        .onChange(of: ttsSpeechRate) { rate in
+            // 设置页里改语速：正在朗读时立即生效（系统语音从当前句重读，在线朗读从下一段起）。
+            if speech.isActive { speech.updateRate(followsSystem: ttsFollowSystem, rate: rate) }
+        }
+        .onChange(of: ttsFollowSystem) { follows in
+            if speech.isActive { speech.updateRate(followsSystem: follows, rate: ttsSpeechRate) }
+        }
     }
 
     private var readerBodyStage6: AnyView { AnyView(readerBodyStage6Content) }
@@ -710,9 +723,22 @@ struct ReaderView: View {
             .background(backgroundColor.ignoresSafeArea())
         } else {
             VStack(spacing: 0) {
-                if headerVisible { readerTipBar(isHeader: true) }
+                if headerVisible || tipEditor.editing { readerTipBar(isHeader: true) }
                 readerSurface
-                if footerVisible { readerTipBar(isHeader: false) }
+                    .overlay {
+                        if tipEditor.editing { readerTipEditorOverlay }
+                    }
+                if footerVisible || tipEditor.editing { readerTipBar(isHeader: false) }
+            }
+            .sheet(isPresented: $tipEditor.showsAdd) {
+                ReaderTipAddSheet(firstPage: tipEditor.firstPage) { kind in addTipComponent(kind) }
+            }
+            .sheet(item: $tipEditor.editingComponent) { component in
+                ReaderTipTextEditor(component: component) { text in
+                    mutateTipLayout { items in
+                        if let index = items.firstIndex(where: { $0.id == component.id }) { items[index].text = text }
+                    }
+                }
             }
             .frame(maxWidth: readingColumnMaxWidth)
             .frame(maxWidth: .infinity)
@@ -1039,7 +1065,136 @@ struct ReaderView: View {
     }
 
 
+    @ViewBuilder
     private func readerTipBar(isHeader: Bool) -> some View {
+        let _ = tipLayoutRevision
+        let layout = ReaderTipLayoutStore.load()
+        if layout.enabled || tipEditor.editing {
+            readerTipComponentBar(isHeader: isHeader, layout: layout)
+        } else {
+            readerTipSlotBar(isHeader: isHeader)
+        }
+    }
+
+    /// 组件布局的页眉 / 页脚（参考应用）：章节首页和正文页各一套，组件按位置摆放。
+    private func readerTipComponentBar(isHeader: Bool, layout: ReaderTipLayout) -> some View {
+        let firstPage = tipEditor.editing ? tipEditor.firstPage : (pageAnimation != 3 && currentPage == 1)
+        let components = layout.components(firstPage: firstPage)
+        let needsSeconds = components.contains { $0.kind == .timeSeconds }
+        return TimelineView(.periodic(from: .now, by: needsSeconds ? 1 : 30)) { context in
+            ReaderTipBandView(
+                components: components,
+                values: readerTipValues(date: context.date),
+                color: foregroundColor,
+                editing: tipEditor.editing,
+                selectedID: tipEditor.selectedID,
+                onSelect: { tipEditor.selectedID = $0 },
+                onMove: { id, x, band in
+                    mutateTipLayout { items in
+                        if let index = items.firstIndex(where: { $0.id == id }) {
+                            items[index].x = x
+                            items[index].band = band
+                        }
+                    }
+                },
+                onEdit: { tipEditor.editingComponent = $0 },
+                onDelete: { id in
+                    tipEditor.selectedID = nil
+                    mutateTipLayout { items in items.removeAll { $0.id == id } }
+                },
+                switchBandDistance: UIScreen.main.bounds.height * 0.3,
+                band: isHeader ? 0 : 1
+            )
+            .font(ReaderTipFont.font(path: fontPath, enabled: tipCustomFont))
+            .foregroundStyle(foregroundColor)
+            .padding(.leading, isHeader ? headerPaddingLeft : footerPaddingLeft)
+            .padding(.trailing, isHeader ? headerPaddingRight : footerPaddingRight)
+            .overlay(alignment: .bottom) {
+                if isHeader ? showHeaderLine : showFooterLine { Divider().overlay(foregroundColor.opacity(0.35)) }
+            }
+            .padding(.top, isHeader ? headerPaddingTop : footerPaddingTop)
+            .padding(.bottom, isHeader ? headerPaddingBottom : footerPaddingBottom)
+        }
+        .allowsHitTesting(tipEditor.editing)
+        .zIndex(tipEditor.editing ? 2 : 0)
+    }
+
+    private func readerTipValues(date: Date) -> ReaderTipValues {
+        let batteryValue = UIDevice.current.batteryLevel
+        let chapterCount = max(model.readableChapterCount, 1)
+        let readableIndex = model.readableNumber(at: model.currentIndex)
+        return ReaderTipValues(
+            bookName: book.name,
+            chapterTitle: model.title,
+            page: currentPage,
+            totalPages: totalPages,
+            chapterNumber: readableIndex,
+            chapterCount: chapterCount,
+            chapterFraction: chapterSliderFraction,
+            totalFraction: chapterProgress,
+            date: date,
+            battery: batteryValue >= 0 ? Int((batteryValue * 100).rounded()) : 100,
+            readingSeconds: max(Int(date.timeIntervalSince(tipEditor.openedAt)), 0)
+        )
+    }
+
+    /// 编辑页眉页脚时盖在正文上：轻点空白处取消选中，中间是「首页 / 正文」、添加组件、退出编辑。
+    private var readerTipEditorOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.06)
+                .contentShape(Rectangle())
+                .onTapGesture { tipEditor.selectedID = nil }
+            ReaderTipEditToolbar(
+                editsFirstPage: Binding(get: { tipEditor.firstPage },
+                                        set: { tipEditor.firstPage = $0; tipEditor.selectedID = nil }),
+                tint: readerChromeTint,
+                background: backgroundColor,
+                dark: resolvedStyle.isDark,
+                onAdd: { tipEditor.showsAdd = true },
+                onMore: {
+                    tipEditor.editing = false
+                    tipEditor.selectedID = nil
+                    quickStyleDestination = .headerFooter
+                },
+                onExit: {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        tipEditor.editing = false
+                        tipEditor.selectedID = nil
+                    }
+                }
+            )
+        }
+        .transition(.opacity)
+    }
+
+    private func mutateTipLayout(_ change: (inout [ReaderTipComponent]) -> Void) {
+        var layout = ReaderTipLayoutStore.load()
+        layout.enabled = true
+        layout.update(firstPage: tipEditor.firstPage, change)
+        ReaderTipLayoutStore.save(layout)
+    }
+
+    private func addTipComponent(_ kind: ReaderTipKind) {
+        let component = ReaderTipComponent(kind: kind, band: 1, x: 0.5,
+                                           text: kind == .customDate ? "MM-dd HH:mm" : "")
+        mutateTipLayout { $0.append(component) }
+        tipEditor.selectedID = component.id
+        if kind.isEditable {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { tipEditor.editingComponent = component }
+        }
+    }
+
+    private func enterTipEditor() {
+        showsReaderMenu = false
+        withAnimation(.easeOut(duration: 0.2)) {
+            tipEditor.firstPage = pageAnimation != 3 && currentPage == 1
+            tipEditor.selectedID = nil
+            tipEditor.editing = true
+        }
+    }
+
+    /// 原来的「页眉左 / 中 / 右」固定位置（设置里关掉组件布局时用）。
+    private func readerTipSlotBar(isHeader: Bool) -> some View {
         TimelineView(.periodic(from: .now, by: 30)) { context in
             readerTipRow(
                 isHeader ? [tipHeaderLeft, tipHeaderMiddle, tipHeaderRight] : [tipFooterLeft, tipFooterMiddle, tipFooterRight],
@@ -1251,13 +1406,17 @@ struct ReaderView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("搜索正文")
                 if speech.isActive {
-                    readerChatButton(nil, symbol: speech.isSpeaking ? "pause.fill" : "play.fill", label: "朗读面板") { openSpeechPanel() }
+                    readerChatButton(nil, symbol: "waveform", label: "停止朗读") { tapSpeechButton() }
                 } else {
-                    readerChatButton(.tts, symbol: "waveform", label: "朗读") { openSpeechPanel() }
+                    readerChatButton(.tts, symbol: "speaker.wave.2", label: "朗读") { tapSpeechButton() }
                 }
-                readerChatButton(.style, symbol: "textformat.size", label: "外观") {
-                    showsReaderMenu = false
-                    showsStyleControls = true
+                readerChatButton(.style, symbol: "textformat.size", label: speech.isActive ? "朗读面板" : "外观") {
+                    if speech.isActive {
+                        openSpeechPanel()
+                    } else {
+                        showsReaderMenu = false
+                        showsStyleControls = true
+                    }
                 }
                 Menu {
                     Button {
@@ -1314,7 +1473,7 @@ struct ReaderView: View {
     private var readerCoverButton: some View {
         Button {
             showsQuickStyle = false
-            withAnimation(.easeOut(duration: 0.2)) { showsBookActions.toggle() }
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) { showsBookActions.toggle() }
         } label: {
             BookCoverArtwork(title: book.name, author: book.author, remoteURL: book.displayCoverUrl, width: 40, height: 56)
                 .frame(width: 38, height: 38, alignment: .center)
@@ -1369,80 +1528,8 @@ struct ReaderView: View {
             }
             .padding(12)
             .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(readerChromeTint.opacity(0.05)))
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 4), spacing: 12) {
-                bookAction("arrow.clockwise", "刷新", enabled: !model.isLoading && model.canEditContent) {
-                    showsBookActions = false
-                    refreshCurrentChapter()
-                }
-                bookAction("list.bullet.rectangle", "刷新目录", enabled: model.canEditContent && !isRefreshingToc) {
-                    showsBookActions = false
-                    refreshTableOfContents()
-                }
-                bookAction("trash.circle", "清缓存并刷新", enabled: !model.isLoading && model.canEditContent) {
-                    showsBookActions = false
-                    clearCacheAndRefresh()
-                }
-                bookAction("arrow.triangle.2.circlepath", "换源", enabled: model.canEditContent) {
-                    afterBookActions { openSourceSwitch() }
-                }
-                bookAction("wand.and.stars", "替换净化") {
-                    afterBookActions { showsReplaceRules = true }
-                }
-                bookAction("bookmark", "书签列表") {
-                    afterBookActions { showsBookmarks = true }
-                }
-                bookAction("safari", "浏览器打开", enabled: chapterWebURL != nil) {
-                    showsBookActions = false
-                    if let url = chapterWebURL { openURL(url) }
-                }
-                bookAction(bookmarkSaved ? "bookmark.fill" : "bookmark.circle", bookmarkSaved ? "取消书签" : "添加书签",
-                           enabled: !isSavingBookmark) {
-                    toggleBookmark()
-                }
-                bookAction("square.and.pencil", "编辑正文", enabled: model.canEditContent && !model.content.isEmpty) {
-                    afterBookActions {
-                        editedContent = model.content
-                        contentEditError = nil
-                        showsContentEditor = true
-                    }
-                }
-                bookAction(isAutoReading ? "stop.circle" : "play.circle", isAutoReading ? "停止自动阅读" : "自动阅读") {
-                    if isAutoReading {
-                        isAutoReading = false
-                        showsBookActions = false
-                    } else {
-                        afterBookActions { showsAutoReadControls = true }
-                    }
-                }
-                bookAction(resolvedStyle.isDark ? "sun.max" : "moon",
-                           resolvedStyle.isDark ? "切换为日间" : "切换为夜间",
-                           enabled: themeMode != "3") {
-                    toggleNightTheme()
-                }
-                if isLocalEPUB {
-                    bookAction("photo.on.rectangle", "本章插图") {
-                        afterBookActions { illustrationChapter = model.currentChapter }
-                    }
-                }
-                // 书源自带的评论 / 功能入口（番茄等书源的 callBackJs 与评论函数），和安卓「阅读」一致。
-                if model.hasSourceCallback {
-                    bookAction("text.bubble", "书评") {
-                        afterBookActions { openSourceScript(sourceEventScript("clickBookName")) }
-                    }
-                    bookAction("square.grid.2x2", "作品功能") {
-                        afterBookActions { openSourceScript(sourceEventScript("clickCustomButton")) }
-                    }
-                }
-                if model.sourceDefines("getChapComments") {
-                    bookAction("bubble.left.and.bubble.right", "本章章评") {
-                        afterBookActions { openSourceScript(chapterCommentScript("getChapComments")) }
-                    }
-                }
-                if model.sourceDefines("getAuthorSay") {
-                    bookAction("pencil.and.outline", "作家说") {
-                        afterBookActions { openSourceScript(chapterCommentScript("getAuthorSay")) }
-                    }
-                }
+            ReaderBookActionGrid(items: bookActionItems, columns: 4) { item in
+                bookAction(item.icon, item.title, enabled: item.enabled, action: item.action)
             }
         }
         .foregroundStyle(readerChromeTint)
@@ -1529,6 +1616,85 @@ struct ReaderView: View {
         }
     }
 
+    /// 书籍操作网格里的项（先算出列表再按行排：LazyVGrid 的格子会各自做出现动画，和卡片本身的动画错开，出现「图标先浮出来」的残影）。
+    private var bookActionItems: [ReaderBookActionItem] {
+        var items: [ReaderBookActionItem] = []
+        items.append(ReaderBookActionItem("arrow.clockwise", "刷新", enabled: !model.isLoading && model.canEditContent, action: {
+            showsBookActions = false
+            refreshCurrentChapter()
+        }))
+        items.append(ReaderBookActionItem("list.bullet.rectangle", "刷新目录", enabled: model.canEditContent && !isRefreshingToc, action: {
+            showsBookActions = false
+            refreshTableOfContents()
+        }))
+        items.append(ReaderBookActionItem("trash.circle", "清缓存并刷新", enabled: !model.isLoading && model.canEditContent, action: {
+            showsBookActions = false
+            clearCacheAndRefresh()
+        }))
+        items.append(ReaderBookActionItem("arrow.triangle.2.circlepath", "换源", enabled: model.canEditContent, action: {
+            afterBookActions { openSourceSwitch() }
+        }))
+        items.append(ReaderBookActionItem("wand.and.stars", "替换净化", action: {
+            afterBookActions { showsReplaceRules = true }
+        }))
+        items.append(ReaderBookActionItem("bookmark", "书签列表", action: {
+            afterBookActions { showsBookmarks = true }
+        }))
+        items.append(ReaderBookActionItem("safari", "浏览器打开", enabled: chapterWebURL != nil, action: {
+            showsBookActions = false
+            if let url = chapterWebURL { openURL(url) }
+        }))
+        items.append(ReaderBookActionItem(bookmarkSaved ? "bookmark.fill" : "bookmark.circle", bookmarkSaved ? "取消书签" : "添加书签",
+                   enabled: !isSavingBookmark, action: {
+            toggleBookmark()
+        }))
+        items.append(ReaderBookActionItem("square.and.pencil", "编辑正文", enabled: model.canEditContent && !model.content.isEmpty, action: {
+            afterBookActions {
+                editedContent = model.content
+                contentEditError = nil
+                showsContentEditor = true
+            }
+        }))
+        items.append(ReaderBookActionItem(isAutoReading ? "stop.circle" : "play.circle", isAutoReading ? "停止自动阅读" : "自动阅读", action: {
+            if isAutoReading {
+                isAutoReading = false
+                showsBookActions = false
+            } else {
+                afterBookActions { showsAutoReadControls = true }
+            }
+        }))
+        items.append(ReaderBookActionItem(resolvedStyle.isDark ? "sun.max" : "moon",
+                   resolvedStyle.isDark ? "切换为日间" : "切换为夜间",
+                   enabled: themeMode != "3", action: {
+            toggleNightTheme()
+        }))
+        if isLocalEPUB {
+            items.append(ReaderBookActionItem("photo.on.rectangle", "本章插图", action: {
+                afterBookActions { illustrationChapter = model.currentChapter }
+            }))
+        }
+        // 书源自带的评论 / 功能入口（番茄等书源的 callBackJs 与评论函数），和安卓「阅读」一致。
+        if model.hasSourceCallback {
+            items.append(ReaderBookActionItem("text.bubble", "书评", action: {
+                afterBookActions { openSourceScript(sourceEventScript("clickBookName")) }
+            }))
+            items.append(ReaderBookActionItem("square.grid.2x2", "作品功能", action: {
+                afterBookActions { openSourceScript(sourceEventScript("clickCustomButton")) }
+            }))
+        }
+        if model.sourceDefines("getChapComments") {
+            items.append(ReaderBookActionItem("bubble.left.and.bubble.right", "本章章评", action: {
+                afterBookActions { openSourceScript(chapterCommentScript("getChapComments")) }
+            }))
+        }
+        if model.sourceDefines("getAuthorSay") {
+            items.append(ReaderBookActionItem("pencil.and.outline", "作家说", action: {
+                afterBookActions { openSourceScript(chapterCommentScript("getAuthorSay")) }
+            }))
+        }
+        return items
+    }
+
     private func bookAction(_ icon: String, _ title: String, enabled: Bool = true,
                             action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -1561,10 +1727,11 @@ struct ReaderView: View {
                     showsTableOfContents = true
                 }
                 .accessibilityIdentifier("reader.toolbar.toc")
+                // 参考应用：轻点「朗读」直接从本页开头读（图标变成声波），再点一次停止；朗读面板从「大小」打开。
                 readerBarIcon(speech.isActive ? nil : .tts,
-                              symbol: speech.isSpeaking ? "pause.fill" : (speech.isPaused ? "play.fill" : "waveform"),
-                              label: speech.isActive ? "朗读面板" : "朗读",
-                              isActive: speech.isActive) { openSpeechPanel() }
+                              symbol: speech.isActive ? "waveform" : "speaker.wave.2",
+                              label: speech.isActive ? "停止朗读" : "朗读",
+                              isActive: speech.isActive) { tapSpeechButton() }
                 .accessibilityIdentifier("reader.toolbar.speech")
                 readerBarIcon(.search, symbol: "magnifyingglass", label: "搜索") {
                     showsReaderMenu = false
@@ -1573,7 +1740,12 @@ struct ReaderView: View {
                 .accessibilityIdentifier("reader.toolbar.search")
                 Button {
                     showsBookActions = false
-                    withAnimation(.easeOut(duration: 0.2)) { showsQuickStyle = true }
+                    // 正在朗读时「大小」打开朗读面板（和参考应用一致），没在朗读时打开字号 / 主题面板。
+                    if speech.isActive {
+                        openSpeechPanel()
+                    } else {
+                        withAnimation(.easeOut(duration: 0.2)) { showsQuickStyle = true }
+                    }
                 } label: {
                     Group {
                         if appTheme.customization?.readerToolbarIcon(.style, dark: readerIsDark) != nil {
@@ -1729,6 +1901,9 @@ struct ReaderView: View {
             showsStyleControls = true
         case .spacing:
             break
+        case .headerFooter:
+            // 参考应用：页眉页脚在阅读页里原地编辑（拖动摆放组件）。
+            enterTipEditor()
         default:
             showsReaderMenu = false
             quickStyleDestination = action
@@ -2558,7 +2733,18 @@ struct ReaderView: View {
         startConfiguredSpeech()
     }
 
-    /// 底栏「朗读」：没在朗读就从本页开头开始读，并打开朗读面板。
+    /// 底栏「朗读」：没在朗读就从本页第一行开始读，正在朗读就停止（不弹面板）。
+    private func tapSpeechButton() {
+        showsQuickStyle = false
+        showsBookActions = false
+        if speech.isActive {
+            stopSpeechFromPanel()
+        } else {
+            toggleSpeech()
+        }
+    }
+
+    /// 朗读面板：正在朗读时轻点「大小」打开。
     private func openSpeechPanel() {
         showsQuickStyle = false
         showsBookActions = false
@@ -3339,5 +3525,43 @@ private struct ReaderPanelAppearanceModifier: ViewModifier {
 extension View {
     func readerPanelAppearance(_ enabled: Bool) -> some View {
         modifier(ReaderPanelAppearanceModifier(enabled: enabled))
+    }
+}
+
+
+/// 书籍操作卡片里的一个操作。
+struct ReaderBookActionItem: Identifiable {
+    let icon: String
+    let title: String
+    var enabled: Bool = true
+    let action: () -> Void
+    var id: String { title }
+
+    init(_ icon: String, _ title: String, enabled: Bool = true, action: @escaping () -> Void) {
+        self.icon = icon
+        self.title = title
+        self.enabled = enabled
+        self.action = action
+    }
+}
+
+/// 不用 LazyVGrid 的等宽网格：所有格子和卡片一起出现、一起消失。
+struct ReaderBookActionGrid<Cell: View>: View {
+    let items: [ReaderBookActionItem]
+    let columns: Int
+    @ViewBuilder let cell: (ReaderBookActionItem) -> Cell
+
+    var body: some View {
+        let rows = stride(from: 0, to: items.count, by: columns).map { Array(items[$0..<min($0 + columns, items.count)]) }
+        VStack(spacing: 12) {
+            ForEach(rows.indices, id: \.self) { index in
+                HStack(spacing: 4) {
+                    ForEach(rows[index]) { item in cell(item) }
+                    ForEach(0..<(columns - rows[index].count), id: \.self) { _ in
+                        Color.clear.frame(maxWidth: .infinity, minHeight: 58)
+                    }
+                }
+            }
+        }
     }
 }

@@ -21,6 +21,17 @@ struct EdgeTTSTests {
         #expect(fallback.ratePercent == 0)
     }
 
+    @Test func forwardingServerURLMapsToBuiltInEdge() throws {
+        let forward = try #require(URL(string: "http://171.113.113.119:8085/tts?t=%E4%BD%A0%E5%A5%BD&v=zh-CN-YunxiNeural&r=-20&p=0&s=&api_key="))
+        let edge = try #require(EdgeTTSClient.edgeEquivalent(of: forward))
+        #expect(EdgeTTSClient.isEdgeURL(edge))
+        let options = EdgeTTSClient.Options(url: edge)
+        #expect(options.voice == "zh-CN-YunxiNeural")
+        #expect(options.ratePercent == -20)
+        #expect(EdgeTTSClient.edgeEquivalent(of: try #require(URL(string: "https://tts.baidu.com/text2audio?tex=a"))) == nil)
+        #expect(EdgeTTSClient.edgeEquivalent(of: try #require(URL(string: "http://host/tts?t=a&v=custom"))) == nil)
+    }
+
     @Test func ssmlEscapesTextAndSplitsLongInput() {
         let ssml = EdgeTTSClient.ssml("a<b & 'c'", options: .init())
         #expect(ssml.contains("a&lt;b &amp; &apos;c&apos;"))

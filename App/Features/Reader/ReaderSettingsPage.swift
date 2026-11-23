@@ -275,6 +275,7 @@ private struct ReaderThemeSettingsTab: View {
     @AppStorage("headerMode") private var headerMode = 0
     @AppStorage("footerMode") private var footerMode = 0
     @AppStorage("tipHeaderLeft") private var tipHeaderLeft = 2
+    @AppStorage(ReaderTipLayoutStore.revisionKey) private var tipLayoutRevision = 0
     @AppStorage("tipHeaderMiddle") private var tipHeaderMiddle = 0
     @AppStorage("tipHeaderRight") private var tipHeaderRight = 3
     @AppStorage("tipFooterLeft") private var tipFooterLeft = 1
@@ -826,6 +827,15 @@ private struct ReaderThemeSettingsTab: View {
 
     private var tipSection: some View {
         AppearanceGroup("页眉页脚", prominent: true) {
+            AppearanceToggleRow(title: "组件布局", isOn: Binding(
+                get: { tipLayoutRevision >= 0 && ReaderTipLayoutStore.load().enabled },
+                set: { value in
+                    var layout = ReaderTipLayoutStore.load()
+                    layout.enabled = value
+                    ReaderTipLayoutStore.save(layout)
+                }
+            ))
+            ReaderSettingsFootnote(text: "开启后页眉页脚由组件组成：在阅读页「大小 → 页眉页脚」里添加书名、进度、时间、电量等组件，按住拖到任意位置，章节首页和正文页可以分别设置。关闭后用下面的「页眉左 / 中 / 右」。")
             Group {
                 AppearancePickerRow(title: "页眉显示", options: [(0, "状态栏显示时隐藏"), (1, "显示"), (2, "隐藏")], selection: $headerMode)
                 AppearancePickerRow(title: "页脚显示", options: [(0, "显示"), (1, "隐藏")], selection: $footerMode)
@@ -856,7 +866,10 @@ private struct ReaderThemeSettingsTab: View {
             }
             .buttonStyle(.plain)
             .confirmationDialog("页眉页脚恢复默认？", isPresented: $confirmsTipReset, titleVisibility: .visible) {
-                Button("恢复默认设置", role: .destructive) { ReaderThemeStore.resetTipSettings() }
+                Button("恢复默认设置", role: .destructive) {
+                    ReaderThemeStore.resetTipSettings()
+                    ReaderTipLayoutStore.reset()
+                }
                 Button("取消", role: .cancel) {}
             }
             ReaderSettingsFootnote(text: "「组件使用自定义字体」开启后，页眉页脚的文字也用阅读正文的字体。")
@@ -1243,7 +1256,7 @@ private struct ReaderSpeechSettingsTab: View {
     @ObservedObject private var status = ReaderSpeechStatus.shared
     @AppStorage("appTtsEngine") private var appTTSEngine = ""
     @AppStorage("systemTtsVoice") private var systemTTSVoice = ""
-    @AppStorage("ttsFollowSys") private var ttsFollowSystem = true
+    @AppStorage("ttsFollowSys") private var ttsFollowSystem = false
     @AppStorage("ttsSpeechRate") private var ttsSpeechRate = 5
     @AppStorage("readAloudByPage") private var readAloudByPage = false
     @AppStorage("streamReadAloudAudio") private var streamReadAloudAudio = true
@@ -1269,7 +1282,11 @@ private struct ReaderSpeechSettingsTab: View {
     /// 存储的语速 0～45 对应 0.5x～5.0x（与朗读控制器的 (rate + 5) / 10 一致）。
     private var rateBinding: Binding<Double> {
         Binding(get: { Double(ttsSpeechRate + 5) / 10 },
-                set: { ttsSpeechRate = min(max(Int(($0 * 10).rounded()) - 5, 0), 45) })
+                set: {
+                    // 拖动 / 加减语速就是要自己定语速：自动关掉「语速跟随系统」。
+                    ttsFollowSystem = false
+                    ttsSpeechRate = min(max(Int(($0 * 10).rounded()) - 5, 0), 45)
+                })
     }
 
     private var preloadBinding: Binding<Double> {
@@ -1319,7 +1336,9 @@ private struct ReaderSpeechSettingsTab: View {
                                 selection: $systemTTSVoice)
             AppearanceToggleRow(title: "语速跟随系统", isOn: $ttsFollowSystem)
             ReaderStepperSliderRow(title: "朗读速度", value: rateBinding, range: 0.5...5.0, step: 0.1,
-                                   unit: "x", note: "范围：0.5x - 5.0x", disabled: ttsFollowSystem)
+                                   unit: "x", note: ttsFollowSystem
+                                       ? "范围：0.5x - 5.0x。现在跟随系统语速，调整这里会自动改为自定义语速"
+                                       : "范围：0.5x - 5.0x")
             ReaderStepperSliderRow(title: "音调", value: $pitch, range: 0.5...2.0, step: 0.1,
                                    note: "范围：0.5 - 2.0（0.5=低沉，1.0=正常，2.0=高亮），作用于系统 TTS")
             ReaderStepperSliderRow(title: "预加载段落", value: preloadBinding, range: 1...10, step: 1,
@@ -1357,7 +1376,7 @@ private struct ReaderSpeechSettingsTab: View {
     private func resetDefaults() {
         appTTSEngine = ""
         systemTTSVoice = ""
-        ttsFollowSystem = true
+        ttsFollowSystem = false
         ttsSpeechRate = 5
         pitch = 1.0
         preloadCount = 3
