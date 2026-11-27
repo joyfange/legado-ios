@@ -442,11 +442,21 @@ extension UIColor {
 }
 
 enum ReaderTitleRenderer {
+    /// 标题正则编译一次复用：每次重绘标题都重新编译正则会拖慢翻页。
+    nonisolated(unsafe) private static let expressionCache = NSCache<NSString, NSRegularExpression>()
+
+    private static func cachedExpression(_ pattern: String) -> NSRegularExpression? {
+        if let cached = expressionCache.object(forKey: pattern as NSString) { return cached }
+        guard let expression = try? NSRegularExpression(pattern: pattern) else { return nil }
+        expressionCache.setObject(expression, forKey: pattern as NSString)
+        return expression
+    }
+
     /// 把「第二章 木鸢」拆成章节数「第二章」和章节名「木鸢」；拆不出来时章节数为空、章节名是整个标题。
     static func split(_ title: String, regex: String) -> (number: String, name: String) {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let pattern = regex.isEmpty ? ReaderTitleStyleConfig.defaultRegex : regex
-        guard let expression = try? NSRegularExpression(pattern: pattern),
+        guard let expression = cachedExpression(pattern),
               let match = expression.firstMatch(in: trimmed, range: NSRange(location: 0, length: (trimmed as NSString).length)),
               match.numberOfRanges >= 2 else {
             return ("", trimmed)

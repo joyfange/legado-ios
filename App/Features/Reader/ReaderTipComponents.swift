@@ -200,11 +200,15 @@ struct ReaderTipValues {
         text.count > limit ? String(text.prefix(limit - 1)) + "…" : text
     }
 
+    /// 页眉页脚每次刷新都会用到，编译一次复用（之前每次重绘都重新编译正则）。
+    nonisolated(unsafe) private static let shortChapterRegex = try? NSRegularExpression(
+        pattern: "^\\s*(第[\\d零一二三四五六七八九十百千万〇两]+[章节回卷集部篇]|Chapter\\s*\\d+|\\d+[.、])\\s*",
+        options: [.caseInsensitive])
+
     /// 「第二章 木鸢」→「木鸢」；拆不出来时原样返回。
     static func shortChapter(_ title: String) -> String {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let pattern = "^\\s*(第[\\d零一二三四五六七八九十百千万〇两]+[章节回卷集部篇]|Chapter\\s*\\d+|\\d+[.、])\\s*"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return trimmed }
+        guard let regex = shortChapterRegex else { return trimmed }
         let ns = trimmed as NSString
         let stripped = regex.stringByReplacingMatches(in: trimmed, range: NSRange(location: 0, length: ns.length), withTemplate: "")
             .trimmingCharacters(in: .whitespaces)
@@ -373,6 +377,8 @@ struct ReaderTipCanvasView: View {
         var guideX: CGFloat?
         var guideY: CGFloat?
         var band: Int?
+        /// 手指没按在组件上、拖的是已选中的组件（像触控板一样相对移动）。
+        var remote = false
     }
 
     var body: some View {
@@ -474,9 +480,16 @@ struct ReaderTipCanvasView: View {
         DragGesture(minimumDistance: 0, coordinateSpace: .local)
             .onChanged { value in
                 if drag == nil {
-                    guard let hit = hitComponent(at: value.startLocation),
-                          let center = storedCenter(of: hit) else { return }
-                    drag = DragState(id: hit.id, start: center, point: center)
+                    // 先找手指下的组件；没按中但已有选中的组件，就在屏幕任意位置相对拖动它，
+                    // 这样贴着屏幕最上 / 最下（系统手势区）的组件也能一次拖动，不用按准。
+                    if let hit = hitComponent(at: value.startLocation), let center = storedCenter(of: hit) {
+                        drag = DragState(id: hit.id, start: center, point: center)
+                    } else if let id = selectedID, let selected = components.first(where: { $0.id == id }),
+                              let center = storedCenter(of: selected) {
+                        drag = DragState(id: id, start: center, point: center, remote: true)
+                    } else {
+                        return
+                    }
                 }
                 guard var state = drag else { return }
                 let distance = hypot(value.translation.width, value.translation.height)
@@ -509,6 +522,8 @@ struct ReaderTipCanvasView: View {
                 withTransaction(transaction) {
                     if state.moved {
                         commit(state)
+                    } else if state.remote {
+                        onSelect(nil)
                     } else {
                         onSelect(selectedID == state.id ? nil : state.id)
                     }
@@ -524,7 +539,7 @@ struct ReaderTipCanvasView: View {
             guard let center = storedCenter(of: component) else { continue }
             let itemSize = itemSizes[component.id] ?? CGSize(width: 44, height: 22)
             let rect = CGRect(x: center.x - itemSize.width / 2, y: center.y - itemSize.height / 2,
-                              width: itemSize.width, height: itemSize.height).insetBy(dx: -12, dy: -12)
+                              width: itemSize.width, height: itemSize.height).insetBy(dx: -16, dy: -18)
             guard rect.contains(point) else { continue }
             let distance = hypot(point.x - center.x, point.y - center.y)
             if best == nil || distance < best!.1 { best = (component, distance) }

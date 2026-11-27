@@ -1756,10 +1756,14 @@ struct BookshelfReadView: View {
     let book: Book
     let source: BookSource?
     @StateObject private var model = BookshelfReadViewModel()
+    /// 推入动画结束后才创建阅读页：阅读页排版很重，和推入动画同时做会掉帧（打开时卡一下）。
+    @State private var pushSettled = false
+
+    private var showsReader: Bool { pushSettled && !model.chapters.isEmpty && model.resolvedBook != nil }
 
     var body: some View {
         Group {
-            if !model.chapters.isEmpty, let resolvedBook = model.resolvedBook {
+            if showsReader, !model.chapters.isEmpty, let resolvedBook = model.resolvedBook {
                 Group {
                     if let source {
                         ReaderView(
@@ -1772,8 +1776,8 @@ struct BookshelfReadView: View {
                         ReaderView(book: resolvedBook, chapters: model.chapters, initialIndex: resolvedBook.durChapterIndex)
                     }
                 }
-                // 过渡页 → 阅读页：淡入并从略小放大到原大，不再一下子跳出来。
-                .transition(.asymmetric(insertion: .opacity.combined(with: .scale(scale: 0.97)), removal: .opacity))
+                // 过渡页 → 阅读页：只做淡入。之前带缩放，缩小时露出后面的白底，上下出现白边。
+                .transition(.opacity)
             } else if let errorMessage = model.errorMessage {
                 ReadingUnavailableView("无法打开书籍", systemImage: "book.closed", description: Text(errorMessage))
                     .transition(.opacity)
@@ -1782,8 +1786,14 @@ struct BookshelfReadView: View {
                     .transition(.opacity)
             }
         }
-        .animation(.easeOut(duration: 0.32), value: model.chapters.isEmpty)
-        .animation(.easeOut(duration: 0.32), value: model.errorMessage != nil)
+        .animation(.easeOut(duration: 0.25), value: showsReader)
+        .animation(.easeOut(duration: 0.25), value: model.errorMessage != nil)
+        // 整页垫一层阅读背景（含状态栏和底部横条区域），任何时候都不会露出白底。
+        .background(ReaderOpeningBackdrop().ignoresSafeArea())
+        .task {
+            try? await Task.sleep(nanoseconds: 380_000_000)
+            pushSettled = true
+        }
         .task {
             LegadoCrashLog.mark("打开书籍《\(book.name)》 来源 \(source?.bookSourceName ?? "本地")")
             await model.load(book: book, source: source)
@@ -1874,8 +1884,10 @@ private struct ReaderOpeningPlaceholder: View {
         .readingTabBarHidden()
         .task {
             LegadoCrashLog.mark("过渡页出现")
+            // 读得快时只有阅读背景、直接淡入正文；超过约半秒才浮出封面和「正在打开」，避免一闪而过的跳动。
+            try? await Task.sleep(nanoseconds: 450_000_000)
             withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) { showsCover = true }
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            try? await Task.sleep(nanoseconds: 300_000_000)
             withAnimation(.easeIn(duration: 0.2)) { showsSpinner = true }
         }
     }
@@ -9737,5 +9749,18 @@ struct BookModeBadge: View {
                 .accessibilityLabel(mode.label)
                 .allowsHitTesting(false)
         }
+    }
+}
+
+
+/// 阅读背景（颜色 + 自定义背景图），打开书籍过渡时垫在最底下。
+private struct ReaderOpeningBackdrop: View {
+    @AppStorage("readerTheme") private var theme = "wechat"
+    @AppStorage("themeMode") private var themeMode = "0"
+
+    var body: some View {
+        let style = themeMode == "3" ? ReaderStylePreset.eInk
+            : (ReaderStylePreset.boundToAppTheme(themeMode: themeMode) ?? ReaderStylePreset.resolve(theme))
+        Color(uiColor: style.background)
     }
 }

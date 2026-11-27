@@ -747,15 +747,17 @@ struct ReaderView: View {
             .transition(.opacity)
         } else if pageAnimation != 3,
            (model.isLoading && model.content.isEmpty) || (model.content.isEmpty && !model.hasLoadedCurrentChapter) {
-            VStack(spacing: 14) {
-                ProgressView()
-                    .controlSize(.regular)
-                Text("正在打开本章")
-                    .font(.subheadline.weight(.medium))
-                Text(model.title)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+            ReaderDelayedAppear(delay: 0.35) {
+                VStack(spacing: 14) {
+                    ProgressView()
+                        .controlSize(.regular)
+                    Text("正在打开本章")
+                        .font(.subheadline.weight(.medium))
+                    Text(model.title)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .foregroundStyle(foregroundColor)
@@ -3974,5 +3976,22 @@ extension View {
     /// 编辑页眉页脚时，屏幕边缘的系统手势先让给组件拖动（iOS 16 起）。
     func readerDefersSystemGestures(_ enabled: Bool) -> some View {
         modifier(ReaderDefersSystemGesturesModifier(enabled: enabled))
+    }
+}
+
+
+/// 过一会儿才淡入的内容：加载很快时不出现，避免打开时一闪一闪。
+struct ReaderDelayedAppear<Content: View>: View {
+    let delay: Double
+    @ViewBuilder let content: () -> Content
+    @State private var visible = false
+
+    var body: some View {
+        content()
+            .opacity(visible ? 1 : 0)
+            .task {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                withAnimation(.easeIn(duration: 0.2)) { visible = true }
+            }
     }
 }
