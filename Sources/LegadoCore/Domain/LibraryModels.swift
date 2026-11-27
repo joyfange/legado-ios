@@ -483,3 +483,22 @@ public struct ReplaceRule: Codable, Hashable, Identifiable, Sendable {
         try values.encode(sortOrder, forKey: .order)
     }
 }
+
+extension Book {
+    /// 书源类型（0 文本、1 音频、2 图片 / 漫画、3 文件、4 视频 / 短剧）换算成书籍类型位
+    /// （文本 8、音频 32、图片 64、文件 128；短剧 / 视频用 4）。已经是类型位的值原样返回。
+    public static func typeFlags(fromSourceType value: Int) -> Int {
+        guard value >= 0, value < 8 else { return value }
+        switch value {
+        case 1: return 32
+        case 2: return 64
+        case 3: return 128
+        case 4: return 4
+        default: return 8
+        }
+    }
+
+    /// 这本书的类型位。搜索 / 发现加入的书以前直接存了书源类型（0~4），这里统一换算，
+    /// 音频、漫画、短剧书源的书才能按对应模式打开。
+    public var typeFlags: Int { Self.typeFlags(fromSourceType: type) }
+}

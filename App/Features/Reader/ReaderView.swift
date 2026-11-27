@@ -139,6 +139,8 @@ struct ReaderView: View {
     @AppStorage("readerTipCustomFont") private var tipCustomFont = false
     @AppStorage(ReaderTipLayoutStore.revisionKey) private var tipLayoutRevision = 0
     @State private var tipEditor = ReaderTipEditorState()
+    /// 漫画 / 音频模式取不到内容、用户选了「按文本阅读」：本次按文本显示。
+    @State private var readsModeAsText = false
     @AppStorage("readerBackgroundRevision") private var backgroundRevision = 0
     @AppStorage(ReaderThemeLibrary.overridesKey) private var presetOverridesData = Data()
     @AppStorage(ReaderThemeLibrary.userThemesKey) private var userThemesData = Data()
@@ -258,6 +260,8 @@ struct ReaderView: View {
                 .frame(width: 0, height: 0)
         }
         .statusBarHidden(hideStatusBar)
+        // 编辑页眉页脚时，屏幕边缘的系统手势（下拉通知中心、上滑回主屏）先让给组件拖动。
+        .defersSystemGestures(on: tipEditor.editing ? .all : [])
         .readingHomeIndicatorHidden(hideHomeIndicator)
         .overlay(alignment: .top) {
             if showsReaderMenu {
@@ -688,6 +692,48 @@ struct ReaderView: View {
                 onMenu: { showsReaderMenu.toggle() }
             )
             .transition(.opacity)
+        } else if model.isComicBook && !readsModeAsText {
+            // 漫画模式：图片铺满宽度连续滚动；本章没有图片时提示，可重试、换源或按文本阅读。
+            ReaderComicChapterView(
+                images: model.currentComicImages,
+                headers: model.mediaHeaders,
+                title: model.title,
+                chapterKey: model.currentIndex,
+                isLoading: model.isLoading,
+                loaded: model.hasLoadedCurrentChapter,
+                errorText: model.currentChapterError,
+                canGoPrevious: model.canGoPrevious,
+                canGoNext: model.canGoNext,
+                canChangeSource: model.canEditContent,
+                onPrevious: { moveChapter(-1) },
+                onNext: { moveChapter(1) },
+                onRetry: retryCurrentChapterForMode,
+                onChangeSource: openSourceSwitch,
+                onReadAsText: switchModeToText,
+                onMenu: { showsReaderMenu.toggle() }
+            )
+            .transition(.opacity)
+        } else if (model.isAudioBook || model.isVideoBook) && !readsModeAsText && model.hasLoadedCurrentChapter && !model.isLoading {
+            // 音频 / 短剧模式但本章不是播放地址：提示这本书没有这个模式，可重试、换源或按文本阅读。
+            ReaderModeUnavailableView(
+                title: model.isAudioBook ? "没有找到音频" : "没有找到视频",
+                message: model.currentChapterError
+                    ?? (model.isAudioBook ? "本章未能解析到音频地址，这本书可能没有音频版本。"
+                                          : "本章未能解析到视频地址，这本书可能没有短剧版本。"),
+                canChangeSource: model.canEditContent,
+                alternativeTitle: "按文本阅读",
+                onRetry: retryCurrentChapterForMode,
+                onChangeSource: openSourceSwitch,
+                onAlternative: switchModeToText
+            )
+            .overlay(alignment: .topLeading) {
+                Button { showsReaderMenu.toggle() } label: {
+                    Image(systemName: "ellipsis.circle").font(.title3).foregroundStyle(.white.opacity(0.8)).padding(16)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("阅读菜单")
+            }
+            .transition(.opacity)
         } else if pageAnimation != 3,
            (model.isLoading && model.content.isEmpty) || (model.content.isEmpty && !model.hasLoadedCurrentChapter) {
             VStack(spacing: 14) {
@@ -789,6 +835,25 @@ struct ReaderView: View {
             }
         }
         .readingSecondaryButtonStyle()
+    }
+
+    /// 漫画 / 音频模式下的「重试」：强制重新获取本章。
+    private func retryCurrentChapterForMode() {
+        Task {
+            if pageAnimation == 3, model.scrollChapters.contains(where: { $0.id == model.currentIndex }) {
+                await model.retryContinuousChapter(index: model.currentIndex, rules: model.usesReplaceRules ? replaceRules.rules : [])
+            } else {
+                await model.load(rules: model.usesReplaceRules ? replaceRules.rules : [], forceRefresh: true)
+            }
+        }
+    }
+
+    /// 这本书没有当前模式的内容：改回文本模式（书架里的类型一起改），本次直接按文本显示。
+    private func switchModeToText() {
+        readsModeAsText = true
+        var updated = library.books.first(where: { $0.bookUrl == book.bookUrl }) ?? book
+        updated.type = (updated.typeFlags & ~(4 | 32 | 64)) | 8
+        Task { await library.addOrUpdate(updated) }
     }
 
     private func openSourceSwitch() {
@@ -1120,12 +1185,6 @@ struct ReaderView: View {
             if tipEditor.editing || components.contains(where: { $0.y != nil }) {
                 GeometryReader { proxy in
                     ZStack {
-                        if tipEditor.editing {
-                            Color.black.opacity(0.08)
-                                .contentShape(Rectangle())
-                                .onTapGesture { tipEditor.selectedID = nil }
-                            readerTipEditToolbar
-                        }
                         TimelineView(.periodic(from: .now, by: needsSeconds ? 1 : 30)) { context in
                             ReaderTipCanvasView(
                                 components: components,
@@ -1154,6 +1213,8 @@ struct ReaderView: View {
                             .font(ReaderTipFont.font(path: fontPath, enabled: tipCustomFont))
                             .foregroundStyle(foregroundColor)
                         }
+                        // 工具条在组件层上面，按钮不会被画布的拖动手势挡住。
+                        if tipEditor.editing { readerTipEditToolbar }
                     }
                     .frame(width: proxy.size.width, height: proxy.size.height)
                 }
@@ -3307,10 +3368,12 @@ extension ReaderViewModel {
     /// 本章正文只有一个音视频地址（番茄短剧、漫剧、听书模式）时返回它，阅读页改为播放器。
     var currentMediaURL: URL? {
         let raw = scrollChapters.first(where: { $0.id == currentIndex })?.content ?? content
-        return Self.mediaURL(in: raw, bookType: book.type)
+        return Self.mediaURL(in: raw, bookType: book.typeFlags)
     }
 
-    var isAudioBook: Bool { book.type & 32 != 0 }
+    var isAudioBook: Bool { book.typeFlags & 32 != 0 }
+    /// 短剧 / 视频模式（类型位 4）。
+    var isVideoBook: Bool { book.typeFlags & 4 != 0 && book.typeFlags & 32 == 0 }
 
     /// 书源的事件回调脚本（ruleContent.callBackJs），去掉 @js: / <js> 包装。
     var sourceCallbackScript: String {
@@ -3609,5 +3672,273 @@ struct ReaderBookActionGrid<Cell: View>: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - 漫画模式
+
+/// 漫画一页图片：地址 + 这张图要带的请求头。
+struct ReaderComicImage: Identifiable, Hashable {
+    let id: Int
+    let url: URL
+}
+
+extension ReaderViewModel {
+    var isComicBook: Bool { book.typeFlags & 64 != 0 }
+
+    /// 本章原始正文（连续滚动时取当前章节那一段）。
+    var currentRawContent: String {
+        scrollChapters.first(where: { $0.id == currentIndex })?.content ?? content
+    }
+
+    /// 本章里的漫画图片：<img src="…"> 标签（去掉段评气泡），以及单独一行的图片地址。
+    var currentComicImages: [ReaderComicImage] {
+        Self.comicImageURLs(in: currentRawContent).enumerated().map { ReaderComicImage(id: $0.offset, url: $0.element) }
+    }
+
+    static func comicImageURLs(in raw: String) -> [URL] {
+        var urls: [URL] = []
+        var seen = Set<String>()
+        func add(_ url: URL?) {
+            guard let url, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+                  seen.insert(url.absoluteString).inserted else { return }
+            urls.append(url)
+        }
+        if let expression = ReaderInlineMarkup.tagExpression {
+            let range = NSRange(raw.startIndex..., in: raw)
+            for match in expression.matches(in: raw, range: range) {
+                guard match.numberOfRanges > 1, let srcRange = Range(match.range(at: 1), in: raw) else { continue }
+                if case .image(let url) = ReaderInlineMarkup.parse(src: String(raw[srcRange])) { add(url) }
+            }
+        }
+        // 部分书源正文直接是一行一个图片地址。
+        let imageExtensions = [".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif", ".heic"]
+        for line in raw.split(whereSeparator: \.isNewline) {
+            var text = line.trimmingCharacters(in: .whitespaces)
+            guard text.lowercased().hasPrefix("http"), !text.contains(" "), !text.contains("<") else { continue }
+            if let comma = text.range(of: ",{") { text = String(text[..<comma.lowerBound]) }
+            let lower = text.lowercased()
+            guard imageExtensions.contains(where: { lower.contains($0) }) || lower.contains("image") || lower.contains("/img") else { continue }
+            add(URL(string: text.replacingOccurrences(of: "&amp;", with: "&")))
+        }
+        return urls
+    }
+}
+
+/// 漫画图片加载（带书源的 Referer / UA / Cookie，很多图床要校验）。
+@MainActor
+final class ReaderComicImageLoader: ObservableObject {
+    static let cache: NSCache<NSURL, UIImage> = {
+        let cache = NSCache<NSURL, UIImage>()
+        cache.totalCostLimit = 160 * 1024 * 1024
+        return cache
+    }()
+
+    @Published private(set) var image: UIImage?
+    @Published private(set) var failed = false
+    private var task: Task<Void, Never>?
+
+    func load(_ url: URL, headers: [String: String]) {
+        if let cached = Self.cache.object(forKey: url as NSURL) {
+            image = cached
+            return
+        }
+        task?.cancel()
+        failed = false
+        task = Task { [weak self] in
+            var request = URLRequest(url: url, timeoutInterval: 30)
+            for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request)
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) { throw URLError(.badServerResponse) }
+                guard let decoded = UIImage(data: data) else { throw URLError(.cannotDecodeContentData) }
+                let prepared = await decoded.byPreparingForDisplay() ?? decoded
+                Self.cache.setObject(prepared, forKey: url as NSURL, cost: data.count)
+                guard !Task.isCancelled else { return }
+                self?.image = prepared
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.failed = true
+            }
+        }
+    }
+
+    func cancel() { task?.cancel() }
+}
+
+private struct ReaderComicPageView: View {
+    let image: ReaderComicImage
+    let headers: [String: String]
+    let width: CGFloat
+    @StateObject private var loader = ReaderComicImageLoader()
+
+    var body: some View {
+        Group {
+            if let uiImage = loader.image {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .interpolation(.medium)
+                    .aspectRatio(uiImage.size, contentMode: .fit)
+                    .frame(width: width)
+            } else if loader.failed {
+                Button { loader.load(image.url, headers: headers) } label: {
+                    VStack(spacing: 8) {
+                        Image(systemName: "photo.badge.exclamationmark").font(.title2)
+                        Text("第 \(image.id + 1) 页加载失败，点按重试").font(.footnote)
+                    }
+                    .foregroundStyle(.white.opacity(0.7))
+                    .frame(width: width, height: width * 0.8)
+                }
+                .buttonStyle(.plain)
+            } else {
+                ProgressView()
+                    .tint(.white)
+                    .frame(width: width, height: width * 1.3)
+                    .overlay(alignment: .bottom) {
+                        Text("\(image.id + 1)").font(.caption2).foregroundStyle(.white.opacity(0.35)).padding(.bottom, 12)
+                    }
+            }
+        }
+        .onAppear { loader.load(image.url, headers: headers) }
+    }
+}
+
+/// 漫画模式阅读：黑底、图片铺满宽度上下连续滚动；轻点呼出阅读菜单；章节末尾切下一章。
+struct ReaderComicChapterView: View {
+    let images: [ReaderComicImage]
+    let headers: [String: String]
+    let title: String
+    let chapterKey: Int
+    let isLoading: Bool
+    let loaded: Bool
+    let errorText: String?
+    let canGoPrevious: Bool
+    let canGoNext: Bool
+    let canChangeSource: Bool
+    let onPrevious: () -> Void
+    let onNext: () -> Void
+    let onRetry: () -> Void
+    let onChangeSource: () -> Void
+    let onReadAsText: () -> Void
+    let onMenu: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if images.isEmpty {
+                if isLoading || !loaded {
+                    VStack(spacing: 14) {
+                        ProgressView().tint(.orange).controlSize(.large)
+                        Text("正在加载…").font(.subheadline).foregroundStyle(.white.opacity(0.7))
+                    }
+                } else {
+                    ReaderModeUnavailableView(
+                        title: "加载失败",
+                        message: errorText ?? "未能解析到图片",
+                        canChangeSource: canChangeSource,
+                        alternativeTitle: "按文本阅读",
+                        onRetry: onRetry,
+                        onChangeSource: onChangeSource,
+                        onAlternative: onReadAsText
+                    )
+                }
+            } else {
+                GeometryReader { proxy in
+                    ScrollView(.vertical, showsIndicators: false) {
+                        LazyVStack(spacing: 0) {
+                            if canGoPrevious {
+                                chapterButton("上一章", icon: "chevron.up", action: onPrevious)
+                            }
+                            Text(title)
+                                .font(.footnote)
+                                .foregroundStyle(.white.opacity(0.55))
+                                .lineLimit(1)
+                                .padding(.vertical, 10)
+                            ForEach(images) { image in
+                                ReaderComicPageView(image: image, headers: headers, width: proxy.size.width)
+                            }
+                            if canGoNext {
+                                chapterButton("下一章", icon: "chevron.down", action: onNext)
+                            } else {
+                                Text("已经是最后一章").font(.footnote).foregroundStyle(.white.opacity(0.45)).padding(.vertical, 28)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture { onMenu() }
+                    }
+                    .id(chapterKey)
+                }
+                .ignoresSafeArea(edges: .bottom)
+            }
+        }
+        .environment(\.colorScheme, .dark)
+    }
+
+    private func chapterButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity, minHeight: 46)
+                .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.horizontal, 24)
+                .padding(.vertical, 18)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// 当前模式（漫画 / 音频）在这本书里取不到内容时的提示（参考应用）：重试、换源，或换回文本阅读。
+struct ReaderModeUnavailableView: View {
+    let title: String
+    let message: String
+    let canChangeSource: Bool
+    let alternativeTitle: String
+    let onRetry: () -> Void
+    let onChangeSource: () -> Void
+    let onAlternative: () -> Void
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 46))
+                .foregroundStyle(.orange)
+            Text(title).font(.title3.weight(.semibold)).foregroundStyle(.white)
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(.white.opacity(0.6))
+                .multilineTextAlignment(.center)
+                .lineLimit(3)
+            VStack(spacing: 10) {
+                Button(action: onRetry) {
+                    Label("重试", systemImage: "arrow.clockwise")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                if canChangeSource {
+                    Button(action: onChangeSource) {
+                        Label("换源", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                }
+                Button(action: onAlternative) {
+                    Text(alternativeTitle)
+                        .font(.footnote)
+                        .foregroundStyle(.white.opacity(0.7))
+                        .padding(.vertical, 6)
+                }
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 8)
+            .frame(maxWidth: 320)
+        }
+        .padding(.horizontal, 32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.ignoresSafeArea())
     }
 }

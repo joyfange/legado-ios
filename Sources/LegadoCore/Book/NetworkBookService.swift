@@ -76,7 +76,7 @@ public struct NetworkBookService: Sendable {
             origin: source.bookSourceUrl
         )
         book.originName = source.bookSourceName
-        book.type = searchBook.type
+        book.type = Book.typeFlags(fromSourceType: searchBook.type)
         book.kind = searchBook.kind
         book.coverUrl = searchBook.coverURL
         book.intro = MetadataTextSanitizer().clean(searchBook.intro)

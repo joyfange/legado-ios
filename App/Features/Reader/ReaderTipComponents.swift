@@ -311,11 +311,7 @@ struct ReaderTipBandView: View {
             let width = max(proxy.size.width, 1)
             ZStack(alignment: .leading) {
                 Color.clear.frame(width: width, height: max(proxy.size.height, 1))
-                if editing {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(color.opacity(0.22), style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
-                        .padding(.vertical, -3)
-                } else {
+                if !editing {
                     ForEach(components.filter { $0.band == band && $0.y == nil }) { component in
                         ReaderTipComponentView(component: component, values: values, color: color)
                             .fixedSize()
@@ -342,10 +338,15 @@ struct ReaderTipBandFrameKey: PreferenceKey {
 
 /// 覆盖整个阅读区域的组件层（参考应用）：
 /// - 平时只画「自由摆放」的组件（可以放在页面任意位置）；
-/// - 编辑时画全部组件：按住直接拖到任意位置（拖进页眉 / 页脚那一行会吸附回行内），
-///   轻点选中后上方出现「编辑 / 删除」两个圆按钮（独立于组件本身的手势，点起来不会被拖动抢走）。
+/// - 编辑时画全部组件。拖动由整块画布统一处理（按下时找手指下面的组件），
+///   所以页眉、页脚、正文里的组件都能上下左右拖到任意位置，不会被翻页 / 系统手势抢走；
+/// - 拖动时自动对齐：靠近别的组件的水平线（同一行）或竖线、页面中线时吸附，并画出蓝色参考线；
+///   拖到页眉 / 页脚那一行时整行高亮，松手就放进这一行；
+/// - 轻点组件选中，上方出现「编辑 / 删除」两个圆按钮（在画布手势之上，点起来不会被拖动抢走）。
 struct ReaderTipCanvasView: View {
     static let space = "readerTipCanvas"
+    /// 吸附距离（pt）。
+    static let snapDistance: CGFloat = 8
 
     let components: [ReaderTipComponent]
     let values: ReaderTipValues
@@ -360,36 +361,64 @@ struct ReaderTipCanvasView: View {
     var onEdit: (ReaderTipComponent) -> Void = { _ in }
     var onDelete: (String) -> Void = { _ in }
 
-    @State private var dragID: String?
-    @State private var dragOffset: CGSize = .zero
+    @State private var drag: DragState?
+    /// 每个组件实际画出来的大小（命中判断和吸附用）。
+    @State private var itemSizes: [String: CGSize] = [:]
+
+    struct DragState: Equatable {
+        var id: String
+        var start: CGPoint
+        var point: CGPoint
+        var moved = false
+        var guideX: CGFloat?
+        var guideY: CGFloat?
+        var band: Int?
+    }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            Color.clear.frame(width: max(size.width, 1), height: max(size.height, 1))
+            if editing {
+                Color.black.opacity(0.08)
+                    .contentShape(Rectangle())
+                    .gesture(canvasGesture)
+                bandHighlights
+                guides
+            } else {
+                Color.clear
+            }
             ForEach(visibleComponents) { component in
                 item(component)
             }
-            if editing, let id = selectedID, dragID == nil,
+            if editing, let id = selectedID, drag?.moved != true,
                let component = components.first(where: { $0.id == id }),
                let center = resolvedCenter(of: component) {
+                let half = (itemSizes[id]?.height ?? 20) / 2
                 actionButtons(component)
                     .alignmentGuide(.leading) { d in -clampX(center.x - d.width / 2, width: d.width) }
                     .alignmentGuide(.top) { d in
-                        let above = center.y - 22 - d.height
-                        return -(above >= 4 ? above : center.y + 22)
+                        let above = center.y - half - 2 - d.height
+                        return -(above >= 2 ? above : center.y + half + 2)
                     }
                     .zIndex(3)
             }
         }
         .frame(width: max(size.width, 1), height: max(size.height, 1), alignment: .topLeading)
+        .onPreferenceChange(ReaderTipItemSizeKey.self) { sizes in
+            Task { @MainActor in if itemSizes != sizes { itemSizes = sizes } }
+        }
     }
 
     private var visibleComponents: [ReaderTipComponent] {
         editing ? components : components.filter { $0.y != nil }
     }
 
-    /// 组件中心在画布里的位置。
+    /// 组件中心在画布里的位置（拖动中的组件跟着手指）。
     func resolvedCenter(of component: ReaderTipComponent) -> CGPoint? {
+        if let drag, drag.id == component.id, drag.moved { return drag.point }
+        return storedCenter(of: component)
+    }
+
+    private func storedCenter(of component: ReaderTipComponent) -> CGPoint? {
         if let y = component.y {
             return CGPoint(x: CGFloat(component.x) * size.width, y: CGFloat(y) * size.height)
         }
@@ -408,7 +437,7 @@ struct ReaderTipCanvasView: View {
     @ViewBuilder
     private func item(_ component: ReaderTipComponent) -> some View {
         if let center = resolvedCenter(of: component) {
-            let dragging = dragID == component.id
+            let dragging = drag?.id == component.id && drag?.moved == true
             let selected = selectedID == component.id
             ReaderTipComponentView(component: component, values: values, color: color)
                 .fixedSize()
@@ -419,68 +448,196 @@ struct ReaderTipCanvasView: View {
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(color.opacity(dragging ? 0.16 : 0.08))
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(selected ? Color.accentColor : color.opacity(0.3),
-                                          lineWidth: selected ? 1.4 : 0.6)
+                            .strokeBorder(selected || dragging ? Color.accentColor : color.opacity(0.3),
+                                          lineWidth: selected || dragging ? 1.4 : 0.6)
+                    }
+                }
+                .background {
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: ReaderTipItemSizeKey.self, value: [component.id: proxy.size])
                     }
                 }
                 .scaleEffect(dragging ? 1.08 : 1)
-                .contentShape(Rectangle().inset(by: -8))
+                .shadow(color: .black.opacity(dragging ? 0.18 : 0), radius: 6, y: 2)
                 .alignmentGuide(.leading) { d in -clampX(center.x - d.width / 2, width: d.width) }
                 .alignmentGuide(.top) { d in -clampY(center.y - d.height / 2, height: d.height) }
-                .offset(dragging ? dragOffset : .zero)
                 .zIndex(dragging ? 2 : (selected ? 1 : 0))
-                .onTapGesture {
-                    guard editing else { return }
-                    onSelect(selected ? nil : component.id)
-                }
-                .highPriorityGesture(editing ? dragGesture(component, start: center) : nil)
-                .allowsHitTesting(editing)
+                .allowsHitTesting(false)
                 .accessibilityLabel(component.kind.title)
         }
     }
 
-    private func dragGesture(_ component: ReaderTipComponent, start: CGPoint) -> some Gesture {
-        DragGesture(minimumDistance: 1, coordinateSpace: .named(Self.space))
+    // MARK: 拖动
+
+    /// 整块画布一个手势：按下时找手指下面的组件；没移动就是轻点（选中 / 取消选中），移动了就是拖动。
+    private var canvasGesture: some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .local)
             .onChanged { value in
-                if dragID != component.id {
-                    dragID = component.id
-                    if selectedID != component.id { onSelect(component.id) }
+                if drag == nil {
+                    guard let hit = hitComponent(at: value.startLocation),
+                          let center = storedCenter(of: hit) else { return }
+                    drag = DragState(id: hit.id, start: center, point: center)
                 }
-                dragOffset = value.translation
+                guard var state = drag else { return }
+                let distance = hypot(value.translation.width, value.translation.height)
+                if !state.moved {
+                    guard distance > 3 else { return }
+                    state.moved = true
+                    if selectedID != state.id { onSelect(state.id) }
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
+                let raw = CGPoint(x: state.start.x + value.translation.width, y: state.start.y + value.translation.height)
+                let snapped = snap(raw, id: state.id)
+                if snapped.guideX != state.guideX || snapped.guideY != state.guideY || snapped.band != state.band,
+                   snapped.guideX != nil || snapped.guideY != nil || snapped.band != nil {
+                    UISelectionFeedbackGenerator().selectionChanged()
+                }
+                state.point = snapped.point
+                state.guideX = snapped.guideX
+                state.guideY = snapped.guideY
+                state.band = snapped.band
+                drag = state
             }
             .onEnded { value in
-                let end = CGPoint(x: start.x + value.translation.width, y: start.y + value.translation.height)
+                guard let state = drag else {
+                    // 点在空白处：取消选中。
+                    if hypot(value.translation.width, value.translation.height) < 6 { onSelect(nil) }
+                    return
+                }
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
                 withTransaction(transaction) {
-                    dragID = nil
-                    dragOffset = .zero
-                    commitMove(component, to: end)
+                    if state.moved {
+                        commit(state)
+                    } else {
+                        onSelect(selectedID == state.id ? nil : state.id)
+                    }
+                    drag = nil
                 }
             }
     }
 
-    private func commitMove(_ component: ReaderTipComponent, to point: CGPoint) {
-        // 拖进页眉 / 页脚那一行（上下各留一点余量）：放回行内。
-        for (band, frame) in bandFrames where frame.width > 0 {
-            if frame.insetBy(dx: -4, dy: -10).contains(point) {
-                let x = Double(min(max((point.x - frame.minX) / frame.width, 0), 1))
-                onMove(component.id, x, nil, band)
-                return
+    /// 手指下面的组件（四周放宽 12pt，小组件也好按）；重叠时取离手指最近的。
+    private func hitComponent(at point: CGPoint) -> ReaderTipComponent? {
+        var best: (ReaderTipComponent, CGFloat)?
+        for component in components {
+            guard let center = storedCenter(of: component) else { continue }
+            let itemSize = itemSizes[component.id] ?? CGSize(width: 44, height: 22)
+            let rect = CGRect(x: center.x - itemSize.width / 2, y: center.y - itemSize.height / 2,
+                              width: itemSize.width, height: itemSize.height).insetBy(dx: -12, dy: -12)
+            guard rect.contains(point) else { continue }
+            let distance = hypot(point.x - center.x, point.y - center.y)
+            if best == nil || distance < best!.1 { best = (component, distance) }
+        }
+        return best?.0
+    }
+
+    /// 吸附：页眉 / 页脚行 > 别的组件的水平线（同一行）> 页面上下边距；横向吸附到别的组件的竖线和页面中线。
+    private func snap(_ raw: CGPoint, id: String) -> (point: CGPoint, guideX: CGFloat?, guideY: CGFloat?, band: Int?) {
+        var point = CGPoint(x: min(max(raw.x, 0), size.width), y: min(max(raw.y, 0), size.height))
+        var guideX: CGFloat?
+        var guideY: CGFloat?
+        var band: Int?
+        let others = components.filter { $0.id != id }.compactMap { storedCenter(of: $0) }
+
+        for (index, frame) in bandFrames where frame.width > 0 {
+            if frame.insetBy(dx: -4, dy: -12).contains(point) {
+                point.y = frame.midY
+                band = index
+                break
             }
         }
-        let width = max(size.width, 1), height = max(size.height, 1)
-        let x = Double(min(max(point.x / width, 0), 1))
-        let y = Double(min(max(point.y / height, 0), 1))
-        onMove(component.id, x, y, component.band)
+        if band == nil {
+            var bestY: CGFloat?
+            for other in others where abs(other.y - point.y) <= Self.snapDistance {
+                if bestY == nil || abs(other.y - point.y) < abs(bestY! - point.y) { bestY = other.y }
+            }
+            if let bestY {
+                point.y = bestY
+                guideY = bestY
+            }
+        }
+        var candidatesX = others.map(\.x)
+        candidatesX.append(size.width / 2)
+        if let band, let frame = bandFrames[band] {
+            candidatesX.append(contentsOf: [frame.minX + 1, frame.maxX - 1])
+        }
+        var bestX: CGFloat?
+        for x in candidatesX where abs(x - point.x) <= Self.snapDistance {
+            if bestX == nil || abs(x - point.x) < abs(bestX! - point.x) { bestX = x }
+        }
+        if let bestX {
+            point.x = bestX
+            guideX = bestX
+        }
+        return (point, guideX, guideY, band)
     }
+
+    private func commit(_ state: DragState) {
+        let point = state.point
+        if let band = state.band, let frame = bandFrames[band], frame.width > 0 {
+            let x = Double(min(max((point.x - frame.minX) / frame.width, 0), 1))
+            onMove(state.id, x, nil, band)
+            return
+        }
+        // 和行内组件对齐在同一条水平线上：也放进那一行（这样行高变化时还在一起）。
+        for (band, frame) in bandFrames where frame.width > 0 && abs(frame.midY - point.y) < 0.5 {
+            let x = Double(min(max((point.x - frame.minX) / frame.width, 0), 1))
+            onMove(state.id, x, nil, band)
+            return
+        }
+        let width = max(size.width, 1), height = max(size.height, 1)
+        onMove(state.id, Double(min(max(point.x / width, 0), 1)), Double(min(max(point.y / height, 0), 1)), 0)
+    }
+
+    // MARK: 参考线
+
+    @ViewBuilder private var bandHighlights: some View {
+        ForEach(bandFrames.keys.sorted(), id: \.self) { band in
+            if let frame = bandFrames[band], frame.width > 0 {
+                let active = drag?.moved == true && drag?.band == band
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.accentColor.opacity(active ? 0.14 : 0))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(active ? Color.accentColor : color.opacity(0.22),
+                                          style: StrokeStyle(lineWidth: active ? 1.2 : 0.8, dash: active ? [] : [3, 3]))
+                    }
+                    .frame(width: frame.width + 8, height: frame.height + 6)
+                    .offset(x: frame.minX - 4, y: frame.minY - 3)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    @ViewBuilder private var guides: some View {
+        if let drag, drag.moved {
+            if let y = drag.guideY {
+                Rectangle().fill(Color.accentColor)
+                    .frame(width: size.width, height: 1)
+                    .offset(y: y - 0.5)
+                    .allowsHitTesting(false)
+            }
+            if let x = drag.guideX {
+                Rectangle().fill(Color.accentColor)
+                    .frame(width: 1, height: size.height)
+                    .offset(x: x - 0.5)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    // MARK: 编辑 / 删除
 
     private func actionButtons(_ component: ReaderTipComponent) -> some View {
         HStack(spacing: 10) {
             if component.kind.isEditable {
                 circleButton("pencil", tint: .accentColor, label: "编辑组件") { onEdit(component) }
             }
-            circleButton("trash", tint: .red, label: "删除组件") { onDelete(component.id) }
+            circleButton("trash", tint: .red, label: "删除组件") {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                onDelete(component.id)
+            }
         }
     }
 
@@ -497,6 +654,14 @@ struct ReaderTipCanvasView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+    }
+}
+
+/// 画布里每个组件画出来的大小。
+struct ReaderTipItemSizeKey: PreferenceKey {
+    static let defaultValue: [String: CGSize] = [:]
+    static func reduce(value: inout [String: CGSize], nextValue: () -> [String: CGSize]) {
+        value.merge(nextValue()) { $1 }
     }
 }
 

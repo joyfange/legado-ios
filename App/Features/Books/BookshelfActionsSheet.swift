@@ -162,12 +162,13 @@ struct BookshelfBookActionsSheet: View {
     // MARK: 书籍类型
 
     private enum Kind: CaseIterable {
-        case text, audio, image
+        case text, audio, image, video
         var title: String {
             switch self {
             case .text: "文本"
             case .audio: "音频"
             case .image: "漫画"
+            case .video: "短剧"
             }
         }
         var icon: String {
@@ -175,6 +176,7 @@ struct BookshelfBookActionsSheet: View {
             case .text: "doc.plaintext"
             case .audio: "headphones"
             case .image: "photo.on.rectangle"
+            case .video: "play.rectangle"
             }
         }
         /// Legado 的书籍类型位：文本 8、音频 32、图片 64。
@@ -183,13 +185,15 @@ struct BookshelfBookActionsSheet: View {
             case .text: 8
             case .audio: 32
             case .image: 64
+            case .video: 4
             }
         }
     }
 
     private var currentKind: Kind {
-        if book.type & 64 != 0 { return .image }
-        if book.type & 32 != 0 { return .audio }
+        if book.typeFlags & 64 != 0 { return .image }
+        if book.typeFlags & 32 != 0 { return .audio }
+        if book.typeFlags & 4 != 0 { return .video }
         return .text
     }
 
@@ -220,9 +224,9 @@ struct BookshelfBookActionsSheet: View {
         guard kind != currentKind else { return }
         UISelectionFeedbackGenerator().selectionChanged()
         var updated = book
-        updated.type = (updated.type & ~(8 | 32 | 64)) | kind.flag
+        updated.type = (updated.typeFlags & ~(4 | 8 | 32 | 64)) | kind.flag
         Task { await library.addOrUpdate(updated) }
-        showNotice("已设为\(kind.title)")
+        showNotice(kind == .text ? "已设为文本" : "已设为\(kind.title)，打开时按\(kind.title)显示，没有\(kind.title)内容会提示")
     }
 
     // MARK: 常用操作
@@ -1477,12 +1481,13 @@ struct BookshelfQuickDetailSheet: View {
     }
 
     private enum BookKindChoice: CaseIterable {
-        case text, audio, image
+        case text, audio, image, video
         var title: String {
             switch self {
             case .text: "文本"
             case .audio: "音频"
             case .image: "漫画"
+            case .video: "短剧"
             }
         }
         var icon: String {
@@ -1490,6 +1495,7 @@ struct BookshelfQuickDetailSheet: View {
             case .text: "doc.plaintext.fill"
             case .audio: "headphones"
             case .image: "photo.fill.on.rectangle.fill"
+            case .video: "play.rectangle.fill"
             }
         }
         var flag: Int {
@@ -1497,13 +1503,15 @@ struct BookshelfQuickDetailSheet: View {
             case .text: 8
             case .audio: 32
             case .image: 64
+            case .video: 4
             }
         }
     }
 
     private var currentKind: BookKindChoice {
-        if book.type & 64 != 0 { return .image }
-        if book.type & 32 != 0 { return .audio }
+        if book.typeFlags & 64 != 0 { return .image }
+        if book.typeFlags & 32 != 0 { return .audio }
+        if book.typeFlags & 4 != 0 { return .video }
         return .text
     }
 
@@ -1511,9 +1519,9 @@ struct BookshelfQuickDetailSheet: View {
         guard kind != currentKind else { return }
         UISelectionFeedbackGenerator().selectionChanged()
         var updated = book
-        updated.type = (updated.type & ~(8 | 32 | 64)) | kind.flag
+        updated.type = (updated.typeFlags & ~(4 | 8 | 32 | 64)) | kind.flag
         Task { await library.addOrUpdate(updated) }
-        showNotice("已设为\(kind.title)")
+        showNotice(kind == .text ? "已设为文本" : "已设为\(kind.title)，打开时按\(kind.title)显示，没有\(kind.title)内容会提示")
     }
 
     private func toggleUpdate() {
