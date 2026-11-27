@@ -261,7 +261,7 @@ struct ReaderView: View {
         }
         .statusBarHidden(hideStatusBar)
         // 编辑页眉页脚时，屏幕边缘的系统手势（下拉通知中心、上滑回主屏）先让给组件拖动。
-        .defersSystemGestures(on: tipEditor.editing ? .all : [])
+        .readerDefersSystemGestures(tipEditor.editing)
         .readingHomeIndicatorHidden(hideHomeIndicator)
         .overlay(alignment: .top) {
             if showsReaderMenu {
@@ -3940,5 +3940,23 @@ struct ReaderModeUnavailableView: View {
         .padding(.horizontal, 32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black.ignoresSafeArea())
+    }
+}
+
+private struct ReaderDefersSystemGesturesModifier: ViewModifier {
+    let enabled: Bool
+    func body(content: Content) -> some View {
+        if #available(iOS 16.0, *) {
+            content.defersSystemGestures(on: enabled ? .all : [])
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    /// 编辑页眉页脚时，屏幕边缘的系统手势先让给组件拖动（iOS 16 起）。
+    func readerDefersSystemGestures(_ enabled: Bool) -> some View {
+        modifier(ReaderDefersSystemGesturesModifier(enabled: enabled))
     }
 }
