@@ -172,6 +172,39 @@ final class ResolvedPaletteCache: @unchecked Sendable {
     }
 }
 
+private struct ReaderGlassSheetKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    /// 当前视图在阅读页弹出的系统玻璃面板里（页面底改为透明）。
+    var readerGlassSheet: Bool {
+        get { self[ReaderGlassSheetKey.self] }
+        set { self[ReaderGlassSheetKey.self] = newValue }
+    }
+}
+
+/// 阅读页弹出的面板：iOS 26 且开着玻璃时用系统玻璃面板（列表 / 页面底透明），和底栏、书籍操作卡片一致。
+struct ReaderGlassSheetModifier: ViewModifier {
+    var enabled = true
+    @AppStorage(AppGlassMode.storageKey) private var glassEnabled = true
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *), enabled, glassEnabled, !reduceTransparency {
+            content
+                .environment(\.readerGlassSheet, true)
+                .readingScrollContentBackgroundHidden()
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    func readerGlassSheet(_ enabled: Bool = true) -> some View { modifier(ReaderGlassSheetModifier(enabled: enabled)) }
+}
+
 struct AppThemeCanvas: View {
     @ThemePalette private var palette
     @Environment(\.appTheme) private var theme
@@ -183,7 +216,18 @@ struct AppThemeCanvas: View {
     private var page: ThemePageBackground? { theme.customization?.pageBackground(scope) }
     private var imageID: String? { theme.customization?.pageBackgroundImage(dark: scheme == .dark, scope: scope) }
 
+    @Environment(\.readerGlassSheet) private var readerGlassSheet
+
     var body: some View {
+        if readerGlassSheet {
+            // 阅读页弹出的半屏面板（iOS 26 系统玻璃）：不铺页面底，让系统玻璃透出后面的正文。
+            Color.clear
+        } else {
+            canvas
+        }
+    }
+
+    private var canvas: some View {
         base
             .overlay {
                 if let image = currentImage, !reduceTransparency {

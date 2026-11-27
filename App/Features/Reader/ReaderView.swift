@@ -412,10 +412,10 @@ struct ReaderView: View {
             ReaderRoleDubbingSheet(bookName: model.book.name) { restartSpeechAtCurrentParagraph() }
         }
         .sheet(item: $quickStyleDestination) { destination in
-            quickStyleSheet(destination).readerPanelAppearance(followsPanelTheme)
+            quickStyleSheet(destination).readerPanelAppearance(followsPanelTheme).readerGlassSheet(!followsPanelTheme)
         }
-        .sheet(isPresented: $showsTableOfContents) { tableOfContents.readerPanelAppearance(followsPanelTheme) }
-        .sheet(isPresented: $showsBookmarks) { bookmarksSheet.readerPanelAppearance(followsPanelTheme) }
+        .sheet(isPresented: $showsTableOfContents) { tableOfContents.readerPanelAppearance(followsPanelTheme).readerGlassSheet(!followsPanelTheme) }
+        .sheet(isPresented: $showsBookmarks) { bookmarksSheet.readerPanelAppearance(followsPanelTheme).readerGlassSheet(!followsPanelTheme) }
         .sheet(item: $reviewPage) { page in
             ReaderReviewSheet(page: page)
         }
@@ -435,9 +435,9 @@ struct ReaderView: View {
         .sheet(item: $illustrationChapter) { chapter in
             EPUBIllustrationsView(book: book, chapter: chapter)
         }
-        .sheet(isPresented: $showsAutoReadControls) { autoReadControls.readerPanelAppearance(followsPanelTheme) }
-        .sheet(isPresented: $showsStyleControls) { styleControls.readerPanelAppearance(followsPanelTheme) }
-        .sheet(isPresented: $showsContentSearch) { contentSearchSheet.readerPanelAppearance(followsPanelTheme) }
+        .sheet(isPresented: $showsAutoReadControls) { autoReadControls.readerPanelAppearance(followsPanelTheme).readerGlassSheet(!followsPanelTheme) }
+        .sheet(isPresented: $showsStyleControls) { styleControls.readerPanelAppearance(followsPanelTheme).readerGlassSheet(!followsPanelTheme) }
+        .sheet(isPresented: $showsContentSearch) { contentSearchSheet.readerPanelAppearance(followsPanelTheme).readerGlassSheet(!followsPanelTheme) }
         .sheet(item: $sourceSwitchBook) { currentBook in
             ReadingNavigationStack {
                 SourceSwitchView(book: currentBook, sources: sourceLibrary.sources) { report, source in
@@ -475,7 +475,7 @@ struct ReaderView: View {
                 return saved ? nil : (replaceRules.notice?.detail ?? "保存失败")
             }
         }
-        .sheet(isPresented: $showsReaderSettings) { readerSettings.readerPanelAppearance(followsPanelTheme) }
+        .sheet(isPresented: $showsReaderSettings) { readerSettings.readerPanelAppearance(followsPanelTheme).readerGlassSheet(!followsPanelTheme) }
         .sheet(isPresented: $showsClickActionSettings) { clickActionSettings }
         .sheet(isPresented: $showsContentEditor) { contentEditor }
         .task(id: model.chapterLoadGeneration) {
@@ -725,13 +725,19 @@ struct ReaderView: View {
             VStack(spacing: 0) {
                 if headerVisible || tipEditor.editing { readerTipBar(isHeader: true) }
                 readerSurface
-                    .overlay {
-                        if tipEditor.editing { readerTipEditorOverlay }
-                    }
                 if footerVisible || tipEditor.editing { readerTipBar(isHeader: false) }
             }
+            .coordinateSpace(name: ReaderTipCanvasView.space)
+            .onPreferenceChange(ReaderTipBandFrameKey.self) { frames in
+                Task { @MainActor in
+                    if tipEditor.bandFrames != frames { tipEditor.bandFrames = frames }
+                }
+            }
+            .overlay { readerTipCanvasLayer }
             .sheet(isPresented: $tipEditor.showsAdd) {
                 ReaderTipAddSheet(firstPage: tipEditor.firstPage) { kind in addTipComponent(kind) }
+                    .readingLivePreviewSheet()
+                    .readerGlassSheet(!followsPanelTheme)
             }
             .sheet(item: $tipEditor.editingComponent) { component in
                 ReaderTipTextEditor(component: component) { text in
@@ -1087,22 +1093,6 @@ struct ReaderView: View {
                 values: readerTipValues(date: context.date),
                 color: foregroundColor,
                 editing: tipEditor.editing,
-                selectedID: tipEditor.selectedID,
-                onSelect: { tipEditor.selectedID = $0 },
-                onMove: { id, x, band in
-                    mutateTipLayout { items in
-                        if let index = items.firstIndex(where: { $0.id == id }) {
-                            items[index].x = x
-                            items[index].band = band
-                        }
-                    }
-                },
-                onEdit: { tipEditor.editingComponent = $0 },
-                onDelete: { id in
-                    tipEditor.selectedID = nil
-                    mutateTipLayout { items in items.removeAll { $0.id == id } }
-                },
-                switchBandDistance: UIScreen.main.bounds.height * 0.3,
                 band: isHeader ? 0 : 1
             )
             .font(ReaderTipFont.font(path: fontPath, enabled: tipCustomFont))
@@ -1115,8 +1105,62 @@ struct ReaderView: View {
             .padding(.top, isHeader ? headerPaddingTop : footerPaddingTop)
             .padding(.bottom, isHeader ? headerPaddingBottom : footerPaddingBottom)
         }
-        .allowsHitTesting(tipEditor.editing)
-        .zIndex(tipEditor.editing ? 2 : 0)
+        .allowsHitTesting(false)
+    }
+
+    /// 覆盖整个阅读区域的组件层：平时画自由摆放的组件；编辑时画全部组件、可拖到任意位置，中间是编辑工具条。
+    @ViewBuilder
+    private var readerTipCanvasLayer: some View {
+        let _ = tipLayoutRevision
+        let layout = ReaderTipLayoutStore.load()
+        if tipEditor.editing || layout.enabled {
+            let firstPage = tipEditor.editing ? tipEditor.firstPage : (pageAnimation != 3 && currentPage == 1)
+            let components = layout.components(firstPage: firstPage)
+            let needsSeconds = components.contains(where: { $0.kind == .timeSeconds })
+            if tipEditor.editing || components.contains(where: { $0.y != nil }) {
+                GeometryReader { proxy in
+                    ZStack {
+                        if tipEditor.editing {
+                            Color.black.opacity(0.08)
+                                .contentShape(Rectangle())
+                                .onTapGesture { tipEditor.selectedID = nil }
+                            readerTipEditToolbar
+                        }
+                        TimelineView(.periodic(from: .now, by: needsSeconds ? 1 : 30)) { context in
+                            ReaderTipCanvasView(
+                                components: components,
+                                values: readerTipValues(date: context.date),
+                                color: foregroundColor,
+                                size: proxy.size,
+                                bandFrames: tipEditor.bandFrames,
+                                editing: tipEditor.editing,
+                                selectedID: tipEditor.selectedID,
+                                onSelect: { tipEditor.selectedID = $0 },
+                                onMove: { id, x, y, band in
+                                    mutateTipLayout { items in
+                                        if let index = items.firstIndex(where: { $0.id == id }) {
+                                            items[index].x = x
+                                            items[index].y = y
+                                            items[index].band = band
+                                        }
+                                    }
+                                },
+                                onEdit: { tipEditor.editingComponent = $0 },
+                                onDelete: { id in
+                                    tipEditor.selectedID = nil
+                                    mutateTipLayout { items in items.removeAll { $0.id == id } }
+                                }
+                            )
+                            .font(ReaderTipFont.font(path: fontPath, enabled: tipCustomFont))
+                            .foregroundStyle(foregroundColor)
+                        }
+                    }
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+                }
+                .allowsHitTesting(tipEditor.editing)
+                .transition(.opacity)
+            }
+        }
     }
 
     private func readerTipValues(date: Date) -> ReaderTipValues {
@@ -1138,33 +1182,27 @@ struct ReaderView: View {
         )
     }
 
-    /// 编辑页眉页脚时盖在正文上：轻点空白处取消选中，中间是「首页 / 正文」、添加组件、退出编辑。
-    private var readerTipEditorOverlay: some View {
-        ZStack {
-            Color.black.opacity(0.06)
-                .contentShape(Rectangle())
-                .onTapGesture { tipEditor.selectedID = nil }
-            ReaderTipEditToolbar(
-                editsFirstPage: Binding(get: { tipEditor.firstPage },
-                                        set: { tipEditor.firstPage = $0; tipEditor.selectedID = nil }),
-                tint: readerChromeTint,
-                background: backgroundColor,
-                dark: resolvedStyle.isDark,
-                onAdd: { tipEditor.showsAdd = true },
-                onMore: {
+    /// 编辑页眉页脚时浮在正文中间的工具条：「首页 / 正文」、添加组件、更多、退出编辑。
+    private var readerTipEditToolbar: some View {
+        ReaderTipEditToolbar(
+            editsFirstPage: Binding(get: { tipEditor.firstPage },
+                                    set: { tipEditor.firstPage = $0; tipEditor.selectedID = nil }),
+            tint: readerChromeTint,
+            background: backgroundColor,
+            dark: resolvedStyle.isDark,
+            onAdd: { tipEditor.showsAdd = true },
+            onMore: {
+                tipEditor.editing = false
+                tipEditor.selectedID = nil
+                quickStyleDestination = .headerFooter
+            },
+            onExit: {
+                withAnimation(.easeOut(duration: 0.2)) {
                     tipEditor.editing = false
                     tipEditor.selectedID = nil
-                    quickStyleDestination = .headerFooter
-                },
-                onExit: {
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        tipEditor.editing = false
-                        tipEditor.selectedID = nil
-                    }
                 }
-            )
-        }
-        .transition(.opacity)
+            }
+        )
     }
 
     private func mutateTipLayout(_ change: (inout [ReaderTipComponent]) -> Void) {
@@ -1175,7 +1213,8 @@ struct ReaderView: View {
     }
 
     private func addTipComponent(_ kind: ReaderTipKind) {
-        let component = ReaderTipComponent(kind: kind, band: 1, x: 0.5,
+        // 新组件先放在页面中间偏下（避开中间的编辑工具条），按住即可拖到任意位置。
+        let component = ReaderTipComponent(kind: kind, band: 1, x: 0.5, y: 0.68,
                                            text: kind == .customDate ? "MM-dd HH:mm" : "")
         mutateTipLayout { $0.append(component) }
         tipEditor.selectedID = component.id
@@ -1534,11 +1573,14 @@ struct ReaderView: View {
         }
         .foregroundStyle(readerChromeTint)
         .padding(14)
+        // 卡片高度只按内容（参考应用）：不随可用空间拉伸。
+        .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: 560)
         .background { readerPanelGlass(RoundedRectangle(cornerRadius: 24, style: .continuous)) }
         .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .onTapGesture {}
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 18)
+        .padding(.top, 6)
         .frame(maxWidth: .infinity)
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
         .accessibilityIdentifier("reader.bookActions")
@@ -1700,14 +1742,16 @@ struct ReaderView: View {
         Button(action: action) {
             VStack(spacing: 7) {
                 Image(systemName: icon)
-                    .font(.system(size: 21, weight: .regular))
+                    .font(.system(size: 20, weight: .regular))
+                    .foregroundStyle(enabled ? ReadingTheme.accent : Color.secondary.opacity(0.5))
                     .frame(height: 26)
                 Text(title)
                     .font(.caption)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
             }
-            .frame(maxWidth: .infinity, minHeight: 58)
+            .frame(maxWidth: .infinity)
+            .frame(height: 58)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -3557,8 +3601,10 @@ struct ReaderBookActionGrid<Cell: View>: View {
             ForEach(rows.indices, id: \.self) { index in
                 HStack(spacing: 4) {
                     ForEach(rows[index]) { item in cell(item) }
+                    // 补位格子固定高度：之前用 minHeight 的 Color.clear 会把剩余高度全吃掉，
+                    // 卡片被撑满整屏、最后一行沉到底部（中间一大片空白）。
                     ForEach(0..<(columns - rows[index].count), id: \.self) { _ in
-                        Color.clear.frame(maxWidth: .infinity, minHeight: 58)
+                        Color.clear.frame(maxWidth: .infinity).frame(height: 58)
                     }
                 }
             }

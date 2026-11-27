@@ -12,24 +12,32 @@ import LegadoCore
 
 // MARK: - 面板底
 
-/// 阅读页大块面板的底：磨砂 + 阅读底色，不用 Liquid Glass（系统玻璃外圈的投影在纸色上会留一圈灰影）。
+/// 阅读页大块面板的底：iOS 26 起用系统玻璃（裁掉外圈投影），更早的系统用薄磨砂 + 淡阅读底色。
 struct ReaderPanelSurface<S: InsettableShape>: View {
     let shape: S
     let tint: Color
     let dark: Bool
     var reduceTransparency = false
 
+    @AppStorage(AppGlassMode.storageKey) private var glassEnabled = true
+
     var body: some View {
         ZStack {
-            if reduceTransparency {
+            if reduceTransparency || !glassEnabled {
                 shape.fill(tint)
+            } else if #available(iOS 26.0, *) {
+                // 默认就是系统玻璃（Liquid Glass，和参考应用一样能透出后面模糊的正文），只叠很淡的阅读底色；
+                // 按形状裁掉玻璃外圈的投影（浅色纸色上那一圈灰影）。
+                Color.clear
+                    .glassEffect(.regular.tint(tint.opacity(dark ? 0.22 : 0.16)), in: shape)
+                    .clipShape(shape)
             } else {
+                // 更早的系统：薄磨砂 + 淡底色，能透出后面的正文。
                 shape.fill(.ultraThinMaterial)
-                shape.fill(tint.opacity(0.62))
-                shape.fill(Color.white.opacity(dark ? 0.05 : 0.28))
+                shape.fill(tint.opacity(0.30))
+                shape.fill(Color.white.opacity(dark ? 0.03 : 0.14))
             }
-            shape.strokeBorder(Color.white.opacity(dark ? 0.10 : 0.6), lineWidth: 0.6)
-            shape.strokeBorder(Color.black.opacity(dark ? 0.25 : 0.05), lineWidth: 0.5).padding(-0.5)
+            shape.strokeBorder(Color.white.opacity(dark ? 0.10 : 0.55), lineWidth: 0.6)
         }
         .environment(\.colorScheme, dark ? .dark : .light)
         .contentShape(shape)

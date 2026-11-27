@@ -66,6 +66,8 @@ struct ReaderTipComponent: Codable, Identifiable, Equatable {
     var band: Int
     /// 组件中心在一行里的横向位置（0 最左，1 最右）。
     var x: Double
+    /// 不在页眉页脚行里、自由摆放时组件中心的纵向位置（0 顶部，1 底部，相对整个阅读区域）；nil 表示在 band 那一行。
+    var y: Double? = nil
     /// 自定义文本的内容 / 自定义日期的格式。
     var text: String = ""
 }
@@ -281,22 +283,13 @@ struct ReaderTipComponentView: View {
     }
 }
 
-/// 页眉或页脚这一行：按组件的横向位置摆放；编辑时可拖动、选中、删除。
+/// 页眉或页脚这一行（只显示）：按组件的横向位置摆放；自由摆放的组件不在这里画。
 struct ReaderTipBandView: View {
     let components: [ReaderTipComponent]
     let values: ReaderTipValues
     let color: Color
     var editing = false
-    var selectedID: String?
-    var onSelect: (String?) -> Void = { _ in }
-    var onMove: (String, Double, Int) -> Void = { _, _, _ in }
-    var onEdit: (ReaderTipComponent) -> Void = { _ in }
-    var onDelete: (String) -> Void = { _ in }
-    /// 拖到另一行需要的纵向距离（大约半屏）。
-    var switchBandDistance: CGFloat = 300
     let band: Int
-
-    @State private var drag: (id: String, dx: CGFloat, dy: CGFloat)?
 
     var body: some View {
         // 行高和原来的页眉页脚文字一样（用一行隐藏的文字撑出高度），开关组件布局时正文区域不变。
@@ -305,99 +298,205 @@ struct ReaderTipBandView: View {
             .hidden()
             .frame(maxWidth: .infinity)
             .overlay { bandContent }
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(key: ReaderTipBandFrameKey.self,
+                                           value: [band: proxy.frame(in: .named(ReaderTipCanvasView.space))])
+                }
+            }
     }
 
     private var bandContent: some View {
         GeometryReader { proxy in
             let width = max(proxy.size.width, 1)
             ZStack(alignment: .leading) {
-                // 占满整行的参照：组件按它的左边定位（否则 ZStack 会以最左边的组件为起点，整行往左偏）。
                 Color.clear.frame(width: width, height: max(proxy.size.height, 1))
                 if editing {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(color.opacity(0.18), style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
-                }
-                ForEach(components.filter { $0.band == band }) { component in
-                    item(component, width: width)
+                        .strokeBorder(color.opacity(0.22), style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
+                        .padding(.vertical, -3)
+                } else {
+                    ForEach(components.filter { $0.band == band && $0.y == nil }) { component in
+                        ReaderTipComponentView(component: component, values: values, color: color)
+                            .fixedSize()
+                            .alignmentGuide(.leading) { dimensions in
+                                let center = CGFloat(component.x) * width
+                                return -min(max(center - dimensions.width / 2, 0), max(width - dimensions.width, 0))
+                            }
+                    }
                 }
             }
             .frame(width: width, height: proxy.size.height, alignment: .leading)
         }
+        .allowsHitTesting(false)
+    }
+}
+
+/// 页眉 / 页脚两行在阅读区域里的位置（组件编辑画布用来把行内组件画在同一处、判断拖回行内）。
+struct ReaderTipBandFrameKey: PreferenceKey {
+    static let defaultValue: [Int: CGRect] = [:]
+    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
+/// 覆盖整个阅读区域的组件层（参考应用）：
+/// - 平时只画「自由摆放」的组件（可以放在页面任意位置）；
+/// - 编辑时画全部组件：按住直接拖到任意位置（拖进页眉 / 页脚那一行会吸附回行内），
+///   轻点选中后上方出现「编辑 / 删除」两个圆按钮（独立于组件本身的手势，点起来不会被拖动抢走）。
+struct ReaderTipCanvasView: View {
+    static let space = "readerTipCanvas"
+
+    let components: [ReaderTipComponent]
+    let values: ReaderTipValues
+    let color: Color
+    let size: CGSize
+    let bandFrames: [Int: CGRect]
+    var editing = false
+    var selectedID: String?
+    var onSelect: (String?) -> Void = { _ in }
+    /// (id, x, y, band)：y 为 nil 时放回 band 那一行，x 是行内位置；否则 x / y 是整个区域里的位置。
+    var onMove: (String, Double, Double?, Int) -> Void = { _, _, _, _ in }
+    var onEdit: (ReaderTipComponent) -> Void = { _ in }
+    var onDelete: (String) -> Void = { _ in }
+
+    @State private var dragID: String?
+    @State private var dragOffset: CGSize = .zero
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Color.clear.frame(width: max(size.width, 1), height: max(size.height, 1))
+            ForEach(visibleComponents) { component in
+                item(component)
+            }
+            if editing, let id = selectedID, dragID == nil,
+               let component = components.first(where: { $0.id == id }),
+               let center = resolvedCenter(of: component) {
+                actionButtons(component)
+                    .alignmentGuide(.leading) { d in -clampX(center.x - d.width / 2, width: d.width) }
+                    .alignmentGuide(.top) { d in
+                        let above = center.y - 22 - d.height
+                        return -(above >= 4 ? above : center.y + 22)
+                    }
+                    .zIndex(3)
+            }
+        }
+        .frame(width: max(size.width, 1), height: max(size.height, 1), alignment: .topLeading)
+    }
+
+    private var visibleComponents: [ReaderTipComponent] {
+        editing ? components : components.filter { $0.y != nil }
+    }
+
+    /// 组件中心在画布里的位置。
+    func resolvedCenter(of component: ReaderTipComponent) -> CGPoint? {
+        if let y = component.y {
+            return CGPoint(x: CGFloat(component.x) * size.width, y: CGFloat(y) * size.height)
+        }
+        guard let frame = bandFrames[component.band], frame.width > 0 else { return nil }
+        return CGPoint(x: frame.minX + CGFloat(component.x) * frame.width, y: frame.midY)
+    }
+
+    private func clampX(_ leading: CGFloat, width: CGFloat) -> CGFloat {
+        min(max(leading, 2), max(size.width - width - 2, 2))
+    }
+
+    private func clampY(_ top: CGFloat, height: CGFloat) -> CGFloat {
+        min(max(top, 0), max(size.height - height, 0))
     }
 
     @ViewBuilder
-    private func item(_ component: ReaderTipComponent, width: CGFloat) -> some View {
-        let dragging = drag?.id == component.id
-        let view = ReaderTipComponentView(component: component, values: values, color: color)
-            .fixedSize()
-            .padding(.horizontal, editing ? 6 : 0)
-            .padding(.vertical, editing ? 2 : 0)
-            .background {
-                if editing {
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(color.opacity(dragging ? 0.16 : 0.08))
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .strokeBorder(selectedID == component.id ? Color.accentColor : color.opacity(0.25),
-                                      lineWidth: selectedID == component.id ? 1.2 : 0.6)
-                }
-            }
-            .overlay(alignment: band == 0 ? .bottom : .top) {
-                if editing, selectedID == component.id, !dragging {
-                    HStack(spacing: 8) {
-                        if component.kind.isEditable {
-                            circleButton("pencil", tint: .accentColor) { onEdit(component) }
-                        }
-                        circleButton("trash", tint: .red) { onDelete(component.id) }
+    private func item(_ component: ReaderTipComponent) -> some View {
+        if let center = resolvedCenter(of: component) {
+            let dragging = dragID == component.id
+            let selected = selectedID == component.id
+            ReaderTipComponentView(component: component, values: values, color: color)
+                .fixedSize()
+                .padding(.horizontal, editing ? 7 : 0)
+                .padding(.vertical, editing ? 4 : 0)
+                .background {
+                    if editing {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(color.opacity(dragging ? 0.16 : 0.08))
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(selected ? Color.accentColor : color.opacity(0.3),
+                                          lineWidth: selected ? 1.4 : 0.6)
                     }
-                    .offset(y: band == 0 ? 30 : -30)
                 }
-            }
-        let dx = dragging ? drag?.dx ?? 0 : 0
-        let dy = dragging ? drag?.dy ?? 0 : 0
-        view
-            .alignmentGuide(.leading) { dimensions in
-                let center = CGFloat(component.x) * width + dx
-                let leading = min(max(center - dimensions.width / 2, 0), max(width - dimensions.width, 0))
-                return -leading
-            }
-            .offset(y: dy)
-            .zIndex(dragging || selectedID == component.id ? 1 : 0)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                guard editing else { return }
-                onSelect(selectedID == component.id ? nil : component.id)
-            }
-            .gesture(editing ? dragGesture(component, width: width) : nil)
-            .allowsHitTesting(editing)
-            .accessibilityLabel(component.kind.title)
+                .scaleEffect(dragging ? 1.08 : 1)
+                .contentShape(Rectangle().inset(by: -8))
+                .alignmentGuide(.leading) { d in -clampX(center.x - d.width / 2, width: d.width) }
+                .alignmentGuide(.top) { d in -clampY(center.y - d.height / 2, height: d.height) }
+                .offset(dragging ? dragOffset : .zero)
+                .zIndex(dragging ? 2 : (selected ? 1 : 0))
+                .onTapGesture {
+                    guard editing else { return }
+                    onSelect(selected ? nil : component.id)
+                }
+                .highPriorityGesture(editing ? dragGesture(component, start: center) : nil)
+                .allowsHitTesting(editing)
+                .accessibilityLabel(component.kind.title)
+        }
     }
 
-    private func dragGesture(_ component: ReaderTipComponent, width: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 2)
+    private func dragGesture(_ component: ReaderTipComponent, start: CGPoint) -> some Gesture {
+        DragGesture(minimumDistance: 1, coordinateSpace: .named(Self.space))
             .onChanged { value in
-                drag = (component.id, value.translation.width, value.translation.height)
-                if selectedID != component.id { onSelect(component.id) }
+                if dragID != component.id {
+                    dragID = component.id
+                    if selectedID != component.id { onSelect(component.id) }
+                }
+                dragOffset = value.translation
             }
             .onEnded { value in
-                let x = min(max(component.x + Double(value.translation.width / width), 0), 1)
-                var targetBand = component.band
-                if band == 0, value.translation.height > switchBandDistance { targetBand = 1 }
-                if band == 1, value.translation.height < -switchBandDistance { targetBand = 0 }
-                drag = nil
-                onMove(component.id, x, targetBand)
+                let end = CGPoint(x: start.x + value.translation.width, y: start.y + value.translation.height)
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    dragID = nil
+                    dragOffset = .zero
+                    commitMove(component, to: end)
+                }
             }
     }
 
-    private func circleButton(_ icon: String, tint: Color, action: @escaping () -> Void) -> some View {
+    private func commitMove(_ component: ReaderTipComponent, to point: CGPoint) {
+        // 拖进页眉 / 页脚那一行（上下各留一点余量）：放回行内。
+        for (band, frame) in bandFrames where frame.width > 0 {
+            if frame.insetBy(dx: -4, dy: -10).contains(point) {
+                let x = Double(min(max((point.x - frame.minX) / frame.width, 0), 1))
+                onMove(component.id, x, nil, band)
+                return
+            }
+        }
+        let width = max(size.width, 1), height = max(size.height, 1)
+        let x = Double(min(max(point.x / width, 0), 1))
+        let y = Double(min(max(point.y / height, 0), 1))
+        onMove(component.id, x, y, component.band)
+    }
+
+    private func actionButtons(_ component: ReaderTipComponent) -> some View {
+        HStack(spacing: 10) {
+            if component.kind.isEditable {
+                circleButton("pencil", tint: .accentColor, label: "编辑组件") { onEdit(component) }
+            }
+            circleButton("trash", tint: .red, label: "删除组件") { onDelete(component.id) }
+        }
+    }
+
+    private func circleButton(_ icon: String, tint: Color, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 26, height: 26)
+                .frame(width: 30, height: 30)
                 .background(Circle().fill(tint))
                 .shadow(color: .black.opacity(0.15), radius: 3, y: 1)
+                .frame(width: 40, height: 40)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 }
 
@@ -475,7 +574,7 @@ struct ReaderTipAddSheet: View {
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text("添加后可继续摆放").font(.subheadline.weight(.semibold))
-                Text("新组件会先放在页脚中间，回到阅读页后再拖到想要的位置。")
+                Text("新组件会先放在页面中间，按住可以拖到页面任意位置；拖进页眉或页脚那一行会自动对齐。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -544,6 +643,8 @@ struct ReaderTipEditorState {
     var selectedID: String?
     var showsAdd = false
     var editingComponent: ReaderTipComponent?
+    /// 页眉 / 页脚两行在阅读区域里的位置。
+    var bandFrames: [Int: CGRect] = [:]
     /// 打开阅读页的时间（「阅读时长」组件用）。
     var openedAt = Date()
 }
