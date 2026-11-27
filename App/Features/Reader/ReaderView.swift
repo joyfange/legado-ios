@@ -141,6 +141,8 @@ struct ReaderView: View {
     @State private var tipEditor = ReaderTipEditorState()
     /// 漫画 / 音频模式取不到内容、用户选了「按文本阅读」：本次按文本显示。
     @State private var readsModeAsText = false
+    /// 音频模式已经自动开始朗读（只在打开时自动一次）。
+    @State private var audioModeStarted = false
     @AppStorage("readerBackgroundRevision") private var backgroundRevision = 0
     @AppStorage(ReaderThemeLibrary.overridesKey) private var presetOverridesData = Data()
     @AppStorage(ReaderThemeLibrary.userThemesKey) private var userThemesData = Data()
@@ -515,6 +517,15 @@ struct ReaderView: View {
                 resumesSpeechAfterChapterLoad = false
                 startConfiguredSpeech()
             }
+            // 音频模式（参考应用）：正文不是音频地址时用朗读引擎读出来，打开即进入播放页并开始朗读。
+            if model.isAudioBook, !readsModeAsText, !audioModeStarted,
+               model.currentMediaURL == nil, !model.content.isEmpty {
+                audioModeStarted = true
+                if !(speech.isSpeaking || speech.isPaused) { startConfiguredSpeech() }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled else { return }
+                speechUI.showsPlayer = true
+            }
         }
         .task(id: "\(model.chapterLoadGeneration):\(pageAnimation == 3):\(model.hasLoadedCurrentChapter):\(model.scrollRevision)") {
             guard pageAnimation == 3 else { return }
@@ -713,12 +724,12 @@ struct ReaderView: View {
                 onMenu: { showsReaderMenu.toggle() }
             )
             .transition(.opacity)
-        } else if (model.isAudioBook || model.isVideoBook) && !readsModeAsText && model.hasLoadedCurrentChapter && !model.isLoading {
+        } else if (model.isVideoBook || (model.isAudioBook && model.content.isEmpty)) && !readsModeAsText && model.hasLoadedCurrentChapter && !model.isLoading {
             // 音频 / 短剧模式但本章不是播放地址：提示这本书没有这个模式，可重试、换源或按文本阅读。
             ReaderModeUnavailableView(
                 title: model.isAudioBook ? "没有找到音频" : "没有找到视频",
                 message: model.currentChapterError
-                    ?? (model.isAudioBook ? "本章未能解析到音频地址，这本书可能没有音频版本。"
+                    ?? (model.isAudioBook ? "本章没有取到可以朗读的内容。"
                                           : "本章未能解析到视频地址，这本书可能没有短剧版本。"),
                 canChangeSource: model.canEditContent,
                 alternativeTitle: "按文本阅读",
@@ -1184,6 +1195,10 @@ struct ReaderView: View {
             let needsSeconds = components.contains(where: { $0.kind == .timeSeconds })
             if tipEditor.editing || components.contains(where: { $0.y != nil }) {
                 GeometryReader { proxy in
+                    // 画布铺满整个屏幕（含状态栏和底部横条区域），组件能拖到最上和最下；
+                    // 页眉页脚行的位置按全局坐标上报，这里换算到画布坐标。
+                    let origin = proxy.frame(in: .global).origin
+                    let bandFrames = tipEditor.bandFrames.mapValues { $0.offsetBy(dx: -origin.x, dy: -origin.y) }
                     ZStack {
                         TimelineView(.periodic(from: .now, by: needsSeconds ? 1 : 30)) { context in
                             ReaderTipCanvasView(
@@ -1191,7 +1206,7 @@ struct ReaderView: View {
                                 values: readerTipValues(date: context.date),
                                 color: foregroundColor,
                                 size: proxy.size,
-                                bandFrames: tipEditor.bandFrames,
+                                bandFrames: bandFrames,
                                 editing: tipEditor.editing,
                                 selectedID: tipEditor.selectedID,
                                 onSelect: { tipEditor.selectedID = $0 },
@@ -1218,6 +1233,7 @@ struct ReaderView: View {
                     }
                     .frame(width: proxy.size.width, height: proxy.size.height)
                 }
+                .ignoresSafeArea()
                 .allowsHitTesting(tipEditor.editing)
                 .transition(.opacity)
             }

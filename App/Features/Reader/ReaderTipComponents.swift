@@ -301,7 +301,7 @@ struct ReaderTipBandView: View {
             .background {
                 GeometryReader { proxy in
                     Color.clear.preference(key: ReaderTipBandFrameKey.self,
-                                           value: [band: proxy.frame(in: .named(ReaderTipCanvasView.space))])
+                                           value: [band: proxy.frame(in: .global)])
                 }
             }
     }
@@ -612,12 +612,14 @@ struct ReaderTipCanvasView: View {
 
     @ViewBuilder private var guides: some View {
         if let drag, drag.moved {
-            if let y = drag.guideY {
-                Rectangle().fill(Color.accentColor)
-                    .frame(width: size.width, height: 1)
-                    .offset(y: y - 0.5)
-                    .allowsHitTesting(false)
-            }
+            // 参考应用：拖动时始终有一条贯穿整屏的横线标出组件所在的水平线；
+            // 和别的组件对齐（同一水平线）时变成实线加粗。
+            let y = drag.guideY ?? drag.point.y
+            let snapped = drag.guideY != nil || drag.band != nil
+            Rectangle().fill(Color.accentColor.opacity(snapped ? 1 : 0.55))
+                .frame(width: size.width, height: snapped ? 1.5 : 1)
+                .offset(y: y - (snapped ? 0.75 : 0.5))
+                .allowsHitTesting(false)
             if let x = drag.guideX {
                 Rectangle().fill(Color.accentColor)
                     .frame(width: 1, height: size.height)

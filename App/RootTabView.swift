@@ -1760,22 +1760,30 @@ struct BookshelfReadView: View {
     var body: some View {
         Group {
             if !model.chapters.isEmpty, let resolvedBook = model.resolvedBook {
-                if let source {
-                    ReaderView(
-                        book: resolvedBook,
-                        chapters: model.chapters,
-                        initialIndex: resolvedBook.durChapterIndex,
-                        source: source
-                    )
-                } else {
-                    ReaderView(book: resolvedBook, chapters: model.chapters, initialIndex: resolvedBook.durChapterIndex)
+                Group {
+                    if let source {
+                        ReaderView(
+                            book: resolvedBook,
+                            chapters: model.chapters,
+                            initialIndex: resolvedBook.durChapterIndex,
+                            source: source
+                        )
+                    } else {
+                        ReaderView(book: resolvedBook, chapters: model.chapters, initialIndex: resolvedBook.durChapterIndex)
+                    }
                 }
+                // 过渡页 → 阅读页：淡入并从略小放大到原大，不再一下子跳出来。
+                .transition(.asymmetric(insertion: .opacity.combined(with: .scale(scale: 0.97)), removal: .opacity))
             } else if let errorMessage = model.errorMessage {
                 ReadingUnavailableView("无法打开书籍", systemImage: "book.closed", description: Text(errorMessage))
+                    .transition(.opacity)
             } else {
-                ReaderOpeningPlaceholder()
+                ReaderOpeningPlaceholder(book: book)
+                    .transition(.opacity)
             }
         }
+        .animation(.easeOut(duration: 0.32), value: model.chapters.isEmpty)
+        .animation(.easeOut(duration: 0.32), value: model.errorMessage != nil)
         .task {
             LegadoCrashLog.mark("打开书籍《\(book.name)》 来源 \(source?.bookSourceName ?? "本地")")
             await model.load(book: book, source: source)
@@ -1791,14 +1799,17 @@ private struct ReaderOpeningPlaceholder: View {
     @AppStorage("themeMode") private var themeMode = "0"
     @Environment(\.dismiss) private var dismiss
     @State private var showsSpinner = false
+    @State private var showsCover = false
     @State private var backgroundImage: UIImage?
+    var book: Book? = nil
 
     private var style: ReaderStylePreset {
         if themeMode == "3" { return .eInk }
         return ReaderStylePreset.boundToAppTheme(themeMode: themeMode) ?? ReaderStylePreset.resolve(theme)
     }
 
-    init() {
+    init(book: Book? = nil) {
+        self.book = book
         let defaults = UserDefaults.standard
         let themeMode = defaults.string(forKey: "themeMode") ?? "0"
         // 旧版「使用背景图」或选中的自定义主题（浅色 / 深色）带的背景图。
@@ -1813,7 +1824,29 @@ private struct ReaderOpeningPlaceholder: View {
             if let backgroundImage {
                 Image(uiImage: backgroundImage).resizable().scaledToFill()
             }
-            if showsSpinner {
+            if let book {
+                // 打开书籍的过渡（参考应用）：封面从略小淡入放大到中间，下面是书名和「正在打开」，
+                // 阅读页准备好后整页淡入替换，不再是空白 → 加载圈 → 正文的跳动。
+                VStack(spacing: 18) {
+                    BookCoverArtwork(title: book.name, author: book.author, remoteURL: book.displayCoverUrl,
+                                     width: 132, height: 184, cornerRadius: 10)
+                        .shadow(color: .black.opacity(0.22), radius: 18, y: 10)
+                    VStack(spacing: 6) {
+                        Text(book.name)
+                            .font(.headline)
+                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            if showsSpinner { ProgressView().controlSize(.small).tint(Color(uiColor: style.foreground)) }
+                            Text("正在打开…").font(.footnote)
+                        }
+                        .opacity(0.65)
+                    }
+                    .foregroundStyle(Color(uiColor: style.foreground))
+                    .padding(.horizontal, 40)
+                }
+                .scaleEffect(showsCover ? 1 : 0.9)
+                .opacity(showsCover ? 1 : 0)
+            } else if showsSpinner {
                 ProgressView()
                     .tint(Color(uiColor: style.foreground))
                     .transition(.opacity)
@@ -1841,6 +1874,7 @@ private struct ReaderOpeningPlaceholder: View {
         .readingTabBarHidden()
         .task {
             LegadoCrashLog.mark("过渡页出现")
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) { showsCover = true }
             try? await Task.sleep(nanoseconds: 500_000_000)
             withAnimation(.easeIn(duration: 0.2)) { showsSpinner = true }
         }
@@ -4386,6 +4420,13 @@ struct BookshelfCover: View {
     }
 
     var body: some View {
+        coverBody
+            .overlay(alignment: .bottomLeading) {
+                BookModeBadge(book: book, coverWidth: width)
+            }
+    }
+
+    @ViewBuilder private var coverBody: some View {
         let radius = Self.cornerRadius(width: width)
         if coverStyle == "solid" {
             solidCover(radius: radius)
@@ -9667,3 +9708,34 @@ private struct BookshelfAddToFolderSheet: View {
 
 
 
+
+
+/// 封面左下角的模式标识（参考应用）：音频紫色耳机、漫画橙色图片、短剧红色播放；文本不显示。
+struct BookModeBadge: View {
+    let book: Book
+    let coverWidth: CGFloat
+
+    private var mode: (icon: String, color: Color, label: String)? {
+        let flags = book.typeFlags
+        if flags & 32 != 0 { return ("headphones", Color(red: 0.55, green: 0.30, blue: 0.85), "音频") }
+        if flags & 64 != 0 { return ("photo.fill", Color(red: 0.96, green: 0.52, blue: 0.13), "漫画") }
+        if flags & 4 != 0 { return ("play.fill", Color(red: 0.92, green: 0.26, blue: 0.30), "短剧") }
+        return nil
+    }
+
+    var body: some View {
+        if let mode {
+            let size = min(max(coverWidth * 0.2, 14), 22)
+            Image(systemName: mode.icon)
+                .font(.system(size: size * 0.5, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: size, height: size)
+                .background(Circle().fill(mode.color))
+                .overlay(Circle().strokeBorder(.white.opacity(0.9), lineWidth: 1))
+                .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
+                .padding(max(coverWidth * 0.05, 3))
+                .accessibilityLabel(mode.label)
+                .allowsHitTesting(false)
+        }
+    }
+}
