@@ -375,8 +375,8 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     }
 
     private func segments(for text: String) -> [String] {
-        let values = readByPage ? [text] : text.components(separatedBy: .newlines)
-        return values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let values = readByPage ? [ReaderSpeechTextCleaner.cleanPage(text)] : text.components(separatedBy: .newlines)
+        return values.map { ReaderSpeechTextCleaner.clean($0) }.filter { !$0.isEmpty }
     }
 
     /// 拆分朗读片段：AI 多角色朗读开启时把每段的旁白和对白（引号内）拆成独立片段，分别配声音。
@@ -388,9 +388,9 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         guard roleSettings != nil else {
             var values: [String] = []
             var paragraphs: [Int] = []
-            let lines = readByPage ? [text] : text.components(separatedBy: .newlines)
+            let lines = readByPage ? [ReaderSpeechTextCleaner.cleanPage(text)] : text.components(separatedBy: .newlines)
             for (line, raw) in lines.enumerated() {
-                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmed = ReaderSpeechTextCleaner.clean(raw)
                 guard !trimmed.isEmpty else { continue }
                 values.append(trimmed)
                 paragraphs.append(readByPage ? 0 : line)
@@ -401,7 +401,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         var texts: [String] = []
         var paragraphs: [Int] = []
         for (paragraph, line) in text.components(separatedBy: .newlines).enumerated() {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = ReaderSpeechTextCleaner.clean(line)
             guard !trimmed.isEmpty else { continue }
             for piece in AIRoleText.split(trimmed) {
                 texts.append(piece)
@@ -957,5 +957,48 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         isSpeaking = false
         isPaused = false
         updateNowPlaying()
+    }
+}
+
+
+/// 朗读前清理正文（不影响显示）：
+/// · 正文里的 `<img src="dp:12,{…}">` 段评标记、`<img src="https://…">` 插图，屏幕上画成小气泡 / 插图，
+///   但之前原样交给朗读引擎，读出来就是「img src dp 冒号 十二 type cmt…」或一长串网址，听着像广告；
+/// · 书源夹带的网址、域名和「请收藏本站 / 最新章节请到… / 手机阅读…」这类推广行，朗读时跳过。
+enum ReaderSpeechTextCleaner {
+    nonisolated(unsafe) private static let tag = try? NSRegularExpression(pattern: #"<[a-zA-Z/!][^<>]{0,800}>"#)
+    nonisolated(unsafe) private static let url = try? NSRegularExpression(
+        pattern: #"(https?://|www\.)[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+|[A-Za-z0-9\-]+(\.[A-Za-z0-9\-]+)*\.(com|net|org|cc|cn|info|top|xyz|me|la|tw|co|vip|io)(/[^\s]*)?"#,
+        options: [.caseInsensitive])
+    nonisolated(unsafe) private static let entity = try? NSRegularExpression(pattern: #"&(nbsp|amp|lt|gt|quot|#\d+);"#)
+    private static let adKeywords = [
+        "请收藏", "收藏本站", "记住本站", "一秒记住", "天才一秒", "最新章节", "最快更新", "无弹窗", "免费阅读",
+        "手机阅读", "手机用户请", "手机版阅读", "本章未完", "点击下一页", "请点击下一页", "加入书签",
+        "本站域名", "首发网址", "笔趣阁", "顶点小说", "百度搜索", "请记住",
+        "app下载", "下载APP", "关注公众号", "微信公众号"
+    ]
+
+    /// 按页朗读：整页一起读，但逐行清理，推广行去掉后再拼回去。
+    static func cleanPage(_ page: String) -> String {
+        page.components(separatedBy: .newlines).map(clean).filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    static func clean(_ raw: String) -> String {
+        var text = raw
+        for expression in [tag, url, entity].compactMap({ $0 }) {
+            text = expression.stringByReplacingMatches(
+                in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: " ")
+        }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return "" }
+        // 短行里带推广词的整行不读；长段落里出现这些词多半是正文，保留。
+        if text.count <= 60, adKeywords.contains(where: { text.range(of: $0, options: .caseInsensitive) != nil }) {
+            return ""
+        }
+        // 只剩标点 / 符号的行不读。
+        if text.unicodeScalars.allSatisfy({ CharacterSet.punctuationCharacters.union(.symbols).union(.whitespaces).contains($0) }) {
+            return ""
+        }
+        return text
     }
 }
