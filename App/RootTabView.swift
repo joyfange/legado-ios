@@ -259,6 +259,9 @@ private struct BookshelfView: View {
     @AppStorage(BookshelfShelfSettings.hideShelfBaseKey) private var hideShelfBase = true
     @AppStorage(BookshelfShelfSettings.boardStyleKey) private var boardStyle = "solid"
     @State private var shelfDestination: BookshelfShelfDestination?
+    @State private var audioDestination: Book?
+    @EnvironmentObject private var audioReplaceRules: ReplaceRuleLibraryModel
+    @EnvironmentObject private var audioActivity: ReadingActivityModel
 
     private static let gridSpacing: CGFloat = 16
 
@@ -457,6 +460,18 @@ private struct BookshelfView: View {
                 EmptyView()
             }
         }
+        .fullScreenCover(item: Binding(
+            get: { audioDestination.map(BookshelfAudioItem.init) },
+            set: { audioDestination = $0?.book }
+        )) { item in
+            ReadingNavigationStack {
+                BookshelfBookDestination(book: item.book, source: sources.sources.first { $0.bookSourceUrl == item.book.origin })
+            }
+            .environmentObject(library)
+            .environmentObject(sources)
+            .environmentObject(audioReplaceRules)
+            .environmentObject(audioActivity)
+        }
         .readingLocalBookFileImporter(isPresented: $showsLocalImporter) { files in
             pendingLocalFiles = files
         } onError: { error in
@@ -483,6 +498,11 @@ private struct BookshelfView: View {
             BookshelfFolderStore.shared.openRequest = nil
             // 长按刚弹出操作面板时不再打开书（轻点与长按同时触发时的兜底）。
             if case .read = request, case .actions? = sheetRouter.sheet { return }
+            // 音频模式的书（参考应用）：播放页从底部滑上来，不走推入阅读页。
+            if case .read(let book) = request, book.typeFlags & 32 != 0 {
+                audioDestination = book
+                return
+            }
             shelfDestination = request
         }
         .sheet(isPresented: $showsGroupManager) {
@@ -1756,10 +1776,8 @@ struct BookshelfReadView: View {
     let book: Book
     let source: BookSource?
     @StateObject private var model = BookshelfReadViewModel()
-    /// 推入动画结束后才创建阅读页：阅读页排版很重，和推入动画同时做会掉帧（打开时卡一下）。
-    @State private var pushSettled = false
-
-    private var showsReader: Bool { pushSettled && !model.chapters.isEmpty && model.resolvedBook != nil }
+    /// 目录读好就直接创建阅读页，和推入动画一起滑进来（参考应用），不再先显示一页空白背景。
+    private var showsReader: Bool { !model.chapters.isEmpty && model.resolvedBook != nil }
 
     var body: some View {
         Group {
@@ -1776,8 +1794,8 @@ struct BookshelfReadView: View {
                         ReaderView(book: resolvedBook, chapters: model.chapters, initialIndex: resolvedBook.durChapterIndex)
                     }
                 }
-                // 过渡页 → 阅读页：只做淡入。之前带缩放，缩小时露出后面的白底，上下出现白边。
-                .transition(.opacity)
+                // 不做淡入：正文直接出现，避免「背景空白 → 淡出正文」的停顿感。
+                .transition(.identity)
             } else if let errorMessage = model.errorMessage {
                 ReadingUnavailableView("无法打开书籍", systemImage: "book.closed", description: Text(errorMessage))
                     .transition(.opacity)
@@ -1786,14 +1804,9 @@ struct BookshelfReadView: View {
                     .transition(.opacity)
             }
         }
-        .animation(.easeOut(duration: 0.25), value: showsReader)
         .animation(.easeOut(duration: 0.25), value: model.errorMessage != nil)
         // 整页垫一层阅读背景（含状态栏和底部横条区域），任何时候都不会露出白底。
         .background(ReaderOpeningBackdrop().ignoresSafeArea())
-        .task {
-            try? await Task.sleep(nanoseconds: 380_000_000)
-            pushSettled = true
-        }
         .task {
             LegadoCrashLog.mark("打开书籍《\(book.name)》 来源 \(source?.bookSourceName ?? "本地")")
             await model.load(book: book, source: source)
@@ -9763,4 +9776,11 @@ private struct ReaderOpeningBackdrop: View {
             : (ReaderStylePreset.boundToAppTheme(themeMode: themeMode) ?? ReaderStylePreset.resolve(theme))
         Color(uiColor: style.background)
     }
+}
+
+
+/// 底部弹出的音频播放页用的标识。
+struct BookshelfAudioItem: Identifiable {
+    let book: Book
+    var id: String { book.bookUrl }
 }

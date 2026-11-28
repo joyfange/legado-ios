@@ -413,7 +413,8 @@ struct ReaderView: View {
                 speechUI.showsPanel = false
             }
         }
-        .fullScreenCover(isPresented: $speechUI.showsPlayer) { readerSpeechPlayer }
+        .fullScreenCover(isPresented: Binding(get: { speechUI.showsPlayer && !audioPlayerInline },
+                                              set: { speechUI.showsPlayer = $0 })) { readerSpeechPlayer }
         .sheet(isPresented: $speechUI.showsRoles) {
             ReaderRoleDubbingSheet(bookName: model.book.name) { restartSpeechAtCurrentParagraph() }
         }
@@ -521,10 +522,8 @@ struct ReaderView: View {
             if model.isAudioBook, !readsModeAsText, !audioModeStarted,
                model.currentMediaURL == nil, !model.content.isEmpty {
                 audioModeStarted = true
+                // 播放页已经直接盖在正文上（audioPlayerInline），这里只开始朗读。
                 if !(speech.isSpeaking || speech.isPaused) { startConfiguredSpeech() }
-                try? await Task.sleep(nanoseconds: 250_000_000)
-                guard !Task.isCancelled else { return }
-                speechUI.showsPlayer = true
             }
         }
         .task(id: "\(model.chapterLoadGeneration):\(pageAnimation == 3):\(model.hasLoadedCurrentChapter):\(model.scrollRevision)") {
@@ -665,10 +664,32 @@ struct ReaderView: View {
     }
 
 
+    /// 音频模式（参考应用）：一打开就是播放页，不先露出正文。正文仍在下面排版（按页朗读要用分页），
+    /// 只是被播放页整个盖住；本章确实没有内容时让出位置给「没有找到音频」提示。
+    private var audioPlayerInline: Bool {
+        model.isAudioBook && !readsModeAsText && model.currentMediaURL == nil
+            && !(model.hasLoadedCurrentChapter && model.content.isEmpty && !model.isLoading)
+    }
+
     private var readerCanvas: some View {
         ZStack {
             AnyView(readerContent)
             readerMenuDismissOverlay
+            if audioPlayerInline {
+                readerSpeechPlayer
+                    .overlay(alignment: .center) {
+                        if model.content.isEmpty {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("正在加载音频").font(.footnote)
+                            }
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .allowsHitTesting(false)
+                        }
+                    }
+                    .zIndex(5)
+            }
         }
         .background {
             ZStack {
