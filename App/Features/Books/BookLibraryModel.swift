@@ -41,6 +41,13 @@ final class BookLibraryModel: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var updateMessage: String?
     @Published private(set) var isCheckingUpdates = false
+    /// 书架更新进度（参考应用顶部的「刷新中 3/12」）。
+    @Published private(set) var shelfUpdateProgress: (done: Int, total: Int) = (0, 0)
+    /// 上次完整检查书架更新的时间（回到前台时据此判断要不要再查一次）。
+    private var lastShelfCheck: Date? {
+        get { progressDefaults.object(forKey: "bookshelf.lastUpdateCheck") as? Date }
+        set { progressDefaults.set(newValue, forKey: "bookshelf.lastUpdateCheck") }
+    }
     /// 章节已全部缓存（下载完）的书，供「已下载」书架使用。
     @Published private(set) var downloadedURLs: Set<String> = []
 
@@ -238,45 +245,79 @@ final class BookLibraryModel: ObservableObject {
         }
     }
 
-    func checkForUpdates(sources: [BookSource], onlyRead: Bool = false) async {
+    /// 检查书架更新。
+    /// · 并发 4 本一起查（原来一本一本排队，书多时要等很久，看起来像「没反应」）；
+    /// · 每查完一本立即合并进书架，红点马上出现，不用等全部查完；
+    /// · `quiet`：下拉 / 启动 / 回到前台时只在有新章节或有失败时提示一句，不弹窗打断。
+    func checkForUpdates(sources: [BookSource], onlyRead: Bool = false, quiet: Bool = false) async {
         guard !isCheckingUpdates else { return }
-        isCheckingUpdates = true
-        updateMessage = nil
-        defer { isCheckingUpdates = false }
-
         let sourceByURL = Dictionary(sources.map { ($0.bookSourceUrl, $0) }, uniquingKeysWith: { _, latest in latest })
         let requestedBooks = books.filter { $0.canUpdate && $0.origin != "local" && (!onlyRead || $0.durChapterTime > 0) }
+        isCheckingUpdates = true
+        updateMessage = nil
+        shelfUpdateProgress = (0, requestedBooks.count)
+        defer { isCheckingUpdates = false }
+
         var checked = 0
         var added = 0
         var failed = 0
-        for requestedBook in requestedBooks {
-            guard let source = sourceByURL[requestedBook.origin], source.enabled else {
+        var updatedNames: [String] = []
+        let jobs = requestedBooks.compactMap { book -> (Book, BookSource)? in
+            guard let source = sourceByURL[book.origin], source.enabled else {
                 failed += 1
-                continue
+                return nil
             }
-            let report = await updateCoordinator.refresh(book: requestedBook, source: source)
-            checked += 1
-            if report.refreshed {
-                // Network requests suspend this actor. Merge the new directory
-                // into the current shelf, including any progress or edits made
-                // while the request was running, and never resurrect removals.
+            return (book, source)
+        }
+        shelfUpdateProgress = (failed, requestedBooks.count)
+        let coordinator = updateCoordinator
+        await withTaskGroup(of: (Book, BookUpdateReport).self) { group in
+            var iterator = jobs.makeIterator()
+            for _ in 0..<min(4, jobs.count) {
+                if let job = iterator.next() {
+                    group.addTask { (job.0, await coordinator.refresh(book: job.0, source: job.1)) }
+                }
+            }
+            while let result = await group.next() {
+                let (requestedBook, report) = result
+                if let job = iterator.next() {
+                    group.addTask { (job.0, await coordinator.refresh(book: job.0, source: job.1)) }
+                }
+                checked += 1
+                shelfUpdateProgress = (shelfUpdateProgress.done + 1, shelfUpdateProgress.total)
+                guard report.refreshed else { failed += 1; continue }
+                // 网络请求期间书架可能变了（阅读进度、删书），合并到当前书架，不会把删掉的书加回来。
                 guard let index = books.firstIndex(where: {
                     $0.bookUrl == requestedBook.bookUrl && $0.origin == requestedBook.origin
                 }) else { continue }
                 var updated = books
-                updated[index] = BookUpdateMerger().merge(
+                let merged = BookUpdateMerger().merge(
                     book: updated[index],
                     oldChapters: [],
                     newChapters: report.chapters,
                     now: report.book.lastCheckTime
-                ).book
-                added += report.addedChapterCount
+                )
+                updated[index] = merged.book
+                if merged.addedChapterCount > 0 {
+                    // 没读之前多次检查累加，不会被下一次的数字盖掉。
+                    updated[index].lastCheckCount = books[index].lastCheckCount + merged.addedChapterCount
+                    added += merged.addedChapterCount
+                    updatedNames.append(updated[index].name)
+                }
                 await persist(updated)
-            } else {
-                failed += 1
             }
         }
+        lastShelfCheck = Date()
 
+        if quiet {
+            if added > 0 {
+                let names = updatedNames.prefix(2).map { "《\($0)》" }.joined(separator: "、")
+                updateMessage = updatedNames.count > 2
+                    ? "\(names)等 \(updatedNames.count) 本书有 \(added) 章更新"
+                    : "\(names)有 \(added) 章更新"
+            }
+            return
+        }
         if checked == 0 && failed == 0 {
             updateMessage = "书架里暂时没有可更新的网络书籍。"
         } else if failed > 0 {
@@ -284,6 +325,13 @@ final class BookLibraryModel: ObservableObject {
         } else {
             updateMessage = added > 0 ? "更新完成，共发现 \(added) 个新章节。" : "更新完成，已是最新目录。"
         }
+    }
+
+    /// 回到前台 / 打开书架时：距上次检查超过 `interval` 才再查一次。
+    func checkForUpdatesIfStale(sources: [BookSource], interval: TimeInterval) async {
+        guard UserDefaults.standard.object(forKey: "auto_refresh") as? Bool ?? true else { return }
+        if let last = lastShelfCheck, Date().timeIntervalSince(last) < interval { return }
+        await checkForUpdates(sources: sources, onlyRead: UserDefaults.standard.bool(forKey: "onlyUpdateRead"), quiet: true)
     }
 
     func remove(at offsets: IndexSet) async {

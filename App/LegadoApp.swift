@@ -58,8 +58,15 @@ struct LegadoApp: App {
                     await readingActivity.load()
                     await rssLibrary.load()
                     await ruleSubscriptions.load()
-                    if UserDefaults.standard.bool(forKey: "auto_refresh") {
-                        await bookLibrary.checkForUpdates(sources: sourceLibrary.sources, onlyRead: UserDefaults.standard.bool(forKey: "onlyUpdateRead"))
+                    // 启动时更新书架（默认开启，和参考应用一样）：后台并发检查，不阻塞后面的初始化，有新章节时只提示一句。
+                    if UserDefaults.standard.object(forKey: "auto_refresh") as? Bool ?? true {
+                        Task {
+                            await bookLibrary.checkForUpdates(
+                                sources: sourceLibrary.sources,
+                                onlyRead: UserDefaults.standard.bool(forKey: "onlyUpdateRead"),
+                                quiet: true
+                            )
+                        }
                     }
                     await ruleSubscriptions.checkAutomaticUpdates(bookSources: sourceLibrary, rssSources: rssLibrary, replaceRules: replaceRuleLibrary)
                 }
@@ -73,7 +80,12 @@ struct LegadoApp: App {
                 .onChange(of: scenePhase) { phase in
                     switch phase {
                     case .background: LegadoCrashLog.markClean()
-                    case .active: LegadoCrashLog.mark("回到前台")
+                    case .active:
+                        LegadoCrashLog.mark("回到前台")
+                        // 回到前台：距上次检查超过 30 分钟就再查一次更新，追更的书能及时出红点。
+                        if !sourceLibrary.sources.isEmpty {
+                            Task { await bookLibrary.checkForUpdatesIfStale(sources: sourceLibrary.sources, interval: 30 * 60) }
+                        }
                     default: break
                     }
                 }

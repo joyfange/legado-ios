@@ -184,6 +184,9 @@ struct ReaderTextView: UIViewRepresentable {
     /// Bumped by the reader for every page turn that crosses a chapter;
     /// the direction (1 next, -1 previous) picks the slide direction.
     var chapterTurnToken: Int = 0
+    /// 改变时带翻页动画翻到本章第 `pageJumpTarget` 页（0 起），用于页眉页脚编辑的「首页 / 正文」。
+    var pageJumpToken: Int = 0
+    var pageJumpTarget: Int = 0
     var chapterTurnDirection: Int = 0
     /// Opens a 段评 page or an illustration tapped inside the text.
     var onOpenLink: ((URL) -> Void)? = nil
@@ -408,6 +411,11 @@ struct ReaderTextView: UIViewRepresentable {
         if context.coordinator.lastChapterTurnToken == nil || context.coordinator.styleKey == styleKey {
             context.coordinator.lastChapterTurnToken = chapterTurnToken
         }
+        if context.coordinator.lastPageJumpToken != pageJumpToken {
+            let isFirst = context.coordinator.lastPageJumpToken == nil
+            context.coordinator.lastPageJumpToken = pageJumpToken
+            if !isFirst { context.coordinator.turnToPage(pageJumpTarget) }
+        }
         context.coordinator.updateSpeechHighlight(
             in: view,
             range: speechHighlight,
@@ -590,6 +598,7 @@ struct ReaderTextView: UIViewRepresentable {
         var continuationSectionStart: Int?
         var continuationBodyStart: Int?
         var lastJumpPosition: Int?
+        var lastPageJumpToken: Int?
         private(set) var layoutGeneration = 0
         var lastViewportSize = CGSize.zero
         private var isAutoReading = false
@@ -1416,6 +1425,28 @@ struct ReaderTextView: UIViewRepresentable {
                 parent.onReachedEnd(contentCharacter(at: view.contentOffset, in: view))
                 return
             }
+            animateTurn(to: target, direction: direction, in: view)
+        }
+
+        /// 页眉页脚编辑里点「首页 / 正文」：带当前翻页动画翻到本章第 `page` 页（0 起）。
+        func turnToPage(_ page: Int) {
+            guard !isTurningPage, let view = textView, isPagedMode, parent.pageAnimation != 3 else { return }
+            let pageHeight = readingViewportHeight(for: view)
+            let (minimum, maximum) = scrollLimits(for: view)
+            let current = pageBreaker.isEnabled ? pagedIndex(for: view.contentOffset.y, in: view) : Int((view.contentOffset.y - minimum) / max(pageHeight, 1))
+            guard page != current else { return }
+            let target = min(max(minimum + CGFloat(page) * pageHeight, minimum), maximum)
+            guard abs(target - view.contentOffset.y) > 0.5 else { return }
+            if isAutoReading { resetAutoReadForPageChange() }
+            animateTurn(to: target, direction: page > current ? 1 : -1, in: view)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) { [weak self, weak view] in
+                guard let self, let view else { return }
+                self.reportPage(in: view)
+                self.parent.onPageChanged()
+            }
+        }
+
+        private func animateTurn(to target: CGFloat, direction: Int, in view: UITextView) {
             isTurningPage = true
             let completion: (Bool) -> Void = { [weak self] _ in self?.isTurningPage = false }
             switch parent.isEInkMode ? 4 : parent.pageAnimation {

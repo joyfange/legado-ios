@@ -2,7 +2,7 @@ import SwiftUI
 import WebKit
 
 struct OtherSettingsView: View {
-    @AppStorage("auto_refresh") private var autoRefresh = false
+    @AppStorage("auto_refresh") private var autoRefresh = true
     @AppStorage("onlyUpdateRead") private var onlyUpdateRead = false
     @AppStorage("defaultHomePage") private var defaultHomePage = "bookshelf"
     @State private var settings = ApplicationSettingsStore.shared.settings

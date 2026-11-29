@@ -55,6 +55,9 @@ struct ReaderView: View {
     @State private var contentEditError: String?
     @State private var backgroundImage: UIImage?
     @State private var readerJumpPosition: Int?
+    /// 页眉页脚编辑「首页 / 正文」：带翻页动画翻到本章第 N 页。
+    @State private var tipPageJumpToken = 0
+    @State private var tipPageJumpTarget = 0
     @State private var contentSearchQuery = ""
     @State private var readerPosition = 0
     @State private var readerPageRanges: [NSRange] = []
@@ -1018,6 +1021,8 @@ struct ReaderView: View {
             titleColor: titleColorHex.isEmpty ? nil : UIColor(readerHex: titleColorHex),
             titleBold: titleBold,
             chapterTurnToken: chapterTurnToken,
+            pageJumpToken: tipPageJumpToken,
+            pageJumpTarget: tipPageJumpTarget,
             chapterTurnDirection: chapterTurnDirection,
             onOpenLink: { url in openReviewLink(url) },
             showsReviewBubbles: showsReviewBubbles,
@@ -1286,7 +1291,20 @@ struct ReaderView: View {
     private var readerTipEditToolbar: some View {
         ReaderTipEditToolbar(
             editsFirstPage: Binding(get: { tipEditor.firstPage },
-                                    set: { tipEditor.firstPage = $0; tipEditor.selectedID = nil }),
+                                    set: { value in
+                                        tipEditor.firstPage = value
+                                        tipEditor.selectedID = nil
+                                        // 参考应用：点「首页」翻回本章第一页（有章节标题的那页），点「正文」翻到正文页，
+                                        // 用当前的翻页动画，编辑的组件和看到的页面一致。
+                                        guard pageAnimation != 3 else { return }
+                                        if value, currentPage != 1 {
+                                            tipPageJumpTarget = 0
+                                            tipPageJumpToken &+= 1
+                                        } else if !value, currentPage == 1, totalPages > 1 {
+                                            tipPageJumpTarget = 1
+                                            tipPageJumpToken &+= 1
+                                        }
+                                    }),
             tint: readerChromeTint,
             background: backgroundColor,
             dark: resolvedStyle.isDark,
@@ -3731,8 +3749,13 @@ extension ReaderViewModel {
     }
 
     /// 本章里的漫画图片：<img src="…"> 标签（去掉段评气泡），以及单独一行的图片地址。
+    /// 结果按正文缓存：阅读页每次刷新（菜单、进度、电量）不再重新解析整章。
     var currentComicImages: [ReaderComicImage] {
-        Self.comicImageURLs(in: currentRawContent).enumerated().map { ReaderComicImage(id: $0.offset, url: $0.element) }
+        let raw = currentRawContent
+        if let cached = ReaderComicImageParseCache.shared.value(for: raw) { return cached }
+        let images = Self.comicImageURLs(in: raw).enumerated().map { ReaderComicImage(id: $0.offset, url: $0.element) }
+        ReaderComicImageParseCache.shared.store(images, for: raw)
+        return images
     }
 
     static func comicImageURLs(in raw: String) -> [URL] {
@@ -3761,6 +3784,26 @@ extension ReaderViewModel {
             add(URL(string: text.replacingOccurrences(of: "&amp;", with: "&")))
         }
         return urls
+    }
+}
+
+@MainActor
+final class ReaderComicImageParseCache {
+    static let shared = ReaderComicImageParseCache()
+    private var key: Int?
+    private var length = -1
+    private var images: [ReaderComicImage] = []
+
+    func value(for raw: String) -> [ReaderComicImage]? {
+        let utf16 = raw.utf16.count
+        guard utf16 == length, key == raw.hashValue else { return nil }
+        return images
+    }
+
+    func store(_ images: [ReaderComicImage], for raw: String) {
+        key = raw.hashValue
+        length = raw.utf16.count
+        self.images = images
     }
 }
 

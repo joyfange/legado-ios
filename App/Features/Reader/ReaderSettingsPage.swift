@@ -1272,6 +1272,7 @@ private struct ReaderSpeechSettingsTab: View {
     @AppStorage(ReaderSpeechKeys.darkHighlight) private var darkHighlight = ReaderSpeechKeys.defaultDarkHighlight
     @State private var engines: [HttpTTS] = []
     @State private var confirmsReset = false
+    @AppStorage(ReaderSpeechTextCleaner.skipPromotionsKey) private var skipsPromotions = true
 
     private var voices: [AVSpeechSynthesisVoice] {
         AVSpeechSynthesisVoice.speechVoices()
@@ -1343,6 +1344,18 @@ private struct ReaderSpeechSettingsTab: View {
                                    note: "范围：0.5 - 2.0（0.5=低沉，1.0=正常，2.0=高亮），作用于系统 TTS")
             ReaderStepperSliderRow(title: "预加载段落", value: preloadBinding, range: 1...10, step: 1,
                                    unit: "段", digits: 0, note: "范围：1 - 10，在线朗读预加载更多段落可减少卡顿")
+        }
+        AppearanceGroup("朗读过滤", prominent: true) {
+            AppearanceToggleRow(title: "跳过推广语和网址", isOn: $skipsPromotions)
+            SwiftUI.NavigationLink {
+                ReaderSpeechBlockWordsView()
+            } label: {
+                AppearanceRowLabel(title: "朗读屏蔽词", icon: "speaker.slash",
+                                   value: ReaderSpeechTextCleaner.blockWords.isEmpty ? "未设置" : "\(ReaderSpeechTextCleaner.blockWords.count) 条",
+                                   chevron: true)
+            }
+            .buttonStyle(.plain)
+            ReaderSettingsFootnote(text: "只影响朗读，不改变正文显示。段评标记、插图地址始终不读；开启后还会跳过「请收藏本站」这类推广短句和网址。屏蔽词里的句子朗读时直接略过。")
         }
         AppearanceGroup("朗读方式", prominent: true) {
             AppearanceToggleRow(title: "按页朗读", isOn: $readAloudByPage)
@@ -2277,6 +2290,38 @@ struct ReaderQuickStylePanel: View {
             Slider(value: value, in: range, step: step)
                 .tint(ReadingTheme.accent)
                 .accessibilityLabel(title)
+        }
+    }
+}
+
+
+/// 朗读屏蔽词：每行一条，朗读时把这些文字略过（支持「regex:」开头的正则）。
+struct ReaderSpeechBlockWordsView: View {
+    @AppStorage(ReaderSpeechTextCleaner.blockWordsKey) private var raw = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        List {
+            Section {
+                TextEditor(text: $raw)
+                    .focused($focused)
+                    .frame(minHeight: 220)
+                    .font(AppFontStyle.body.themed)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+            } header: {
+                Text("每行一条")
+            } footer: {
+                Text("朗读时遇到这些文字直接跳过，正文显示不变。例：「本章完」「求月票」。以 regex: 开头按正则匹配，如 regex:第.{1,6}更。")
+            }
+            .readingRowBackground()
+        }
+        .readingThemedListBackground()
+        .navigationTitle("朗读屏蔽词")
+        .toolbar {
+            ToolbarItem(placement: .keyboard) {
+                HStack { Spacer(); Button("完成") { focused = false } }
+            }
         }
     }
 }

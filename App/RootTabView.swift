@@ -355,8 +355,8 @@ private struct BookshelfView: View {
                     } else {
                         if let book = recentBook {
                             VStack(alignment: .leading, spacing: 12) {
-                                NavigationLink {
-                                    BookshelfBookDestination(book: book, source: sources.sources.first { $0.bookSourceUrl == book.origin })
+                                Button {
+                                    audioDestination = book
                                 } label: {
                                     ContinueReadingCard(book: book)
                                 }
@@ -384,6 +384,30 @@ private struct BookshelfView: View {
                 }
             }
             .readingTopScrollEdgeHidden()
+            .shelfPullToRefresh {
+                // 参考应用：下拉先转圈，松手后圈收起，顶部留一个「刷新中 x/y」小胶囊，后台继续检查。
+                Task { await library.checkForUpdates(sources: sources.sources, onlyRead: UserDefaults.standard.bool(forKey: "onlyUpdateRead"), quiet: true) }
+                try? await Task.sleep(nanoseconds: 600_000_000)
+            }
+            .overlay(alignment: .top) {
+                if library.isCheckingUpdates && library.shelfUpdateProgress.total > 0 {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini)
+                        Text("刷新中 \(library.shelfUpdateProgress.done)/\(library.shelfUpdateProgress.total)")
+                            .font(AppFontStyle.system(size: 11).themed)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background { ThemeSurface(shape: Capsule()) }
+                    .padding(.top, 6)
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                    .allowsHitTesting(false)
+                    .accessibilityIdentifier("bookshelf.refreshing")
+                }
+            }
+            .animation(.easeOut(duration: 0.2), value: library.isCheckingUpdates)
         }
         .readingCanvas()
         .readingLargeTitleBar(title: shelfTitle) {
@@ -498,8 +522,8 @@ private struct BookshelfView: View {
             BookshelfFolderStore.shared.openRequest = nil
             // 长按刚弹出操作面板时不再打开书（轻点与长按同时触发时的兜底）。
             if case .read = request, case .actions? = sheetRouter.sheet { return }
-            // 音频模式的书（参考应用）：播放页从底部滑上来，不走推入阅读页。
-            if case .read(let book) = request, book.typeFlags & 32 != 0 {
+            // 打开书（参考应用）：阅读页 / 音频播放页整页从底部滑上来盖住书架，书架不动；关闭时滑下去。
+            if case .read(let book) = request {
                 audioDestination = book
                 return
             }
@@ -541,14 +565,27 @@ private struct BookshelfView: View {
         } message: {
             Text(library.errorMessage ?? "未知错误")
         }
-        .alert("书架更新", isPresented: Binding(
-            get: { library.updateMessage != nil },
-            set: { if !$0 { library.clearUpdateMessage() } }
-        )) {
-            Button("好") { library.clearUpdateMessage() }
-        } message: {
-            Text(library.updateMessage ?? "")
+        // 更新结果不再弹窗打断：顶部浮一条提示，3 秒后自动消失（轻点也可关掉）。
+        .overlay(alignment: .top) {
+            if let message = library.updateMessage {
+                Text(message)
+                    .font(AppFontStyle.footnote.weight(.medium).themed)
+                    .foregroundStyle(Color.white)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.75), in: Capsule())
+                    .padding(.horizontal, 24)
+                    .padding(.top, 60)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .onTapGesture { library.clearUpdateMessage() }
+                    .task(id: message) {
+                        try? await Task.sleep(nanoseconds: 3_000_000_000)
+                        if library.updateMessage == message { library.clearUpdateMessage() }
+                    }
+            }
         }
+        .animation(.easeOut(duration: 0.2), value: library.updateMessage)
     }
 
     /// 书架切换条（替代原来的「全部书籍」标题）：排序、正倒序、书架胶囊（带本数）、展开面板。
@@ -971,7 +1008,7 @@ private struct BookshelfView: View {
                     }
                     Button {
                         Task { await library.checkForUpdates(sources: sources.sources) }
-                    } label: { Label("更新目录", systemImage: "arrow.clockwise") }
+                    } label: { Label("检查更新", systemImage: "arrow.clockwise") }
                     Button { showsLocalImporter = true } label: { Label("导入本地书", systemImage: "plus") }
                 }
                 Section {
@@ -5011,6 +5048,9 @@ private struct BookshelfShelfView: View {
     /// 被轻点「抽出」的文件夹：向外倾出、正中浮出旋转按钮，再点一下才打开。
     @State private var selectedFolderID: String?
     @State private var order: [String] = BookshelfShelfOrder.load()
+    @AppStorage("bookshelfSortMode") private var sortMode = 0
+    @AppStorage("bookshelfSortAscending") private var sortAscending = false
+    private var sortKey: String { "\(sortMode)-\(sortAscending)" }
     @State private var perches: [String: String] = ShelfOrnamentPerches.load()
     @State private var selectedURL: String?
     @State private var showsPicker = false
@@ -5329,6 +5369,13 @@ private struct BookshelfShelfView: View {
         }
         .onChange(of: dragGestureActive) { active in
             if !active { finishDrag() }
+        }
+        // 仿真书架拖动排过序后，菜单里改「排序方式 / 正倒序」原来没反应（一直按拖出来的顺序）。
+        // 现在改排序就放弃书的手动顺序、按新排序摆放；摆件位置保留。
+        .onChange(of: sortKey) { _ in
+            let kept = order.filter { $0.hasPrefix("o:") || !($0.hasPrefix("b:") || $0.hasPrefix("f:")) }
+            order = kept
+            BookshelfShelfOrder.save(kept)
         }
         .onDisappear {
             selectedURL = nil
@@ -7796,7 +7843,7 @@ struct BookshelfShelfSettingsSheet: View {
                 } else if isList {
                     coverStyleRow
                 } else {
-                    toggleRow(title: "隐藏书名/作者", detail: "网格与仿真视图隐藏书名作者与遮罩蒙版（纯净书脊）", isOn: $hideTitles)
+                    toggleRow(title: "隐藏书名/作者", detail: "书脊上不写书名作者、不加遮罩蒙版（纯净书脊）", isOn: $hideTitles)
                     VStack(alignment: .leading, spacing: 10) {
                         Text("仿真书大小").font(AppFontStyle.headline.themed)
                         Text("调整书高与书宽的基准：每本书在此基础上按字数变厚变薄、高矮错落，文字一并等比缩放")
@@ -9783,4 +9830,17 @@ private struct ReaderOpeningBackdrop: View {
 struct BookshelfAudioItem: Identifiable {
     let book: Book
     var id: String { book.bookUrl }
+}
+
+
+private extension View {
+    /// 书架下拉刷新（ScrollView 的 refreshable 需要 iOS 16）。
+    @ViewBuilder
+    func shelfPullToRefresh(_ action: @escaping @Sendable @MainActor () async -> Void) -> some View {
+        if #available(iOS 16.0, *) {
+            refreshable { await action() }
+        } else {
+            self
+        }
+    }
 }

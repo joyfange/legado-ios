@@ -157,6 +157,20 @@ public actor ChapterContentCache {
         return counts
     }
 
+    /// 每本书的缓存章节数和占用字节（缓存管理页按书列出、单独清理）。
+    public func cachedUsage(bookURLs: [String]) throws -> [String: (entries: Int, bytes: Int)] {
+        var byDigest: [String: String] = [:]
+        for url in bookURLs { byDigest[digest(url)] = url }
+        var usage: [String: (entries: Int, bytes: Int)] = [:]
+        for file in try cacheFiles() {
+            let name = file.url.lastPathComponent
+            guard let dash = name.firstIndex(of: "-"), let url = byDigest[String(name[..<dash])] else { continue }
+            let current = usage[url] ?? (0, 0)
+            usage[url] = (current.entries + 1, current.bytes + file.size)
+        }
+        return usage
+    }
+
     private func cacheFiles() throws -> [(url: URL, size: Int, modified: Date)] {
         guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
         return try FileManager.default.contentsOfDirectory(

@@ -983,16 +983,41 @@ enum ReaderSpeechTextCleaner {
         page.components(separatedBy: .newlines).map(clean).filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
+    static let skipPromotionsKey = "speech.skipPromotions"
+    static let blockWordsKey = "speech.blockWords"
+
+    /// 用户的朗读屏蔽词（每行一条；regex: 开头为正则）。
+    static var blockWords: [String] {
+        (UserDefaults.standard.string(forKey: blockWordsKey) ?? "")
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
     static func clean(_ raw: String) -> String {
         var text = raw
-        for expression in [tag, url, entity].compactMap({ $0 }) {
+        let skipsPromotions = UserDefaults.standard.object(forKey: skipPromotionsKey) as? Bool ?? true
+        // 段评 / 插图标记和 HTML 实体始终不读；网址只在「跳过推广语和网址」开启时去掉。
+        for expression in (skipsPromotions ? [tag, url, entity] : [tag, entity]).compactMap({ $0 }) {
             text = expression.stringByReplacingMatches(
                 in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: " ")
+        }
+        for word in blockWords {
+            if word.lowercased().hasPrefix("regex:") {
+                let pattern = String(word.dropFirst(6))
+                if let expression = try? NSRegularExpression(pattern: pattern) {
+                    text = expression.stringByReplacingMatches(
+                        in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "")
+                }
+            } else {
+                text = text.replacingOccurrences(of: word, with: "")
+            }
         }
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return "" }
         // 短行里带推广词的整行不读；长段落里出现这些词多半是正文，保留。
-        if text.count <= 60, adKeywords.contains(where: { text.range(of: $0, options: .caseInsensitive) != nil }) {
+        if skipsPromotions, text.count <= 60,
+           adKeywords.contains(where: { text.range(of: $0, options: .caseInsensitive) != nil }) {
             return ""
         }
         // 只剩标点 / 符号的行不读。
