@@ -28,6 +28,7 @@ struct BookshelfBookActionsSheet: View {
     @State private var route: Route?
     @State private var confirmsDelete = false
     @State private var confirmsCache = false
+    @State private var showsMoreActions = false
 
     enum Route: String, Identifiable {
         case detail, switchSource, changeCover, searchCover, edit, group, sourceVariable, bookVariable, editSource, roleVoice
@@ -265,9 +266,23 @@ struct BookshelfBookActionsSheet: View {
         ]
     }
 
+    /// 常用 7 项：置顶、详情、换源、分组、刷新目录、更新开关、删除；其余收进「更多」，展开后接在下面。
+    private static let primaryIDs = ["pin", "detail", "switch", "group", "toc", "update", "delete"]
+
+    private var visibleGridItems: [GridItemSpec] {
+        let all = gridItems
+        let primary = Self.primaryIDs.compactMap { id in all.first { $0.id == id } }
+        let rest = all.filter { !Self.primaryIDs.contains($0.id) }
+        let toggle = GridItemSpec(id: "more", title: showsMoreActions ? "收起" : "更多",
+                                  icon: showsMoreActions ? "chevron.up" : "ellipsis", tint: .gray) {
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) { showsMoreActions.toggle() }
+        }
+        return primary + [toggle] + (showsMoreActions ? rest : [])
+    }
+
     private var actionGrid: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 6), spacing: 12) {
-            ForEach(gridItems) { item in
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 14) {
+            ForEach(visibleGridItems) { item in
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     item.action()
@@ -283,9 +298,9 @@ struct BookshelfBookActionsSheet: View {
                                     .foregroundStyle(item.tint)
                             }
                         }
-                        .frame(width: 42, height: 42)
+                        .frame(width: 46, height: 46)
                         Text(item.title)
-                            .font(AppFontStyle.system(size: 11).themed)
+                            .font(AppFontStyle.system(size: 12).themed)
                             .foregroundStyle(ReadingTheme.ink)
                             .lineLimit(1)
                             .minimumScaleFactor(0.75)
@@ -297,6 +312,7 @@ struct BookshelfBookActionsSheet: View {
                 .buttonStyle(.plain)
                 .disabled(!item.enabled || item.busy)
                 .accessibilityLabel(item.title)
+                .transition(.opacity.combined(with: .scale(scale: 0.85)))
             }
         }
         .padding(.vertical, 14)
@@ -1045,9 +1061,11 @@ enum WebCoverSearch {
         return nil
     }
 
+    private static let coverRegex = try? NSRegularExpression(pattern: #""murl":"(https?://[^"]+)".*?"turl":"(https?://[^"]+)""#)
+
     static func parse(_ html: String) -> [WebCoverImage] {
         let text = html.replacingOccurrences(of: "&quot;", with: "\"").replacingOccurrences(of: "&amp;", with: "&")
-        guard let regex = try? NSRegularExpression(pattern: #""murl":"(https?://[^"]+)".*?"turl":"(https?://[^"]+)""#) else { return [] }
+        guard let regex = coverRegex else { return [] }
         var seen = Set<String>()
         var result: [WebCoverImage] = []
         for match in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)) {

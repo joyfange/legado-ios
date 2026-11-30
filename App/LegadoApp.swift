@@ -1,5 +1,7 @@
 import SwiftUI
 import MachO
+import BackgroundTasks
+import UserNotifications
 
 @main
 struct LegadoApp: App {
@@ -17,12 +19,15 @@ struct LegadoApp: App {
         AppDiagnostics.shared.start()
         SourceWebViewExecutorRegistry.shared.register(WKSourceWebViewExecutor())
         let demo = ProcessInfo.processInfo.arguments.contains("-uiDemo")
-        _sourceLibrary = StateObject(wrappedValue: demo
-            ? SourceLibraryModel.demo(sources: DemoContent.sources)
-            : SourceLibraryModel.live())
-        _bookLibrary = StateObject(wrappedValue: demo
-            ? BookLibraryModel.demo(books: DemoContent.books)
-            : BookLibraryModel.live())
+        let sources = demo ? SourceLibraryModel.demo(sources: DemoContent.sources) : SourceLibraryModel.live()
+        let books = demo ? BookLibraryModel.demo(books: DemoContent.books) : BookLibraryModel.live()
+        _sourceLibrary = StateObject(wrappedValue: sources)
+        _bookLibrary = StateObject(wrappedValue: books)
+        if !demo {
+            ShelfBackgroundRefresh.library = books
+            ShelfBackgroundRefresh.sources = sources
+            ShelfBackgroundRefresh.register()
+        }
         _replaceRuleLibrary = StateObject(wrappedValue: demo
             ? ReplaceRuleLibraryModel.demo()
             : ReplaceRuleLibraryModel.live())
@@ -79,12 +84,14 @@ struct LegadoApp: App {
                 .sheet(item: $crashReport) { item in CrashReportSheet(report: item.text) }
                 .onChange(of: scenePhase) { phase in
                     switch phase {
-                    case .background: LegadoCrashLog.markClean()
+                    case .background:
+                        LegadoCrashLog.markClean()
+                        ShelfBackgroundRefresh.schedule()
                     case .active:
                         LegadoCrashLog.mark("回到前台")
                         // 回到前台：距上次检查超过 30 分钟就再查一次更新，追更的书能及时出红点。
                         if !sourceLibrary.sources.isEmpty {
-                            Task { await bookLibrary.checkForUpdatesIfStale(sources: sourceLibrary.sources, interval: 30 * 60) }
+                            Task { await bookLibrary.checkForUpdatesIfStale(sources: sourceLibrary.sources) }
                         }
                     default: break
                     }
@@ -210,12 +217,16 @@ enum LegadoCrashLog {
         }
     }
 
+    nonisolated(unsafe) private static let trailFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        return formatter
+    }()
+
     /// 记录一步（打开书籍的各个阶段）。
     static func mark(_ step: String) {
         guard trailFD >= 0 else { return }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss.SSS"
-        let line = "\(formatter.string(from: Date())) \(step)\n"
+        let line = "\(trailFormatter.string(from: Date())) \(step)\n"
         _ = line.withCString { write(trailFD, $0, strlen($0)) }
     }
 
@@ -277,5 +288,77 @@ struct CrashReportSheet: View {
                 }
             }
         }
+    }
+}
+
+
+/// 后台检查书架更新（其他设置 →「书架更新」→「后台检查」）：系统按使用习惯择机唤醒应用（最快约 30 分钟一次），
+/// 查到新章节时可发一条通知。系统决定是否、何时运行，不保证准时。
+@MainActor
+enum ShelfBackgroundRefresh {
+    static let identifier = "com.epiboly.legado.shelfRefresh"
+    static var library: BookLibraryModel?
+    static var sources: SourceLibraryModel?
+
+    static var isEnabled: Bool { UserDefaults.standard.bool(forKey: ShelfUpdateSettings.backgroundKey) }
+
+    static func register() {
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: .main) { task in
+            nonisolated(unsafe) let task = task
+            MainActor.assumeIsolated { handle(task) }
+        }
+    }
+
+    static func schedule() {
+        guard isEnabled else {
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
+            return
+        }
+        let request = BGAppRefreshTaskRequest(identifier: identifier)
+        let minutes = max(ShelfUpdateSettings.current.foregroundIntervalMinutes, 30)
+        request.earliestBeginDate = Date(timeIntervalSinceNow: TimeInterval(minutes * 60))
+        try? BGTaskScheduler.shared.submit(request)
+    }
+
+    private static func handle(_ task: BGTask) {
+        schedule()
+        guard isEnabled, let library, let sources else {
+            task.setTaskCompleted(success: false)
+            return
+        }
+        nonisolated(unsafe) let backgroundTask = task
+        let work = Task { @MainActor in
+            if !library.hasLoaded { await library.load() }
+            if sources.sources.isEmpty { await sources.load() }
+            let summary = await library.checkForUpdates(
+                sources: sources.sources,
+                onlyRead: UserDefaults.standard.bool(forKey: "onlyUpdateRead"),
+                quiet: true
+            )
+            if summary.added > 0, UserDefaults.standard.bool(forKey: ShelfUpdateSettings.notifyKey) {
+                await notify(summary)
+            }
+            backgroundTask.setTaskCompleted(success: !Task.isCancelled)
+        }
+        task.expirationHandler = {
+            work.cancel()
+        }
+    }
+
+    private static func notify(_ summary: ShelfUpdateSummary) async {
+        let content = UNMutableNotificationContent()
+        content.title = "书架有更新"
+        let names = summary.names.prefix(2).map { "《\($0)》" }.joined(separator: "、")
+        content.body = summary.names.count > 2
+            ? "\(names)等 \(summary.names.count) 本书共 \(summary.added) 章更新"
+            : "\(names)有 \(summary.added) 章更新"
+        content.sound = .default
+        let request = UNNotificationRequest(identifier: "shelf.update", content: content, trigger: nil)
+        try? await UNUserNotificationCenter.current().add(request)
+    }
+
+    /// 打开「有更新时通知」时请求通知权限。
+    static func requestNotificationPermission() async -> Bool {
+        (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false
     }
 }

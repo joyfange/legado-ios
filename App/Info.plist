@@ -97,6 +97,11 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
+		<string>fetch</string>
+	</array>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.epiboly.legado.shelfRefresh</string>
 	</array>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>

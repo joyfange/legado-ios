@@ -386,7 +386,7 @@ private struct BookshelfView: View {
             .readingTopScrollEdgeHidden()
             .shelfPullToRefresh {
                 // 参考应用：下拉先转圈，松手后圈收起，顶部留一个「刷新中 x/y」小胶囊，后台继续检查。
-                Task { await library.checkForUpdates(sources: sources.sources, onlyRead: UserDefaults.standard.bool(forKey: "onlyUpdateRead"), quiet: true) }
+                Task { await library.checkForUpdates(sources: sources.sources, onlyRead: UserDefaults.standard.bool(forKey: "onlyUpdateRead")) }
                 try? await Task.sleep(nanoseconds: 600_000_000)
             }
             .overlay(alignment: .top) {
@@ -1121,7 +1121,11 @@ private struct BookshelfBookLink: View {
                 guard BookshelfLongPressGuard.allowsTap, !lifted else { return }
                 BookshelfFolderStore.shared.openRequest = .read(book)
             }
-            .gesture(pressAndDrag)
+            .shelfPressDrag(ShelfPressDrag(fallback: pressAndDrag, space: nil,
+                                           onChanged: { location, translation in
+                                               handlePress(location: location, translation: translation)
+                                           },
+                                           onEnded: { finish() }))
             .onChange(of: pressing) { active in
                 if !active { finish() }
             }
@@ -1141,17 +1145,21 @@ private struct BookshelfBookLink: View {
             }
             .onChanged { value in
                 guard case .second(true, let drag) = value else { return }
-                if !lifted {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    BookshelfLongPressGuard.lift()
-                    lifted = true
-                    session.begin(url: book.bookUrl, groupID: groupID)
-                }
-                if let drag {
-                    dragOffset = drag.translation
-                    session.update(location: drag.location, translation: drag.translation)
-                }
+                handlePress(location: drag?.location, translation: drag?.translation)
             }
+    }
+
+    private func handlePress(location: CGPoint?, translation: CGSize?) {
+        if !lifted {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            BookshelfLongPressGuard.lift()
+            lifted = true
+            session.begin(url: book.bookUrl, groupID: groupID)
+        }
+        if let location, let translation {
+            dragOffset = translation
+            session.update(location: location, translation: translation)
+        }
     }
 
     private func finish() {
@@ -1292,8 +1300,9 @@ private struct BookshelfGridItem: View {
             BookshelfCover(book: book, width: width, height: height)
                 .overlay(alignment: .topTrailing) {
                     if book.lastCheckCount > 0 {
-                        BookshelfUpdateBadge(count: book.lastCheckCount, compact: width < 76)
-                            .offset(x: 5, y: -6)
+                        BookshelfUpdateBadge(count: book.lastCheckCount, compact: width < 76,
+                                             coverRadius: AppThemeRuntime.coverCornerRadius(width: width, legacy: 4))
+                            .transition(.scale(scale: 0.6, anchor: .topTrailing).combined(with: .opacity))
                     }
                 }
                 .frame(width: width, height: height)
@@ -2010,8 +2019,8 @@ private struct BookshelfRow: View {
                 .frame(width: coverWidth, height: coverHeight)
                 .overlay(alignment: .topTrailing) {
                     if book.lastCheckCount > 0 {
-                        BookshelfUpdateBadge(count: book.lastCheckCount, compact: true)
-                            .offset(x: 6, y: -6)
+                        BookshelfUpdateBadge(count: book.lastCheckCount, compact: true,
+                                             coverRadius: AppThemeRuntime.coverCornerRadius(width: coverWidth, legacy: 4))
                     }
                 }
             VStack(alignment: .leading, spacing: compact ? 4 : 7) {
@@ -2087,33 +2096,71 @@ struct BookshelfTagChip: View {
 }
 
 /// 封面右上角的更新标记：暖红渐变胶囊、白描边，带一点投影。
+/// 书架网格 / 列表封面右上角的更新角标：贴着封面右上角的「书签角」——
+/// 外角与封面圆角对齐，内角大圆角收尾，暖珊瑚渐变 + 顶部一道细高光，像夹在书角的一枚小签条；
+/// 不再是浮在封面外、带白描边的红胶囊。宽封面显示「+3 新章」，窄封面只显示「+3」。
 struct BookshelfUpdateBadge: View {
     let count: Int
     var compact = false
+    /// 封面圆角：角标外角跟着它走，严丝合缝贴在封面角上。
+    var coverRadius: CGFloat = 4
+
+    private static let top = Color(red: 1.0, green: 0.48, blue: 0.36)
+    private static let bottom = Color(red: 0.94, green: 0.25, blue: 0.33)
 
     var body: some View {
         let number = count > 99 ? "99+" : "\(count)"
+        let shape = BookshelfCornerTagShape(outerRadius: coverRadius, innerRadius: compact ? 7 : 9)
         HStack(spacing: 2) {
+            Text("+\(number)")
+                .font(.system(size: compact ? 9 : 10, weight: .heavy, design: .rounded).monospacedDigit())
             if !compact {
-                Image(systemName: "sparkle")
-                    .font(.system(size: 7.5, weight: .heavy))
+                Text("新章")
+                    .font(.system(size: 9, weight: .semibold, design: .rounded))
+                    .opacity(0.92)
             }
-            Text(compact ? number : "更新 \(number)")
-                .font(.system(size: compact ? 9.5 : 9.5, weight: .bold).monospacedDigit())
         }
         .foregroundStyle(Color.white)
-        .padding(.horizontal, compact ? 5 : 6)
-        .frame(minWidth: 17, minHeight: 17)
-        .background(
-            Capsule().fill(LinearGradient(colors: [Color(red: 1.0, green: 0.46, blue: 0.33),
-                                                   Color(red: 0.93, green: 0.22, blue: 0.32)],
-                                          startPoint: .topLeading, endPoint: .bottomTrailing))
-        )
-        .overlay(Capsule().strokeBorder(Color.white, lineWidth: 1.2))
-        .shadow(color: Color(red: 0.93, green: 0.22, blue: 0.32).opacity(0.35), radius: 3, y: 1.5)
+        .shadow(color: Color.black.opacity(0.18), radius: 0.5, y: 0.5)
+        .padding(.leading, compact ? 6 : 8)
+        .padding(.trailing, compact ? 5 : 6)
+        .padding(.vertical, compact ? 2.5 : 3)
+        .background {
+            shape
+                .fill(LinearGradient(colors: [Self.top, Self.bottom], startPoint: .topTrailing, endPoint: .bottomLeading))
+                .overlay {
+                    // 顶部一道细高光，让角标有一点「纸签」的厚度。
+                    shape
+                        .fill(LinearGradient(colors: [Color.white.opacity(0.32), Color.white.opacity(0)],
+                                             startPoint: .top, endPoint: .center))
+                }
+                .shadow(color: Self.bottom.opacity(0.35), radius: 2.5, x: -1, y: 1.5)
+        }
         .fixedSize()
         .allowsHitTesting(false)
         .accessibilityLabel("更新 \(count) 章")
+    }
+}
+
+/// 角标形状：右上角是封面圆角，左下角是大圆角，另外两角是直角（贴着封面边）。
+struct BookshelfCornerTagShape: Shape {
+    var outerRadius: CGFloat
+    var innerRadius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let outer = min(outerRadius, rect.height / 2, rect.width / 2)
+        let inner = min(innerRadius, rect.height, rect.width / 2)
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX - outer, y: rect.minY))
+        path.addArc(center: CGPoint(x: rect.maxX - outer, y: rect.minY + outer), radius: outer,
+                    startAngle: .degrees(-90), endAngle: .degrees(0), clockwise: false)
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX + inner, y: rect.maxY))
+        path.addArc(center: CGPoint(x: rect.minX + inner, y: rect.maxY - inner), radius: inner,
+                    startAngle: .degrees(90), endAngle: .degrees(180), clockwise: false)
+        path.closeSubpath()
+        return path
     }
 }
 
@@ -5555,38 +5602,47 @@ private struct BookshelfShelfView: View {
 
     // MARK: 拖动
 
-    private func dragGesture(id: String, index: Int, rows: [[BookshelfShelfPlacement]]) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.35)
+    private func dragGesture(id: String, index: Int, rows: [[BookshelfShelfPlacement]]) -> ShelfPressDrag<some Gesture> {
+        let fallback = LongPressGesture(minimumDuration: 0.35)
             .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.coordinateSpace)))
             .updating($dragGestureActive) { value, state, _ in
                 if case .second(true, _) = value { state = true }
             }
             .onChanged { value in
                 guard case .second(true, let drag) = value else { return }
-                if draggingID == nil {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    BookshelfLongPressGuard.lift()
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
-                        selectedURL = nil
-                        showsPicker = false
-                        folderPickerID = nil
-                        selectedFolderID = nil
-                        draggingID = id
-                    }
-                    insertionIndex = nil
-                    insertionMarker = nil
-                    dropTargetID = nil
-                    dragMoved = false
-                }
-                if let drag {
-                    dragTranslation = drag.translation
-                    if !dragMoved, hypot(drag.translation.width, drag.translation.height) > BookshelfDragSession.moveThreshold {
-                        dragMoved = true
-                    }
-                    // 还没真正拖动时不显示插入黄线、不认合并目标：原地松手是「长按」。
-                    if dragMoved { updateDropTarget(at: drag.location, rows: rows) }
-                }
+                handlePress(id: id, rows: rows, location: drag?.location, translation: drag?.translation)
             }
+        return ShelfPressDrag(fallback: fallback, space: Self.coordinateSpace,
+                              onChanged: { location, translation in
+                                  handlePress(id: id, rows: rows, location: location, translation: translation)
+                              },
+                              onEnded: { finishDrag() })
+    }
+
+    private func handlePress(id: String, rows: [[BookshelfShelfPlacement]], location: CGPoint?, translation: CGSize?) {
+        if draggingID == nil {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            BookshelfLongPressGuard.lift()
+            withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
+                selectedURL = nil
+                showsPicker = false
+                folderPickerID = nil
+                selectedFolderID = nil
+                draggingID = id
+            }
+            insertionIndex = nil
+            insertionMarker = nil
+            dropTargetID = nil
+            dragMoved = false
+        }
+        if let location, let translation {
+            dragTranslation = translation
+            if !dragMoved, hypot(translation.width, translation.height) > BookshelfDragSession.moveThreshold {
+                dragMoved = true
+            }
+            // 还没真正拖动时不显示插入黄线、不认合并目标：原地松手是「长按」。
+            if dragMoved { updateDropTarget(at: location, rows: rows) }
+        }
     }
 
     /// 根据手指位置决定：插到两件东西之间（黄线），或者落在某本书 / 文件夹上。
@@ -5784,7 +5840,7 @@ private struct BookshelfShelfView: View {
 
     // MARK: 单个物件
 
-    private func ornamentView<G: Gesture>(_ ornament: ShelfOrnament, size: CGSize, drag: G) -> some View {
+    private func ornamentView<G: Gesture>(_ ornament: ShelfOrnament, size: CGSize, drag: ShelfPressDrag<G>) -> some View {
         Group {
             if let image = ornamentStore.image(for: ornament) {
                 Image(uiImage: image).resizable().scaledToFit()
@@ -5798,14 +5854,14 @@ private struct BookshelfShelfView: View {
             guard BookshelfLongPressGuard.allowsTap, draggingID == nil else { return }
             if hasSelection { deselect() } else { editingOrnament = ornament }
         }
-        .gesture(drag)
+        .shelfPressDrag(drag)
         .accessibilityLabel("书架摆件")
         .accessibilityAddTraits(.isButton)
         .accessibilityHint("轻点调整大小或移出书架，长按拖动调整位置")
     }
 
     private func folderView<G: Gesture>(_ folder: BookshelfFolder, books inside: [Book], pose: BookshelfShelfPose,
-                                        drag: G) -> some View {
+                                        drag: ShelfPressDrag<G>) -> some View {
         let size = BookshelfFolderBox.size(count: inside.count, style: style)
         let isSelected = selectedFolderID == folder.id
         let pull: CGFloat = isSelected ? 1 : 0
@@ -5862,14 +5918,14 @@ private struct BookshelfShelfView: View {
                 }
             }
         }
-        .gesture(drag)
+        .shelfPressDrag(drag)
         .accessibilityLabel("文件夹「\(folder.name)」，\(inside.count) 本书，\(pose.title)")
         .accessibilityAddTraits(.isButton)
         .accessibilityHint(isSelected ? "再次轻点打开文件夹" : "轻点抽出，再点一下打开；长按拖动调整位置")
     }
 
     private func spine<G: Gesture>(_ book: Book, pose: BookshelfShelfPose, titleOnTrailing: Bool = false,
-                                   drag: G) -> some View {
+                                   drag: ShelfPressDrag<G>) -> some View {
         let isSelected = book.bookUrl == selectedURL
         return BookshelfSpine(book: book, pose: pose, isSelected: isSelected, style: style.sized(for: book),
                               appearance: designStore.appearance(for: book, coverSpine: style.coverSpine),
@@ -5891,7 +5947,7 @@ private struct BookshelfShelfView: View {
                     }
                 }
             }
-            .gesture(drag)
+            .shelfPressDrag(drag)
             .accessibilityAddTraits(.isButton)
             .accessibilityHint(isSelected ? "再次轻点打开阅读" : "轻点抽出，长按拖动调整位置或拖到另一本书上装进文件夹")
     }
@@ -7792,6 +7848,7 @@ struct BookshelfShelfSettingsSheet: View {
     @AppStorage(BookshelfShelfSettings.gridShowAuthorKey) private var showsGridAuthor = true
     @State private var showsDress = false
     @State private var dressTab = 0
+    @State private var showsMoreShelfOptions = false
 
     private var isGrid: Bool { bookshelfLayout.hasPrefix("grid") }
     private var isShelf: Bool { bookshelfLayout == "shelf" }
@@ -7868,11 +7925,9 @@ struct BookshelfShelfSettingsSheet: View {
                         .buttonStyle(.bordered)
                         .buttonBorderShape(.capsule)
                     }
-                    toggleRow(title: "书名浮标", detail: "仿真书架抽出书时，在书旁浮出深色胶囊显示完整书名", isOn: $showsPulledTitle)
                     toggleRow(title: "高矮随字数", detail: "字数越多书越高（以「书高」为最高），厚薄只轻微变化；关闭后所有书一样大", isOn: $variedSizes)
-                    toggleRow(title: "封面书脊", detail: "开启后所有有封面的书都显示封面图案（柔化处理，封面上的字不会干扰书名），单本指定的装帧也会被覆盖；关闭则按「书架装扮」搭配", isOn: $coverSpine)
-                    toggleRow(title: "隐藏旋转按钮", detail: "仿真视图隐藏书脊与文件夹上的旋转按钮（透明后依旧可点击）", isOn: $hideRotateButtons)
                     boardStyleRow
+                    moreShelfOptions
                 }
             }
             .padding(.horizontal, 24)
@@ -7885,6 +7940,40 @@ struct BookshelfShelfSettingsSheet: View {
         .readingSheetCanvas()
         .readingLivePreviewSheet()
         .readingPresentationDragIndicator()
+    }
+
+    /// 不常改的仿真书架细节收进「更多」：书名浮标、封面书脊、隐藏旋转按钮。
+    private var moreShelfOptions: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { showsMoreShelfOptions.toggle() }
+            } label: {
+                HStack {
+                    Text("更多").font(AppFontStyle.headline.themed)
+                    Text("书名浮标、封面书脊、旋转按钮")
+                        .font(AppFontStyle.caption.themed).foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.down")
+                        .font(AppFontStyle.system(size: 13, weight: .semibold).themed)
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(showsMoreShelfOptions ? 180 : 0))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(showsMoreShelfOptions ? .isSelected : [])
+            if showsMoreShelfOptions {
+                VStack(alignment: .leading, spacing: 22) {
+                    toggleRow(title: "书名浮标", detail: "抽出书时，在书旁浮出深色胶囊显示完整书名", isOn: $showsPulledTitle)
+                    toggleRow(title: "封面书脊", detail: "有封面的书都用封面图案做书脊（柔化处理），会覆盖单本装帧；关闭则按「书架装扮」搭配", isOn: $coverSpine)
+                    toggleRow(title: "隐藏旋转按钮", detail: "隐藏书脊与文件夹上的旋转按钮（透明后依旧可点击）", isOn: $hideRotateButtons)
+                }
+                .padding(.top, 18)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .clipped()
     }
 
     private var coverStyleRow: some View {
@@ -9330,10 +9419,7 @@ struct BookInfoEditView: View {
         let seconds = original.syncTime > 0 ? original.syncTime : original.durChapterTime
         guard seconds > 0 else { return "—" }
         let date = Date(timeIntervalSince1970: TimeInterval(seconds > 10_000_000_000 ? seconds / 1000 : seconds))
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "yyyy年M月d日"
-        return formatter.string(from: date)
+        return BookshelfDateFormatters.chineseDay.string(from: date)
     }
 
     var body: some View {
@@ -9837,10 +9923,95 @@ private extension View {
     /// 书架下拉刷新（ScrollView 的 refreshable 需要 iOS 16）。
     @ViewBuilder
     func shelfPullToRefresh(_ action: @escaping @Sendable @MainActor () async -> Void) -> some View {
-        if #available(iOS 16.0, *) {
+        if #available(iOS 16.4, *) {
+            // 书少、内容不满一屏时也要能往下拉（否则拉不动、刷新不出来）。
+            refreshable { await action() }
+                .scrollBounceBehavior(.always, axes: .vertical)
+        } else if #available(iOS 16.0, *) {
             refreshable { await action() }
         } else {
             self
         }
     }
+}
+
+
+/// 书架上「长按浮起、按住拖动」的手势。
+/// iOS 18 起，SwiftUI 的 LongPress→Drag 组合手势挂在滚动视图里的书上时，会把滚动视图的拖动吃掉：
+/// 手指落在书上就既不能上下滚动，也不能下拉刷新（视频里书架下拉完全不动就是这个原因）。
+/// iOS 18+ 改用系统的 UILongPressGestureRecognizer：没按满 0.35 秒就移动，交给滚动视图；
+/// 按满后浮起拖动，滚动视图不会跟着动。iOS 17 及以下沿用原来的 SwiftUI 手势。
+struct ShelfPressDrag<G: Gesture> {
+    let fallback: G
+    /// 位置所在的坐标空间：nil 为全局坐标。
+    let space: String?
+    let onChanged: (CGPoint, CGSize) -> Void
+    let onEnded: () -> Void
+}
+
+final class ShelfLongPressGestureRecognizer: UILongPressGestureRecognizer {
+    var startLocation: CGPoint = .zero
+    var didBegin = false
+}
+
+@available(iOS 18.0, *)
+struct ShelfLongPressRecognizer: UIGestureRecognizerRepresentable {
+    let space: String?
+    let onChanged: (CGPoint, CGSize) -> Void
+    let onEnded: () -> Void
+
+    func makeUIGestureRecognizer(context: Context) -> ShelfLongPressGestureRecognizer {
+        let recognizer = ShelfLongPressGestureRecognizer()
+        recognizer.minimumPressDuration = 0.35
+        recognizer.allowableMovement = 10
+        recognizer.cancelsTouchesInView = false
+        return recognizer
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: ShelfLongPressGestureRecognizer, context: Context) {
+        let location: CGPoint
+        if let space {
+            location = context.converter.location(in: .named(space))
+        } else {
+            location = context.converter.location(in: .global)
+        }
+        switch recognizer.state {
+        case .began:
+            recognizer.startLocation = location
+            recognizer.didBegin = true
+            onChanged(location, .zero)
+        case .changed:
+            guard recognizer.didBegin else { return }
+            onChanged(location, CGSize(width: location.x - recognizer.startLocation.x,
+                                       height: location.y - recognizer.startLocation.y))
+        case .ended, .cancelled, .failed:
+            guard recognizer.didBegin else { return }
+            recognizer.didBegin = false
+            onEnded()
+        default:
+            break
+        }
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func shelfPressDrag<G: Gesture>(_ drag: ShelfPressDrag<G>) -> some View {
+        if #available(iOS 18.0, *) {
+            gesture(ShelfLongPressRecognizer(space: drag.space, onChanged: drag.onChanged, onEnded: drag.onEnded))
+        } else {
+            gesture(drag.fallback)
+        }
+    }
+}
+
+
+/// 复用的日期格式器（每次新建 DateFormatter 很贵，列表滚动时会掉帧）。
+enum BookshelfDateFormatters {
+    nonisolated(unsafe) static let chineseDay: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy年M月d日"
+        return formatter
+    }()
 }

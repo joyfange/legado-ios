@@ -32,6 +32,38 @@ enum AppBookChapterRepository {
     }
 }
 
+struct ShelfUpdateSummary: Sendable {
+    var checked = 0
+    var failed = 0
+    var added = 0
+    var names: [String] = []
+}
+
+/// 书架更新的高级设置（其他设置 →「书架更新」）。
+struct ShelfUpdateSettings {
+    static let foregroundIntervalKey = "shelfUpdate.foregroundMinutes"
+    static let concurrencyKey = "shelfUpdate.concurrency"
+    static let skipIdleDaysKey = "shelfUpdate.skipIdleDays"
+    static let backgroundKey = "shelfUpdate.background"
+    static let notifyKey = "shelfUpdate.notify"
+
+    /// 回到前台时，距上次检查超过多少分钟再查一次；0 关闭。
+    var foregroundIntervalMinutes: Int
+    /// 同时检查几本。
+    var concurrency: Int
+    /// 跳过超过多少天没读的书；0 不跳过。
+    var skipIdleDays: Int
+
+    static var current: ShelfUpdateSettings {
+        let defaults = UserDefaults.standard
+        return ShelfUpdateSettings(
+            foregroundIntervalMinutes: defaults.object(forKey: foregroundIntervalKey) as? Int ?? 30,
+            concurrency: min(max(defaults.object(forKey: concurrencyKey) as? Int ?? 4, 1), 8),
+            skipIdleDays: defaults.object(forKey: skipIdleDaysKey) as? Int ?? 0
+        )
+    }
+}
+
 @MainActor
 final class BookLibraryModel: ObservableObject {
     @Published private(set) var books: [Book] = []
@@ -249,10 +281,19 @@ final class BookLibraryModel: ObservableObject {
     /// · 并发 4 本一起查（原来一本一本排队，书多时要等很久，看起来像「没反应」）；
     /// · 每查完一本立即合并进书架，红点马上出现，不用等全部查完；
     /// · `quiet`：下拉 / 启动 / 回到前台时只在有新章节或有失败时提示一句，不弹窗打断。
-    func checkForUpdates(sources: [BookSource], onlyRead: Bool = false, quiet: Bool = false) async {
-        guard !isCheckingUpdates else { return }
+    @discardableResult
+    func checkForUpdates(sources: [BookSource], onlyRead: Bool = false, quiet: Bool = false) async -> ShelfUpdateSummary {
+        guard !isCheckingUpdates else { return ShelfUpdateSummary() }
         let sourceByURL = Dictionary(sources.map { ($0.bookSourceUrl, $0) }, uniquingKeysWith: { _, latest in latest })
-        let requestedBooks = books.filter { $0.canUpdate && $0.origin != "local" && (!onlyRead || $0.durChapterTime > 0) }
+        let settings = ShelfUpdateSettings.current
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        let requestedBooks = books.filter { book in
+            guard book.canUpdate, book.origin != "local", !onlyRead || book.durChapterTime > 0 else { return false }
+            // 「跳过长期未读」：读过、但超过 N 天没打开的书不再检查（没读过的书照常检查）。
+            if settings.skipIdleDays > 0, book.durChapterTime > 0,
+               now - book.durChapterTime > Int64(settings.skipIdleDays) * 86_400_000 { return false }
+            return true
+        }
         isCheckingUpdates = true
         updateMessage = nil
         shelfUpdateProgress = (0, requestedBooks.count)
@@ -273,7 +314,7 @@ final class BookLibraryModel: ObservableObject {
         let coordinator = updateCoordinator
         await withTaskGroup(of: (Book, BookUpdateReport).self) { group in
             var iterator = jobs.makeIterator()
-            for _ in 0..<min(4, jobs.count) {
+            for _ in 0..<min(settings.concurrency, jobs.count) {
                 if let job = iterator.next() {
                     group.addTask { (job.0, await coordinator.refresh(book: job.0, source: job.1)) }
                 }
@@ -308,6 +349,7 @@ final class BookLibraryModel: ObservableObject {
             }
         }
         lastShelfCheck = Date()
+        let summary = ShelfUpdateSummary(checked: checked, failed: failed, added: added, names: updatedNames)
 
         if quiet {
             if added > 0 {
@@ -315,8 +357,12 @@ final class BookLibraryModel: ObservableObject {
                 updateMessage = updatedNames.count > 2
                     ? "\(names)等 \(updatedNames.count) 本书有 \(added) 章更新"
                     : "\(names)有 \(added) 章更新"
+            } else if checked > 0 {
+                updateMessage = failed > 0
+                    ? "已检查 \(checked) 本，暂无新章节（\(failed) 本书源不可用）"
+                    : "已检查 \(checked) 本，暂无新章节"
             }
-            return
+            return summary
         }
         if checked == 0 && failed == 0 {
             updateMessage = "书架里暂时没有可更新的网络书籍。"
@@ -325,12 +371,15 @@ final class BookLibraryModel: ObservableObject {
         } else {
             updateMessage = added > 0 ? "更新完成，共发现 \(added) 个新章节。" : "更新完成，已是最新目录。"
         }
+        return summary
     }
 
     /// 回到前台 / 打开书架时：距上次检查超过 `interval` 才再查一次。
-    func checkForUpdatesIfStale(sources: [BookSource], interval: TimeInterval) async {
-        guard UserDefaults.standard.object(forKey: "auto_refresh") as? Bool ?? true else { return }
-        if let last = lastShelfCheck, Date().timeIntervalSince(last) < interval { return }
+    /// 回到前台：按「自动检查间隔」判断要不要再查（间隔为 0 = 关闭）。
+    func checkForUpdatesIfStale(sources: [BookSource]) async {
+        let minutes = ShelfUpdateSettings.current.foregroundIntervalMinutes
+        guard minutes > 0 else { return }
+        if let last = lastShelfCheck, Date().timeIntervalSince(last) < TimeInterval(minutes * 60) { return }
         await checkForUpdates(sources: sources, onlyRead: UserDefaults.standard.bool(forKey: "onlyUpdateRead"), quiet: true)
     }
 

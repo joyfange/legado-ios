@@ -5,6 +5,11 @@ struct OtherSettingsView: View {
     @AppStorage("auto_refresh") private var autoRefresh = true
     @AppStorage("onlyUpdateRead") private var onlyUpdateRead = false
     @AppStorage("defaultHomePage") private var defaultHomePage = "bookshelf"
+    @AppStorage(ShelfUpdateSettings.foregroundIntervalKey) private var foregroundMinutes = 30
+    @AppStorage(ShelfUpdateSettings.skipIdleDaysKey) private var skipIdleDays = 0
+    @AppStorage(ShelfUpdateSettings.concurrencyKey) private var concurrency = 4
+    @AppStorage(ShelfUpdateSettings.backgroundKey) private var backgroundUpdate = false
+    @AppStorage(ShelfUpdateSettings.notifyKey) private var notifyUpdates = false
     @State private var settings = ApplicationSettingsStore.shared.settings
     @State private var maintenance: Maintenance?
     @State private var isWorking = false
@@ -18,15 +23,55 @@ struct OtherSettingsView: View {
 
     var body: some View {
         Form {
-            Section("启动与书架") {
+            Section("启动") {
                 Picker("启动页面", selection: $defaultHomePage) {
                     Text("书架").tag("bookshelf")
                     Text("发现").tag("explore")
                     Text("统计").tag("statistics")
                     Text("设置").tag("settings")
                 }
-                Toggle("启动时更新书架", isOn: $autoRefresh)
-                Toggle("自动更新仅检查读过的书", isOn: $onlyUpdateRead).disabled(!autoRefresh)
+            }.readingRowBackground()
+            Section {
+                Toggle("启动时检查更新", isOn: $autoRefresh)
+                Picker("回到前台自动检查", selection: $foregroundMinutes) {
+                    Text("关闭").tag(0)
+                    Text("每 15 分钟").tag(15)
+                    Text("每 30 分钟").tag(30)
+                    Text("每 1 小时").tag(60)
+                    Text("每 3 小时").tag(180)
+                }
+                Toggle("只检查读过的书", isOn: $onlyUpdateRead)
+                Picker("跳过长期未读的书", selection: $skipIdleDays) {
+                    Text("不跳过").tag(0)
+                    Text("30 天没读").tag(30)
+                    Text("90 天没读").tag(90)
+                    Text("180 天没读").tag(180)
+                }
+                Picker("同时检查", selection: $concurrency) {
+                    Text("2 本").tag(2)
+                    Text("4 本").tag(4)
+                    Text("8 本").tag(8)
+                }
+                Toggle("后台检查", isOn: Binding(get: { backgroundUpdate }, set: { enabled in
+                    backgroundUpdate = enabled
+                    ShelfBackgroundRefresh.schedule()
+                }))
+                Toggle("有更新时发通知", isOn: Binding(get: { notifyUpdates }, set: { enabled in
+                    notifyUpdates = enabled
+                    guard enabled else { return }
+                    Task {
+                        let granted = await ShelfBackgroundRefresh.requestNotificationPermission()
+                        if !granted {
+                            notifyUpdates = false
+                            message = "没有通知权限。请到系统「设置 → 墨卷阅读 → 通知」里允许通知。"
+                        }
+                    }
+                }))
+                .disabled(!backgroundUpdate)
+            } header: {
+                Text("书架更新")
+            } footer: {
+                Text("下拉书架可随时手动检查。书籍可在长按面板里单独关闭更新。后台检查由系统按使用习惯安排，最快约 30 分钟一次，不保证准时；书源越多越费电，可调小「同时检查」。")
             }.readingRowBackground()
             Section("网络与存储") {
                 NavigationLink {

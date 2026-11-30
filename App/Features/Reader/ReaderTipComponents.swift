@@ -447,17 +447,23 @@ struct ReaderTipCanvasView: View {
             let selected = selectedID == component.id
             ReaderTipComponentView(component: component, values: values, color: color)
                 .fixedSize()
-                .padding(.horizontal, editing ? 7 : 0)
+                .padding(.horizontal, editing ? 8 : 0)
                 .padding(.vertical, editing ? 4 : 0)
                 .background {
+                    // 参考应用：编辑时每个组件是一枚浅灰小胶囊；选中 / 拖动的那个换成蓝色描边的圆角框。
                     if editing {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(color.opacity(dragging ? 0.16 : 0.08))
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(selected || dragging ? Color.accentColor : color.opacity(0.3),
-                                          lineWidth: selected || dragging ? 1.4 : 0.6)
+                        if selected || dragging {
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(Color.accentColor.opacity(dragging ? 0.16 : 0.10))
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .strokeBorder(Color.accentColor, lineWidth: 1.5)
+                        } else {
+                            Capsule(style: .continuous)
+                                .fill(Color.gray.opacity(0.18))
+                        }
                     }
                 }
+                .animation(.easeOut(duration: 0.15), value: selected)
                 .background {
                     GeometryReader { proxy in
                         Color.clear.preference(key: ReaderTipItemSizeKey.self, value: [component.id: proxy.size])
