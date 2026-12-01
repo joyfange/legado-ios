@@ -371,25 +371,29 @@ enum ReaderTitleStyleStore {
         let file = ExportFile(light: config.light, dark: config.dark, followReadingFont: config.followReadingFont,
                               numberFont: config.numberFont, nameFont: config.nameFont, numberRegex: config.numberRegex,
                               assets: assets.isEmpty ? nil : assets)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(file) else { return nil }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("章节标题样式.json")
-        try? data.write(to: url, options: .atomic)
-        return url
+        guard let data = try? JSONEncoder().encode(file) else { return nil }
+        return ThemeFileCodec.write(data, kind: .titleStyle, name: "章节标题样式")
     }
 
     static func importFile(_ url: URL, into config: inout ReaderTitleStyleConfig) throws {
-        let accessing = url.startAccessingSecurityScopedResource()
-        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-        let data = try Data(contentsOf: url)
-        let file = try JSONDecoder().decode(ExportFile.self, from: data)
+        let data = try ThemeFileCodec.open(contentsOf: url, expecting: .titleStyle)
+        guard var file = try? JSONDecoder().decode(ExportFile.self, from: data) else { throw ThemeFileCodec.CodecError.unreadable }
         try? FileManager.default.createDirectory(at: assetDirectory, withIntermediateDirectories: true)
+        // 图片换成新文件名再保存：不会覆盖本机其它样式里同名的图片。
+        var renamed: [String: String] = [:]
         for (name, base64) in file.assets ?? [:] {
-            let safe = (name as NSString).lastPathComponent
-            if let bytes = Data(base64Encoded: base64) {
-                try? bytes.write(to: assetDirectory.appendingPathComponent(safe), options: .atomic)
+            let ext = (name as NSString).pathExtension
+            let fresh = "imported-" + UUID().uuidString.lowercased() + (ext.isEmpty ? "" : "." + ext)
+            if let bytes = Data(base64Encoded: base64),
+               (try? bytes.write(to: assetDirectory.appendingPathComponent(fresh), options: .atomic)) != nil {
+                renamed[name] = fresh
             }
+        }
+        for index in file.light.elements.indices where file.light.elements[index].kind == .image {
+            if let fresh = renamed[file.light.elements[index].imageName] { file.light.elements[index].imageName = fresh }
+        }
+        for index in file.dark.elements.indices where file.dark.elements[index].kind == .image {
+            if let fresh = renamed[file.dark.elements[index].imageName] { file.dark.elements[index].imageName = fresh }
         }
         config.light = file.light
         config.dark = file.dark
@@ -1217,6 +1221,8 @@ struct ReaderTitleStyleSection: View {
                 try ReaderTitleStyleStore.importFile(url, into: &updated)
                 commit { $0 = updated }
                 message = "已导入样式文件"
+            } catch let error as ThemeFileCodec.CodecError {
+                message = error.localizedDescription
             } catch {
                 message = "无法读取这个样式文件。"
             }
@@ -1508,7 +1514,7 @@ struct ReaderTitleDocumentPicker: UIViewControllerRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.json, .text, .data], asCopy: true)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: ThemeFileCodec.importTypes + [.text], asCopy: true)
         picker.allowsMultipleSelection = false
         picker.delegate = context.coordinator
         return picker

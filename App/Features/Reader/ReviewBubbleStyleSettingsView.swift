@@ -87,13 +87,10 @@ struct BubbleStyleSettingsView: View {
         .sheet(item: $editing) { target in
             BubbleStyleEditor(store: store, draft: target.style, isNew: target.isNew)
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
+        .fileImporter(isPresented: $importing, allowedContentTypes: ThemeFileCodec.importTypes, allowsMultipleSelection: false) { result in
             guard case .success(let urls) = result, let url = urls.first else { return }
-            let access = url.startAccessingSecurityScopedResource()
-            defer { if access { url.stopAccessingSecurityScopedResource() } }
             do {
-                let data = try Data(contentsOf: url)
-                guard data.count <= 20_000_000 else { throw CocoaError(.fileReadTooLarge) }
+                let data = try ThemeFileCodec.open(contentsOf: url, expecting: .bubbleStyle)
                 let count = try store.importStyles(data)
                 message = "已导入 \(count) 个样式，并使用「\(store.selectedName)」"
             } catch {
@@ -207,17 +204,12 @@ struct BubbleStyleSettingsView: View {
 
     private func exportCurrent() {
         guard let data = store.exportCurrentData() else { message = "导出失败"; return }
-        let name = store.selectedName.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("bubble-export-" + UUID().uuidString)
-        let url = folder.appendingPathComponent("\(name).json")
-        do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try data.write(to: url, options: .atomic)
-            exportURL = url
-            message = nil
-        } catch {
-            message = "导出失败：\(error.localizedDescription)"
+        guard let url = ThemeFileCodec.write(data, kind: .bubbleStyle, name: store.selectedName) else {
+            message = "导出失败"
+            return
         }
+        exportURL = url
+        message = nil
     }
 
     private func perform(_ work: () throws -> Void) {

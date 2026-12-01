@@ -25,6 +25,7 @@
 		7E3A00000000000000000290 /* CoverLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E3A00000000000000000190 /* CoverLibrary.swift */; };
 		7E3A00000000000000000211 /* ThemeIntegration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E3A00000000000000000111 /* ThemeIntegration.swift */; };
 		7E3A00000000000000000212 /* ThemePalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E3A00000000000000000112 /* ThemePalette.swift */; };
+		7E3A000000000000000009F2 /* ThemeFileCodec.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E3A000000000000000009F1 /* ThemeFileCodec.swift */; };
 		7E3A0000000000000000A212 /* AppearanceSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E3A0000000000000000A112 /* AppearanceSettings.swift */; };
 		7E3A00000000000000000213 /* ThemePreviewCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E3A00000000000000000113 /* ThemePreviewCard.swift */; };
 		DA1000000000000000000002 /* AppearanceContrastTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA2000000000000000000002; };
@@ -193,6 +194,7 @@
 		7E3A00000000000000000190 /* CoverLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoverLibrary.swift; sourceTree = "<group>"; };
 		7E3A00000000000000000111 /* ThemeIntegration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThemeIntegration.swift; sourceTree = "<group>"; };
 		7E3A00000000000000000112 /* ThemePalette.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThemePalette.swift; sourceTree = "<group>"; };
+		7E3A000000000000000009F1 /* ThemeFileCodec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThemeFileCodec.swift; sourceTree = "<group>"; };
 		7E3A0000000000000000A112 /* AppearanceSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceSettings.swift; sourceTree = "<group>"; };
 		7E3A00000000000000000113 /* ThemePreviewCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThemePreviewCard.swift; sourceTree = "<group>"; };
 		DA2000000000000000000002 /* AppearanceContrastTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/LegadoReaderTests/AppearanceContrastTests.swift; sourceTree = SOURCE_ROOT; };
@@ -380,6 +382,7 @@
 				7E3A00000000000000000190 /* CoverLibrary.swift */,
 				7E3A00000000000000000111 /* ThemeIntegration.swift */,
 				7E3A00000000000000000112 /* ThemePalette.swift */,
+				7E3A000000000000000009F1 /* ThemeFileCodec.swift */,
 				7E3A0000000000000000A112 /* AppearanceSettings.swift */,
 				7E3A00000000000000000113 /* ThemePreviewCard.swift */,
 			);
@@ -864,6 +867,7 @@
 				7E3A00000000000000000290 /* CoverLibrary.swift in Sources */,
 				7E3A00000000000000000211 /* ThemeIntegration.swift in Sources */,
 				7E3A00000000000000000212 /* ThemePalette.swift in Sources */,
+				7E3A000000000000000009F2 /* ThemeFileCodec.swift in Sources */,
 				7E3A0000000000000000A212 /* AppearanceSettings.swift in Sources */,
 				7E3A00000000000000000213 /* ThemePreviewCard.swift in Sources */,
 				AA1100000000000000000001 /* SourceEditorView.swift in Sources */,

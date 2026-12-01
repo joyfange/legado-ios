@@ -29,10 +29,27 @@
 			</array>
 		</dict>
 		<dict>
+			<key>CFBundleTypeName</key><string>墨卷主题</string>
+			<key>CFBundleTypeRole</key><string>Editor</string>
+			<key>LSHandlerRank</key><string>Owner</string>
+			<key>LSItemContentTypes</key><array><string>com.epiboly.legado.theme</string></array>
+		</dict>
+		<dict>
 			<key>CFBundleTypeName</key><string>EPUB 电子书</string>
 			<key>CFBundleTypeRole</key><string>Viewer</string>
 			<key>LSHandlerRank</key><string>Alternate</string>
 			<key>LSItemContentTypes</key><array><string>org.idpf.epub-container</string></array>
+		</dict>
+	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key><string>com.epiboly.legado.theme</string>
+			<key>UTTypeDescription</key><string>墨卷主题</string>
+			<key>UTTypeConformsTo</key><array><string>public.data</string></array>
+			<key>UTTypeTagSpecification</key><dict>
+				<key>public.filename-extension</key><array><string>mjtheme</string></array>
+			</dict>
 		</dict>
 	</array>
 	<key>UTImportedTypeDeclarations</key>

@@ -20,7 +20,9 @@ struct SourceEditorView: View {
     init(source: BookSource? = nil, onSaved: ((BookSource) -> Void)? = nil) {
         self.onSaved = onSaved
         original = source
-        let doc = try! BookSourceEditorDocument(source: source ?? BookSource(bookSourceUrl: "", bookSourceName: ""))
+        // 书源编码失败时用空白文档打开，不闪退。
+        let doc = (try? BookSourceEditorDocument(source: source ?? BookSource(bookSourceUrl: "", bookSourceName: "")))
+            ?? (try? BookSourceEditorDocument(json: "{}"))!
         let json = (try? doc.json()) ?? "{}"
         initialJSON = json
         _document = State(initialValue: doc)
@@ -28,7 +30,9 @@ struct SourceEditorView: View {
     }
 
     private var isDirty: Bool { mode == 1 ? jsonText != initialJSON : (try? document.json()) != initialJSON }
-    private var currentSection: BookSourceEditorSection { BookSourceEditorSchema.sections.first { $0.id == sectionID }! }
+    private var currentSection: BookSourceEditorSection {
+        BookSourceEditorSchema.sections.first { $0.id == sectionID } ?? BookSourceEditorSchema.sections[0]
+    }
 
     var body: some View {
         ReadingNavigationStack {

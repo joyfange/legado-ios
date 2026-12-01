@@ -93,8 +93,7 @@ final class AppearanceLiveModel: ObservableObject {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         do {
-            let data = try Data(contentsOf: url)
-            guard data.count <= 120_000_000 else { throw CocoaError(.fileReadTooLarge) }
+            let data = try ThemeFileCodec.open(Data(contentsOf: url), expecting: .appTheme)
             var theme: AppTheme
             var packaged: [String: String] = [:]
             if let package = try? JSONDecoder().decode(ThemeExportPackage.self, from: data), package.format == ThemeExportPackage.formatID {
@@ -129,6 +128,8 @@ final class AppearanceLiveModel: ObservableObject {
             try store.saveLive(theme)
             resync()
             message = "已导入并使用“\(theme.name)”"
+        } catch let error as ThemeFileCodec.CodecError {
+            message = error.localizedDescription
         } catch {
             message = "无法导入这个主题文件。"
         }
@@ -148,19 +149,8 @@ final class AppearanceLiveModel: ObservableObject {
         let package = ThemeExportPackage(format: ThemeExportPackage.formatID, version: 2, theme: theme,
                                          assets: assets.isEmpty ? nil : assets)
         guard let data = try? JSONEncoder().encode(package) else { return nil }
-        let name = theme.name
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-        // 每次导出放进单独的临时目录：同名旧文件不会被分享面板复用。
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("theme-export-" + UUID().uuidString)
-        let url = folder.appendingPathComponent("\(name).json")
-        do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try data.write(to: url, options: .atomic)
-            return url
-        } catch {
-            return nil
-        }
+        // 加密的 .mjtheme：只有本应用能导入。
+        return ThemeFileCodec.write(data, kind: .appTheme, name: theme.name)
     }
 
     /// 用户看到的主题名：所选配色名（单独设置深色时「亮 · 深」），否则主题名去掉自动加的「· 我的外观」。
@@ -279,7 +269,7 @@ struct AppearanceSettingsView: View {
                 .accessibilityLabel("返回")
             }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
+        .fileImporter(isPresented: $importing, allowedContentTypes: ThemeFileCodec.importTypes) { result in
             if case .success(let url) = result { model.importTheme(from: url) }
         }
         .confirmationDialog("恢复为经典黑白主题？", isPresented: $confirmReset, titleVisibility: .visible) {

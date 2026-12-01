@@ -167,6 +167,8 @@ final class ReaderHighlightStore: ObservableObject {
         var format = "legado.ios.highlightRules"
         var version = 1
         var rules: [ReaderHighlightRule]
+        /// 规则用到的背景图（文件名 → base64）；旧版文件没有这一项。
+        var images: [String: String]?
     }
 
     private let defaults: UserDefaults
@@ -301,22 +303,26 @@ final class ReaderHighlightStore: ObservableObject {
     }
 
     func exportData() -> Data? {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try? encoder.encode(ExportFile(rules: customRules.map { rule in
-            var value = rule
-            value.lightImage = nil
-            value.darkImage = nil
-            return value
-        }))
+        // 背景图一起打包（以前导出时把图片丢掉了，导入后规则没有背景图）。
+        var images: [String: String] = [:]
+        for rule in customRules {
+            for name in [rule.lightImage, rule.darkImage].compactMap({ $0 }) {
+                if let data = try? Data(contentsOf: ReaderHighlightImageStore.directory.appendingPathComponent(name)) {
+                    images[name] = data.base64EncodedString()
+                }
+            }
+        }
+        return try? JSONEncoder().encode(ExportFile(rules: customRules, images: images.isEmpty ? nil : images))
     }
 
     /// 导入规则文件：接受本应用导出的文件，或直接是规则数组；返回导入条数。
     func importRules(_ data: Data) throws -> Int {
         let decoder = JSONDecoder()
         let incoming: [ReaderHighlightRule]
+        var images: [String: String] = [:]
         if let file = try? decoder.decode(ExportFile.self, from: data) {
             incoming = file.rules
+            images = file.images ?? [:]
         } else {
             incoming = try decoder.decode([ReaderHighlightRule].self, from: data)
         }
@@ -325,8 +331,10 @@ final class ReaderHighlightStore: ObservableObject {
             guard customRules.count < Self.maximumCustom else { break }
             rule.id = "custom." + UUID().uuidString.lowercased()
             rule.builtIn = false
-            rule.lightImage = nil
-            rule.darkImage = nil
+            rule.lightImage = rule.lightImage.flatMap { images[$0] }.flatMap { Data(base64Encoded: $0) }
+                .flatMap { try? ReaderHighlightImageStore.save($0) }
+            rule.darkImage = rule.darkImage.flatMap { images[$0] }.flatMap { Data(base64Encoded: $0) }
+                .flatMap { try? ReaderHighlightImageStore.save($0) }
             if rule.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { rule.name = "导入的规则" }
             rules.append(rule)
             count += 1

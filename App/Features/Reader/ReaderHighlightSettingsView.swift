@@ -136,14 +136,14 @@ struct ReaderHighlightSettingsView: View {
                 editing = nil
             }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
+        .fileImporter(isPresented: $importing, allowedContentTypes: ThemeFileCodec.importTypes, allowsMultipleSelection: false) { result in
             guard case .success(let urls) = result, let url = urls.first else { return }
-            let access = url.startAccessingSecurityScopedResource()
-            defer { if access { url.stopAccessingSecurityScopedResource() } }
             do {
-                let data = try Data(contentsOf: url)
+                let data = try ThemeFileCodec.open(contentsOf: url, expecting: .highlightRules)
                 let count = try store.importRules(data)
                 message = count > 0 ? "已导入 \(count) 条规则" : "文件里没有可用的规则"
+            } catch let error as ThemeFileCodec.CodecError {
+                message = error.localizedDescription
             } catch {
                 message = "无法导入这个规则文件。"
             }
@@ -232,14 +232,12 @@ struct ReaderHighlightSettingsView: View {
     }
 
     private func exportRules() {
-        guard let data = store.exportData() else { return }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("正则高亮规则.json")
-        do {
-            try data.write(to: url, options: .atomic)
-            exportURL = url
-        } catch {
-            message = "导出失败：\(error.localizedDescription)"
+        guard let data = store.exportData(),
+              let url = ThemeFileCodec.write(data, kind: .highlightRules, name: "正则高亮规则") else {
+            message = "导出失败"
+            return
         }
+        exportURL = url
     }
 }
 

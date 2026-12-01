@@ -152,7 +152,8 @@ public struct BookSourceEditorDocument: Sendable, Equatable {
         fields = object
         for key in Self.ruleKeys {
             if case .string(let text) = fields[key], !text.isEmpty,
-               case .object(let object) = try JSONValue.decode(data: Data(text.utf8)) {
+               // 规则是普通字符串（不是 JSON）时原样保留，不能整个编辑器打不开。
+               case .object(let object)? = try? JSONValue.decode(data: Data(text.utf8)) {
                 fields[key] = .object(object)
             }
         }

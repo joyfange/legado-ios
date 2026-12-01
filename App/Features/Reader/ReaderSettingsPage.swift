@@ -980,7 +980,7 @@ private struct ReaderThemeSettingsTab: View {
             ReaderSettingsFootnote(text: "主题包含配色、背景图、字号字重、间距、标题、排版和页眉页脚；字体文件和翻页方式不包含在内。")
         }
         .fileImporter(isPresented: $showsImporter,
-                      allowedContentTypes: importsFont ? [.font, .data] : [.json],
+                      allowedContentTypes: importsFont ? [.font, .data] : ThemeFileCodec.importTypes,
                       allowsMultipleSelection: false) { result in
             guard case .success(let urls) = result, let url = urls.first else {
                 if case .failure(let error) = result { message = error.localizedDescription }
@@ -1000,6 +1000,8 @@ private struct ReaderThemeSettingsTab: View {
                 reloadBackgroundImages()
                 backgroundRevision &+= 1
                 message = "已导入并使用「\(pack.name)」"
+            } catch let error as LocalizedError where error.errorDescription != nil {
+                message = error.errorDescription
             } catch {
                 message = "无法导入这个主题包。"
             }
@@ -1957,23 +1959,18 @@ final class ReaderThemeStore: ObservableObject {
         }
         value.darkBackgroundFile = nil
         value.darkBackgroundImage = darkData?.base64EncodedString()
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(value) else { return nil }
-        let name = pack.name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(name).json")
-        do { try data.write(to: url, options: .atomic); return url } catch { return nil }
+        guard let data = try? JSONEncoder().encode(value) else { return nil }
+        return ThemeFileCodec.write(data, kind: .readerTheme, name: pack.name)
     }
 
     /// 导入主题包：保存为自定义主题并立即使用。
     @discardableResult
     func importPack(from url: URL) throws -> ReaderThemePack {
-        let access = url.startAccessingSecurityScopedResource()
-        defer { if access { url.stopAccessingSecurityScopedResource() } }
-        let data = try Data(contentsOf: url)
-        guard data.count <= 40_000_000 else { throw CocoaError(.fileReadTooLarge) }
-        var pack = try JSONDecoder().decode(ReaderThemePack.self, from: data)
-        guard pack.format == ReaderThemePack.formatID else { throw CocoaError(.fileReadCorruptFile) }
+        let data = try ThemeFileCodec.open(contentsOf: url, expecting: .readerTheme)
+        guard var pack = try? JSONDecoder().decode(ReaderThemePack.self, from: data),
+              pack.format == ReaderThemePack.formatID else { throw ThemeFileCodec.CodecError.unreadable }
+        // 自定义主题已满：先告诉用户，不再「应用了却没保存、留下孤立的背景图」。
+        guard themes.count < Self.maximumThemes else { throw ReaderThemeImportError.full(Self.maximumThemes) }
         // 导入文件只认内嵌的图片，不认本机文件名。
         pack.backgroundFile = nil
         pack.darkBackgroundFile = nil
@@ -1998,10 +1995,8 @@ final class ReaderThemeStore: ObservableObject {
             }
         }
         pack.darkBackgroundImage = nil
-        if themes.count < Self.maximumThemes {
-            themes.append(pack)
-            persist()
-        }
+        themes.append(pack)
+        persist()
         apply(pack)
         return pack
     }
@@ -2322,6 +2317,16 @@ struct ReaderSpeechBlockWordsView: View {
             ToolbarItem(placement: .keyboard) {
                 HStack { Spacer(); Button("完成") { focused = false } }
             }
+        }
+    }
+}
+
+
+enum ReaderThemeImportError: LocalizedError {
+    case full(Int)
+    var errorDescription: String? {
+        switch self {
+        case .full(let count): "自定义阅读主题已有 \(count) 套，请先删掉不用的再导入。"
         }
     }
 }

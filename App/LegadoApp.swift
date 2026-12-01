@@ -107,6 +107,11 @@ struct LegadoApp: App {
                                                          detail: bookLibrary.errorMessage ?? url.lastPathComponent)
                             return
                         }
+                        // 主题文件（.mjtheme，或旧版主题 JSON）：直接导入对应的主题，不再被当成书源文件。
+                        if url.isFileURL, ThemeFileCodec.recognizes(url) {
+                            sourceLibrary.notice = ThemeOpenRouter.importOpened(url)
+                            return
+                        }
                         await sourceLibrary.load()
                         if url.scheme?.lowercased() == "legado", url.path.lowercased() == "/replacerule" {
                             await replaceRuleLibrary.load()
@@ -360,5 +365,48 @@ enum ShelfBackgroundRefresh {
     /// 打开「有更新时通知」时请求通知权限。
     static func requestNotificationPermission() async -> Bool {
         (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+    }
+}
+
+
+/// 从微信、文件等应用「用墨卷阅读打开」的主题文件：外观主题、阅读主题直接导入并使用；
+/// 其它种类（标题样式、高亮规则、气泡样式）也直接导入到对应的设置里。
+@MainActor
+enum ThemeOpenRouter {
+    static func importOpened(_ url: URL) -> SourceLibraryModel.Notice {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let raw = try Data(contentsOf: url)
+            let opened = try ThemeFileCodec.open(raw)
+            switch opened.kind {
+            case .appTheme:
+                let model = AppearanceLiveModel.shared
+                model.importTheme(from: url)
+                let text = model.message ?? "已导入外观主题"
+                model.message = nil
+                let failed = !text.hasPrefix("已导入")
+                return .init(kind: failed ? .error : .success, title: failed ? "导入失败" : "外观主题已导入", detail: text)
+            case .readerTheme:
+                let pack = try ReaderThemeStore.shared.importPack(from: url)
+                return .init(kind: .success, title: "阅读主题已导入", detail: "已使用「\(pack.name)」，下次打开书生效")
+            case .titleStyle:
+                var config = ReaderTitleStyleStore.load()
+                try ReaderTitleStyleStore.importFile(url, into: &config)
+                ReaderTitleStyleStore.save(config)
+                return .init(kind: .success, title: "章节标题样式已导入", detail: "下次打开书生效")
+            case .highlightRules:
+                let count = try ReaderHighlightStore.shared.importRules(opened.json)
+                return .init(kind: count > 0 ? .success : .error, title: "正则高亮规则",
+                             detail: count > 0 ? "已导入 \(count) 条规则" : "文件里没有可用的规则")
+            case .bubbleStyle:
+                let count = try BubbleStyleStore.shared.importStyles(opened.json)
+                return .init(kind: .success, title: "段评气泡样式已导入", detail: "已导入 \(count) 个样式")
+            case nil:
+                throw ThemeFileCodec.CodecError.unreadable
+            }
+        } catch {
+            return .init(kind: .error, title: "导入失败", detail: error.localizedDescription)
+        }
     }
 }
