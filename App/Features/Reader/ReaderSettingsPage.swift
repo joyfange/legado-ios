@@ -979,13 +979,9 @@ private struct ReaderThemeSettingsTab: View {
             }
             ReaderSettingsFootnote(text: "主题包含配色、背景图、字号字重、间距、标题、排版和页眉页脚；字体文件和翻页方式不包含在内。")
         }
-        .fileImporter(isPresented: $showsImporter,
-                      allowedContentTypes: importsFont ? [.font, .data] : ThemeFileCodec.importTypes,
-                      allowsMultipleSelection: false) { result in
-            guard case .success(let urls) = result, let url = urls.first else {
-                if case .failure(let error) = result { message = error.localizedDescription }
-                return
-            }
+        .systemFilePicker(isPresented: $showsImporter,
+                          types: importsFont ? [.font, .data] : ThemeFileCodec.importTypes) { urls in
+            guard let url = urls.first else { return }
             if importsFont {
                 do {
                     fontPath = try ReaderFontStore.install(from: url)
@@ -1026,9 +1022,7 @@ private struct ReaderThemeSettingsTab: View {
             }
             .readingPresentationDetents([.medium])
         }
-        .sheet(isPresented: Binding(get: { exportURL != nil }, set: { if !$0 { exportURL = nil } })) {
-            if let exportURL { AppearanceActivityView(items: [exportURL]) }
-        }
+        .systemShare(url: $exportURL)
     }
 }
 

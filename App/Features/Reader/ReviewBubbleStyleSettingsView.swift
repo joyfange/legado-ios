@@ -87,8 +87,8 @@ struct BubbleStyleSettingsView: View {
         .sheet(item: $editing) { target in
             BubbleStyleEditor(store: store, draft: target.style, isNew: target.isNew)
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: ThemeFileCodec.importTypes, allowsMultipleSelection: false) { result in
-            guard case .success(let urls) = result, let url = urls.first else { return }
+        .systemFilePicker(isPresented: $importing, types: ThemeFileCodec.importTypes) { urls in
+            guard let url = urls.first else { return }
             do {
                 let data = try ThemeFileCodec.open(contentsOf: url, expecting: .bubbleStyle)
                 let count = try store.importStyles(data)
@@ -97,9 +97,7 @@ struct BubbleStyleSettingsView: View {
                 message = "导入失败：\(error.localizedDescription)"
             }
         }
-        .sheet(isPresented: Binding(get: { exportURL != nil }, set: { if !$0 { exportURL = nil } })) {
-            if let exportURL { AppearanceActivityView(items: [exportURL]) }
-        }
+        .systemShare(url: $exportURL)
         .alert("删除这个气泡样式？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
             Button("取消", role: .cancel) { deleting = nil }
             Button("删除", role: .destructive) {

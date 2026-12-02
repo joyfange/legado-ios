@@ -92,8 +92,78 @@ final class AppearanceLiveModel: ObservableObject {
     func importTheme(from url: URL) {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
+        guard let raw = try? Data(contentsOf: url) else {
+            message = "无法读取这个文件。"
+            return
+        }
+        importTheme(data: raw)
+    }
+
+    /// 从剪贴板的分享码导入。
+    func importShareCode(_ text: String?) {
+        guard let text, let raw = ThemeFileCodec.data(fromShareCode: text) else {
+            message = "剪贴板里没有墨卷主题码。请先复制完整的分享码。"
+            return
+        }
+        previewImport(data: raw)
+    }
+
+    /// 当前主题的分享码（复制到剪贴板）。
+    func copyShareCode() {
+        guard let url = exportURL(), let raw = try? Data(contentsOf: url),
+              let opened = try? ThemeFileCodec.open(raw), let code = ThemeFileCodec.shareCode(opened.json, kind: .appTheme) else {
+            message = "生成分享码失败"
+            return
+        }
+        UIPasteboard.general.string = code
+        let size = code.utf8.count
+        message = size > 1_000_000
+            ? "已复制分享码（\(size / 1024) KB，带图片较大，部分聊天软件发不了，建议用「导出主题」发文件）"
+            : "已复制分享码，发给好友后对方在「导入主题 → 从剪贴板导入」即可"
+    }
+
+    /// 导入前预览：从页面导入时先看一眼名字、配色和包含的图片，确认后再应用。
+    struct PendingImport: Identifiable {
+        let id = UUID()
+        let raw: Data
+        let name: String
+        let light: AppThemeSwatches
+        let dark: AppThemeSwatches
+        let imageCount: Int
+    }
+    @Published var pendingImport: PendingImport?
+
+    func previewImport(data raw: Data) {
         do {
-            let data = try ThemeFileCodec.open(Data(contentsOf: url), expecting: .appTheme)
+            let data = try ThemeFileCodec.open(raw, expecting: .appTheme)
+            var theme: AppTheme
+            var images = 0
+            if let package = try? JSONDecoder().decode(ThemeExportPackage.self, from: data), package.format == ThemeExportPackage.formatID {
+                theme = package.theme
+                images = package.assets?.count ?? 0
+            } else {
+                theme = try JSONDecoder().decode(AppTheme.self, from: data)
+            }
+            if let custom = theme.customization { ThemeColorPreset.apply(custom, to: &theme) }
+            let name = Self.displayName(of: theme).trimmingCharacters(in: .whitespacesAndNewlines)
+            pendingImport = PendingImport(raw: raw, name: name.isEmpty ? "导入的主题" : name,
+                                          light: theme.light, dark: theme.dark, imageCount: images)
+        } catch let error as ThemeFileCodec.CodecError {
+            message = error.localizedDescription
+        } catch {
+            message = "无法导入这个主题文件。"
+        }
+    }
+
+    func confirmPendingImport() {
+        guard let pending = pendingImport else { return }
+        pendingImport = nil
+        importTheme(data: pending.raw)
+    }
+
+    func importTheme(data raw: Data) {
+        do {
+            let data = try ThemeFileCodec.open(raw, expecting: .appTheme)
             var theme: AppTheme
             var packaged: [String: String] = [:]
             if let package = try? JSONDecoder().decode(ThemeExportPackage.self, from: data), package.format == ThemeExportPackage.formatID {
@@ -249,7 +319,14 @@ struct AppearanceSettingsView: View {
                     exportURL = model.exportURL()
                 } label: { AppearanceRowLabel(title: "导出主题", icon: "square.and.arrow.up") }
                 .buttonStyle(.plain)
-                Button { importing = true } label: { AppearanceRowLabel(title: "导入主题", icon: "square.and.arrow.down") }
+                Button { model.copyShareCode() } label: { AppearanceRowLabel(title: "复制分享码", icon: "doc.on.doc") }
+                    .buttonStyle(.plain)
+                Menu {
+                    Button { importing = true } label: { Label("从文件导入", systemImage: "folder") }
+                    Button { model.importShareCode(UIPasteboard.general.string) } label: {
+                        Label("从剪贴板导入分享码", systemImage: "doc.on.clipboard")
+                    }
+                } label: { AppearanceRowLabel(title: "导入主题", icon: "square.and.arrow.down") }
                     .buttonStyle(.plain)
                 Button { confirmReset = true } label: { AppearanceRowLabel(title: "重置为默认", icon: "arrow.counterclockwise") }
                     .buttonStyle(.plain)
@@ -269,15 +346,24 @@ struct AppearanceSettingsView: View {
                 .accessibilityLabel("返回")
             }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: ThemeFileCodec.importTypes) { result in
-            if case .success(let url) = result { model.importTheme(from: url) }
+        .systemFilePicker(isPresented: $importing, types: ThemeFileCodec.importTypes) { urls in
+            guard let url = urls.first else { return }
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            if let raw = try? Data(contentsOf: url) { model.previewImport(data: raw) } else { model.message = "无法读取这个文件。" }
         }
         .confirmationDialog("恢复为经典黑白主题？", isPresented: $confirmReset, titleVisibility: .visible) {
             Button("重置为默认", role: .destructive) { model.resetToDefault() }
             Button("取消", role: .cancel) {}
         }
-        .sheet(isPresented: Binding(get: { exportURL != nil }, set: { if !$0 { exportURL = nil } })) {
-            if let exportURL { AppearanceActivityView(items: [exportURL]) }
+        .systemShare(url: $exportURL)
+        .sheet(item: $model.pendingImport) { pending in
+            ThemeImportPreviewSheet(pending: pending) {
+                model.confirmPendingImport()
+            } onCancel: {
+                model.pendingImport = nil
+            }
+            .readingPresentationDetents([.medium])
         }
     }
 
@@ -843,10 +929,13 @@ struct AppearanceThemeSwitchPage: View {
         model.colorTheme { value in
             let list = (value.customColorThemes ?? []).filter { $0.id != id }
             value.customColorThemes = list.isEmpty ? nil : list
-            // 删掉正在用的配色：颜色保留当前效果，只是不再标记选中。
-            if value.colorThemeID == id { value.colorThemeID = nil }
-            if value.darkColorThemeID == id { value.darkColorThemeID = nil }
+            // 删掉正在用的配色：换回第一个内置配色并立即应用（以前颜色保留原样，看起来像没删掉）。
+            let fallback = ThemeColorPreset.builtIns.first?.id
+            if value.colorThemeID == id { value.colorThemeID = fallback }
+            if value.darkColorThemeID == id { value.darkColorThemeID = value.separateDarkTheme ? fallback : nil }
         }
+        // 删除立即保存，整个应用马上换色。
+        model.commit()
     }
 }
 
@@ -1630,5 +1719,63 @@ struct AppearanceCardPage: View {
         model.edit { theme in
             if isDark { change(&theme.dark) } else { change(&theme.light) }
         }
+    }
+}
+
+
+/// 导入主题前的预览卡片：名字、浅色 / 深色配色、包含几张图片。
+struct ThemeImportPreviewSheet: View {
+    let pending: AppearanceLiveModel.PendingImport
+    let onConfirm: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(spacing: 18) {
+            Capsule().fill(Color.secondary.opacity(0.3)).frame(width: 36, height: 5).padding(.top, 8)
+            Text("导入主题").font(.headline)
+            HStack(spacing: 14) {
+                swatch(pending.light, title: "浅色")
+                swatch(pending.dark, title: "深色")
+            }
+            .padding(.horizontal, 24)
+            VStack(spacing: 4) {
+                Text(pending.name).font(.title3.weight(.semibold)).lineLimit(1)
+                Text(pending.imageCount > 0 ? "包含 \(pending.imageCount) 张图片（背景、封面、图标等）" : "只有配色和设置，不含图片")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 12) {
+                Button(action: onCancel) {
+                    Text("取消").frame(maxWidth: .infinity).frame(height: 46)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                }
+                Button(action: onConfirm) {
+                    Text("导入并使用").fontWeight(.semibold).foregroundStyle(.white)
+                        .frame(maxWidth: .infinity).frame(height: 46)
+                        .background(AppThemeColor.color(pending.light.accent), in: Capsule())
+                }
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 24)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func swatch(_ value: AppThemeSwatches, title: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Circle().fill(AppThemeColor.color(value.accent)).frame(width: 10, height: 10)
+                RoundedRectangle(cornerRadius: 3).fill(AppThemeColor.color(value.primaryText ?? "333333").opacity(0.7)).frame(height: 6)
+            }
+            RoundedRectangle(cornerRadius: 3).fill(AppThemeColor.color(value.secondaryText ?? "888888").opacity(0.5)).frame(height: 6)
+            RoundedRectangle(cornerRadius: 8).fill(AppThemeColor.color(value.surface).opacity(0.85)).frame(height: 26)
+            Text(title).font(.caption2).foregroundStyle(AppThemeColor.color(value.accent))
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity)
+        .background(
+            LinearGradient(colors: [AppThemeColor.color(value.background), AppThemeColor.color(value.backgroundEnd)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.secondary.opacity(0.2)))
     }
 }

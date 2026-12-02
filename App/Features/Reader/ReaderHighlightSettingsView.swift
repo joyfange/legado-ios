@@ -136,8 +136,8 @@ struct ReaderHighlightSettingsView: View {
                 editing = nil
             }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: ThemeFileCodec.importTypes, allowsMultipleSelection: false) { result in
-            guard case .success(let urls) = result, let url = urls.first else { return }
+        .systemFilePicker(isPresented: $importing, types: ThemeFileCodec.importTypes) { urls in
+            guard let url = urls.first else { return }
             do {
                 let data = try ThemeFileCodec.open(contentsOf: url, expecting: .highlightRules)
                 let count = try store.importRules(data)
@@ -157,9 +157,7 @@ struct ReaderHighlightSettingsView: View {
         } message: {
             Text("内置规则的开关、颜色和样式恢复默认；自定义规则不受影响。")
         }
-        .sheet(isPresented: Binding(get: { exportURL != nil }, set: { if !$0 { exportURL = nil } })) {
-            if let exportURL { AppearanceActivityView(items: [exportURL]) }
-        }
+        .systemShare(url: $exportURL)
     }
 
     private func stat(_ title: String, _ value: Int) -> some View {

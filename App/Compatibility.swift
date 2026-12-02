@@ -614,3 +614,99 @@ private struct ReadingHiddenTabBar: UIViewControllerRepresentable {
         }
     }
 }
+
+// MARK: - 系统分享 / 选文件（用 UIKit 直接弹出）
+
+/// 分享面板和文件选择器直接用 UIKit 弹出：分享面板是系统自带的半屏浮动卡片（可上拉展开），
+/// 文件选择器是可下滑关闭的卡片式页面，而不是包在 SwiftUI sheet 里铺满整个屏幕。
+@MainActor
+enum SystemPresenter {
+    private static var pickerDelegate: PickerDelegate?
+
+    static var topController: UIViewController? {
+        guard var presenter = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .filter({ $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive })
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)?.rootViewController else { return nil }
+        while let presented = presenter.presentedViewController, !presented.isBeingDismissed { presenter = presented }
+        return presenter
+    }
+
+    static func share(_ items: [Any], completion: (() -> Void)? = nil) {
+        guard let presenter = topController, !(presenter is UIActivityViewController) else { completion?(); return }
+        let activity = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        activity.completionWithItemsHandler = { _, _, _, _ in completion?() }
+        if let popover = activity.popoverPresentationController {
+            popover.sourceView = presenter.view
+            popover.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.maxY - 80, width: 0, height: 0)
+            popover.permittedArrowDirections = []
+        }
+        presenter.present(activity, animated: true)
+    }
+
+    static func pickDocument(types: [UTType], multiple: Bool = false, onPick: @escaping ([URL]) -> Void) {
+        guard let presenter = topController, !(presenter is UIDocumentPickerViewController) else { onPick([]); return }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.allowsMultipleSelection = multiple
+        let delegate = PickerDelegate { urls in
+            pickerDelegate = nil
+            onPick(urls)
+        }
+        pickerDelegate = delegate
+        picker.delegate = delegate
+        picker.modalPresentationStyle = .pageSheet
+        if let sheet = picker.sheetPresentationController {
+            sheet.detents = [.large()]
+            sheet.prefersGrabberVisible = true
+            sheet.preferredCornerRadius = 22
+        }
+        presenter.present(picker, animated: true)
+    }
+
+    private final class PickerDelegate: NSObject, UIDocumentPickerDelegate {
+        let done: ([URL]) -> Void
+        init(done: @escaping ([URL]) -> Void) { self.done = done }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) { done(urls) }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { done([]) }
+    }
+}
+
+extension View {
+    /// 设置了 url 就弹出系统分享面板，关闭后清空。
+    func systemShare(url: Binding<URL?>) -> some View {
+        modifier(SystemShareModifier(url: url))
+    }
+
+    /// isPresented 变成 true 时弹出系统文件选择器（卡片式）。
+    func systemFilePicker(isPresented: Binding<Bool>, types: [UTType], multiple: Bool = false,
+                          onPick: @escaping ([URL]) -> Void) -> some View {
+        modifier(SystemFilePickerModifier(isPresented: isPresented, types: types, multiple: multiple, onPick: onPick))
+    }
+}
+
+private struct SystemShareModifier: ViewModifier {
+    @Binding var url: URL?
+    func body(content: Content) -> some View {
+        content.onChange(of: url) { value in
+            guard let value else { return }
+            SystemPresenter.share([value]) { url = nil }
+        }
+    }
+}
+
+private struct SystemFilePickerModifier: ViewModifier {
+    @Binding var isPresented: Bool
+    let types: [UTType]
+    let multiple: Bool
+    let onPick: ([URL]) -> Void
+    func body(content: Content) -> some View {
+        content.onChange(of: isPresented) { value in
+            guard value else { return }
+            SystemPresenter.pickDocument(types: types, multiple: multiple) { urls in
+                isPresented = false
+                if !urls.isEmpty { onPick(urls) }
+            }
+        }
+    }
+}

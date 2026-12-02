@@ -1190,15 +1190,10 @@ struct ReaderTitleStyleSection: View {
             } onCancel: { showsSavePreset = false }
             .readingPresentationDetents([.medium])
         }
-        .sheet(isPresented: Binding(get: { exportURL != nil }, set: { if !$0 { exportURL = nil } })) {
-            if let exportURL { AppearanceActivityView(items: [exportURL]) }
-        }
-        .sheet(isPresented: $showsImporter) {
-            ReaderTitleDocumentPicker { url in
-                showsImporter = false
-                guard let url else { return }
-                importStyle(from: url)
-            }
+        .systemShare(url: $exportURL)
+        .systemFilePicker(isPresented: $showsImporter, types: ThemeFileCodec.importTypes + [.text]) { urls in
+            guard let url = urls.first else { return }
+            importStyle(from: url)
         }
         .confirmationDialog("恢复官方默认？", isPresented: $confirmsReset, titleVisibility: .visible) {
             Button("恢复官方默认", role: .destructive) {

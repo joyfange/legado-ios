@@ -253,6 +253,7 @@ private struct BookshelfView: View {
     @AppStorage("bookshelfSortMode") private var sortMode = 0
     @AppStorage("bookshelfSortAscending") private var sortAscending = false
     @State private var showsOrnamentManager = false
+    @State private var showsFileManager = false
     @State private var showsShelfSettings = false
     @AppStorage("bookshelfLayout") private var bookshelfLayout = "grid3"
     @AppStorage(BookshelfShelfSettings.sideSwitcherKey) private var sideSwitcher = true
@@ -305,8 +306,9 @@ private struct BookshelfView: View {
 
     private static let sortTitles = ["最近阅读", "最近更新", "书名", "加入顺序"]
 
+    /// 继续阅读：取整个书架里最近读的书，不跟着分组标签和搜索变（以前切「正在读 / 全部」卡片里的书会变，切到空分组卡片直接消失）。
     private var recentBook: Book? {
-        displayedBooks.filter(BookReadingPresentation.hasStarted)
+        library.books.filter(BookReadingPresentation.hasStarted)
             .sorted { $0.durChapterTime > $1.durChapterTime }
             .first
     }
@@ -338,21 +340,9 @@ private struct BookshelfView: View {
                         Color.clear.frame(height: 1)
                     } else if library.books.isEmpty {
                         EmptyBookshelfHero { showsLocalImporter = true }
-                    } else if displayedBooks.isEmpty {
-                        // 当前书架是空的（比如「已读完」还没有书）：书架切换条照样显示，才能切到别的书架。
-                        bookshelfSummary
-                        VStack(spacing: 8) {
-                            Image(systemName: "books.vertical")
-                                .font(AppFontStyle.system(size: 30).themed)
-                                .foregroundStyle(.tertiary)
-                            Text(bookFilter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                 ? "「\(selectedGroup.groupName)」里还没有书" : "没有找到相关书籍")
-                                .font(AppFontStyle.subheadline.themed)
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 60)
                     } else {
+                        // 继续阅读卡片和搜索框/分组条放在同一个位置、不随筛选结果切换分支：
+                        // 以前搜不到书或切到空书架时整块换成另一套视图，卡片消失、内容整体上跳，搜索框还会丢掉焦点收起键盘。
                         if let book = recentBook {
                             VStack(alignment: .leading, spacing: 12) {
                                 Button {
@@ -367,7 +357,19 @@ private struct BookshelfView: View {
                             .padding(.bottom, 20)
                         }
                         bookshelfSummary
-                        if bookshelfLayout == "shelf" {
+                        if displayedBooks.isEmpty {
+                            VStack(spacing: 8) {
+                                Image(systemName: "books.vertical")
+                                    .font(AppFontStyle.system(size: 30).themed)
+                                    .foregroundStyle(.tertiary)
+                                Text(bookFilter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                     ? "「\(selectedGroup.groupName)」里还没有书" : "没有找到相关书籍")
+                                    .font(AppFontStyle.subheadline.themed)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 60)
+                        } else if bookshelfLayout == "shelf" {
                             BookshelfShelfView(books: displayedBooks, groupID: selectedGroup.groupId) {
                                 shelfDestination = $0
                             }
@@ -467,6 +469,7 @@ private struct BookshelfView: View {
         .onChange(of: library.hasLoaded) { loaded in
             if loaded { Task { await migrateLegacyFolders() } }
         }
+        .readingNavigationDestination(isPresented: $showsFileManager) { FileManagementView() }
         .readingNavigationDestination(isPresented: Binding(
             get: { shelfDestination != nil },
             set: { if !$0 { shelfDestination = nil } }
@@ -970,67 +973,38 @@ private struct BookshelfView: View {
         if library.isCheckingUpdates {
             ProgressView().controlSize(.small).frame(width: 44, height: 44)
         } else {
-            Menu {
-                Section {
-                    Picker(selection: Binding(
-                        get: { bookshelfLayout.hasPrefix("grid") ? "grid" : (bookshelfLayout == "shelf" ? "shelf" : "list") },
-                        set: { value in
-                            withAnimation(.easeInOut(duration: 0.22)) {
-                                switch value {
-                                case "grid": bookshelfLayout = "grid\(BookshelfShelfSettings.lastGridCount)"
-                                case "shelf": bookshelfLayout = "shelf"
-                                default: bookshelfLayout = "list"
-                                }
+            // 菜单拆成独立、可比较的小视图：书架数据（进度、角标、拖动状态）变化时不再连带重建菜单，
+            // 展开 / 收起动画不被打断；切换视图等较重的改动等菜单收起后再做，避免收起时一顿。
+            BookshelfMoreMenu(
+                layout: bookshelfLayout.hasPrefix("grid") ? "grid" : (bookshelfLayout == "shelf" ? "shelf" : "list"),
+                sortMode: sortMode,
+                sortAscending: sortAscending,
+                onLayout: { value in
+                    BookshelfMoreMenu.afterDismiss {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            switch value {
+                            case "grid": bookshelfLayout = "grid\(BookshelfShelfSettings.lastGridCount)"
+                            case "shelf": bookshelfLayout = "shelf"
+                            default: bookshelfLayout = "list"
                             }
                         }
-                    )) {
-                        Label("网格", systemImage: "square.grid.2x2").tag("grid")
-                        Label("列表", systemImage: "list.bullet").tag("list")
-                        Label("仿真书架", systemImage: "books.vertical").tag("shelf")
-                    } label: { Label("视图", systemImage: "square.grid.2x2") }
-                    Menu {
-                        Picker("排序方式", selection: $sortMode) {
-                            ForEach(Self.sortTitles.indices, id: \.self) { index in
-                                Text(Self.sortTitles[index]).tag(index)
-                            }
-                        }
-                        Picker("顺序", selection: $sortAscending) {
-                            Text("倒序").tag(false)
-                            Text("正序").tag(true)
-                        }
-                    } label: {
-                        Label("排序：\(Self.sortTitles[min(max(sortMode, 0), 3)])", systemImage: "arrow.up.arrow.down")
                     }
-                }
-                Section {
-                    if bookshelfLayout != "shelf" {
-                        Button { selection.begin() } label: { Label("选择", systemImage: "checkmark.circle") }
-                    }
-                    Button {
-                        Task { await library.checkForUpdates(sources: sources.sources) }
-                    } label: { Label("检查更新", systemImage: "arrow.clockwise") }
-                    Button { showsLocalImporter = true } label: { Label("导入本地书", systemImage: "plus") }
-                }
-                Section {
-                    Button {
-                        newShelfName = ""
-                        withAnimation(.easeOut(duration: 0.2)) { showsNewShelf = true }
-                    } label: { Label("新建书架", systemImage: "plus.rectangle.on.rectangle") }
-                    Button { showsGroupManager = true } label: { Label("管理书架", systemImage: "rectangle.3.group") }
-                    Button { showsShelfSettings = true } label: { Label("书架设置", systemImage: "slider.horizontal.3") }
-                    if bookshelfLayout == "shelf" {
-                        Button { showsOrnamentManager = true } label: { Label("书架摆件", systemImage: "leaf") }
-                    }
-                    NavigationLink {
-                        FileManagementView()
-                    } label: {
-                        Label("文件管理", systemImage: "folder")
-                    }
-                }
-            } label: {
-                ReadingToolbarIcon(systemName: "ellipsis")
-            }
-            .accessibilityLabel("更多")
+                },
+                onSort: { mode in BookshelfMoreMenu.afterDismiss { sortMode = mode } },
+                onOrder: { ascending in BookshelfMoreMenu.afterDismiss { sortAscending = ascending } },
+                onSelect: { BookshelfMoreMenu.afterDismiss { selection.begin() } },
+                onCheckUpdates: { Task { await library.checkForUpdates(sources: sources.sources) } },
+                onImport: { showsLocalImporter = true },
+                onNewShelf: {
+                    newShelfName = ""
+                    withAnimation(.easeOut(duration: 0.2)) { showsNewShelf = true }
+                },
+                onManageShelves: { showsGroupManager = true },
+                onShelfSettings: { showsShelfSettings = true },
+                onOrnaments: { showsOrnamentManager = true },
+                onFiles: { showsFileManager = true }
+            )
+            .equatable()
         }
     }
 
@@ -5641,7 +5615,15 @@ private struct BookshelfShelfView: View {
                 dragMoved = true
             }
             // 还没真正拖动时不显示插入黄线、不认合并目标：原地松手是「长按」。
-            if dragMoved { updateDropTarget(at: location, rows: rows) }
+            // 用被拖着的那件东西的中心来判断位置，而不是手指：手指捏在书的一侧时，
+            // 书看上去已经到了目标位置，手指却还没越过分界线，只好再往前多滑一截（视频里的问题）。
+            if dragMoved {
+                var probe = location
+                if let origin = rows.lazy.flatMap({ $0 }).first(where: { $0.id == id }) {
+                    probe.x = (origin.boardMinX + origin.boardMaxX) / 2 + translation.width
+                }
+                updateDropTarget(at: probe, rows: rows)
+            }
         }
     }
 
@@ -10014,4 +9996,78 @@ enum BookshelfDateFormatters {
         formatter.dateFormat = "yyyy年M月d日"
         return formatter
     }()
+}
+
+
+/// 书架右上角「…」菜单。只比较会改变菜单内容的几个值，书架其它状态变化不重建菜单。
+private struct BookshelfMoreMenu: View, Equatable {
+    let layout: String
+    let sortMode: Int
+    let sortAscending: Bool
+    let onLayout: (String) -> Void
+    let onSort: (Int) -> Void
+    let onOrder: (Bool) -> Void
+    let onSelect: () -> Void
+    let onCheckUpdates: () -> Void
+    let onImport: () -> Void
+    let onNewShelf: () -> Void
+    let onManageShelves: () -> Void
+    let onShelfSettings: () -> Void
+    let onOrnaments: () -> Void
+    let onFiles: () -> Void
+
+    private static let sortTitles = ["最近阅读", "最近更新", "书名", "加入顺序"]
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.layout == rhs.layout && lhs.sortMode == rhs.sortMode && lhs.sortAscending == rhs.sortAscending
+    }
+
+    /// 等菜单收起动画走完再改书架布局。
+    static func afterDismiss(_ work: @escaping () -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
+    }
+
+    var body: some View {
+        Menu {
+            Section {
+                Picker(selection: Binding(get: { layout }, set: { onLayout($0) })) {
+                    Label("网格", systemImage: "square.grid.2x2").tag("grid")
+                    Label("列表", systemImage: "list.bullet").tag("list")
+                    Label("仿真书架", systemImage: "books.vertical").tag("shelf")
+                } label: { Label("视图", systemImage: "square.grid.2x2") }
+                Menu {
+                    Picker("排序方式", selection: Binding(get: { sortMode }, set: { onSort($0) })) {
+                        ForEach(Self.sortTitles.indices, id: \.self) { index in
+                            Text(Self.sortTitles[index]).tag(index)
+                        }
+                    }
+                    Picker("顺序", selection: Binding(get: { sortAscending }, set: { onOrder($0) })) {
+                        Text("倒序").tag(false)
+                        Text("正序").tag(true)
+                    }
+                } label: {
+                    Label("排序：\(Self.sortTitles[min(max(sortMode, 0), 3)])", systemImage: "arrow.up.arrow.down")
+                }
+            }
+            Section {
+                if layout != "shelf" {
+                    Button(action: onSelect) { Label("选择", systemImage: "checkmark.circle") }
+                }
+                Button(action: onCheckUpdates) { Label("检查更新", systemImage: "arrow.clockwise") }
+                Button(action: onImport) { Label("导入本地书", systemImage: "plus") }
+            }
+            Section {
+                Button(action: onNewShelf) { Label("新建书架", systemImage: "plus.rectangle.on.rectangle") }
+                Button(action: onManageShelves) { Label("管理书架", systemImage: "rectangle.3.group") }
+                Button(action: onShelfSettings) { Label("书架设置", systemImage: "slider.horizontal.3") }
+                if layout == "shelf" {
+                    Button(action: onOrnaments) { Label("书架摆件", systemImage: "leaf") }
+                }
+                Button(action: onFiles) { Label("文件管理", systemImage: "folder") }
+            }
+        } label: {
+            ReadingToolbarIcon(systemName: "ellipsis")
+        }
+        .accessibilityLabel("更多")
+    }
 }

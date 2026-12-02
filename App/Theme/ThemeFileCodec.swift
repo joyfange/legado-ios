@@ -142,6 +142,26 @@ enum ThemeFileCodec {
         }
     }
 
+    // MARK: 分享码
+
+    static let shareCodePrefix = "墨卷主题码："
+
+    /// 分享码：一段可以直接发到微信 / QQ 的文字，内容就是加密后的主题文件（base64）。
+    static func shareCode(_ json: Data, kind: Kind) -> String? {
+        guard let sealed = try? seal(json, kind: kind) else { return nil }
+        return shareCodePrefix + sealed.base64EncodedString()
+    }
+
+    /// 从一段文字里取出分享码（前后有别的文字、换行也能认出来）；不是分享码返回 nil。
+    static func data(fromShareCode text: String) -> Data? {
+        guard let range = text.range(of: shareCodePrefix) else { return nil }
+        let body = text[range.upperBound...]
+            .prefix { $0.isLetter || $0.isNumber || $0 == "+" || $0 == "/" || $0 == "=" || $0.isWhitespace }
+            .filter { !$0.isWhitespace }
+        guard let data = Data(base64Encoded: String(body)), isSealed(data) else { return nil }
+        return data
+    }
+
     /// 旧版明文 JSON：按内容判断是哪种文件（判断不出返回 nil，交给各自的导入去试）。
     static func sniff(_ data: Data) -> Kind? {
         guard let object = try? JSONSerialization.jsonObject(with: data.prefix(20_000_000)) else { return nil }
