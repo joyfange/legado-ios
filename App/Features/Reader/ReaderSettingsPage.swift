@@ -379,12 +379,9 @@ private struct ReaderThemeSettingsTab: View {
         .sheet(isPresented: $showsThemeManager) {
             ReaderThemeManagerSheet { reloadBackgroundImages() }
         }
-        Group {
-            tipSection
-            spacingSection
-            titleSection
-            layoutSection
-        }
+        // 以前页眉页脚、间距、章节标题、排版四大块全部铺在这一页，要往下拖很久才能到底。
+        // 现在收成一组入口，每项点进去是单独一页（和阅读页「大小」面板直接打开的是同一页），右边显示当前值。
+        sectionLinks
         Group {
         bubbleSection
         themeFileSection
@@ -874,6 +871,29 @@ private struct ReaderThemeSettingsTab: View {
             }
             ReaderSettingsFootnote(text: "「组件使用自定义字体」开启后，页眉页脚的文字也用阅读正文的字体。")
         }
+    }
+
+    // MARK: 二级页入口
+
+    private var sectionLinks: some View {
+        AppearanceGroup("排版与样式", prominent: true) {
+            sectionLink(.spacing, icon: "arrow.up.and.down.text.horizontal",
+                        value: "行距 \(Int(lineSpacing)) · 段距 \(String(format: "%.1f", paragraphSpacing))")
+            sectionLink(.layout, icon: "text.alignleft",
+                        value: "缩进 \(indentBinding.wrappedValue) 字 · " + (centerText ? "居中" : (fullJustify ? "两端对齐" : "左对齐")))
+            sectionLink(.titleStyle, icon: "textformat.size", value: nil)
+            sectionLink(.headerFooter, icon: "rectangle.topthird.inset.filled",
+                        value: tipLayoutRevision >= 0 && ReaderTipLayoutStore.load().enabled ? "组件布局" : "经典")
+        }
+    }
+
+    private func sectionLink(_ section: ReaderThemeSettingsSection, icon: String, value: String?) -> some View {
+        SwiftUI.NavigationLink {
+            ReaderSettingsPage(focus: section)
+        } label: {
+            AppearanceRowLabel(title: section.title, icon: icon, value: value, chevron: true)
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: 间距

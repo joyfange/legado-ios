@@ -89,6 +89,7 @@ struct LegadoApp: App {
                         ShelfBackgroundRefresh.schedule()
                     case .active:
                         LegadoCrashLog.mark("回到前台")
+                        Task { await importDroppedBooks() }
                         // 回到前台：距上次检查超过 30 分钟就再查一次更新，追更的书能及时出红点。
                         if !sourceLibrary.sources.isEmpty {
                             Task { await bookLibrary.checkForUpdatesIfStale(sources: sourceLibrary.sources) }
@@ -98,18 +99,18 @@ struct LegadoApp: App {
                 }
                 .onOpenURL { url in
                     Task {
-                        if url.isFileURL && url.pathExtension.lowercased() == "epub" {
+                        if url.isFileURL && ["epub", "txt"].contains(url.pathExtension.lowercased()) {
                             let file = LocalBookImportFile(url: url)
                             await bookLibrary.load()
                             await bookLibrary.importPickedLocalFiles([file])
                             sourceLibrary.notice = .init(kind: bookLibrary.errorMessage == nil ? .success : .error,
-                                                         title: bookLibrary.errorMessage == nil ? "EPUB 已加入书架" : "导入失败",
+                                                         title: bookLibrary.errorMessage == nil ? "《\(url.deletingPathExtension().lastPathComponent)》已加入书架" : "导入失败",
                                                          detail: bookLibrary.errorMessage ?? url.lastPathComponent)
                             return
                         }
                         // 主题文件（.mjtheme，或旧版主题 JSON）：直接导入对应的主题，不再被当成书源文件。
                         if url.isFileURL, ThemeFileCodec.recognizes(url) {
-                            sourceLibrary.notice = ThemeOpenRouter.importOpened(url)
+                            ThemeOpenRouter.presentOpened(url) { sourceLibrary.notice = $0 }
                             return
                         }
                         await sourceLibrary.load()
@@ -124,6 +125,47 @@ struct LegadoApp: App {
                     }
                 }
         }
+    }
+}
+
+
+extension LegadoApp {
+    /// 在系统「文件」App 里把 EPUB / TXT 放进「墨卷阅读」文件夹（或从别处「存储到文件 → 墨卷阅读」）后，
+    /// 回到应用自动加入书架。以前这些文件只是躺在文件夹里，书架上一直看不到。
+    @MainActor
+    func importDroppedBooks() async {
+        let fm = FileManager.default
+        guard let documents = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        var candidates: [URL] = []
+        for folder in [documents, documents.appendingPathComponent("Inbox", isDirectory: true)] {
+            guard let items = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey],
+                                                          options: [.skipsHiddenFiles]) else { continue }
+            // 应用自己写的闪退日志、运行轨迹也是 .txt，跳过。
+            let ownLogs: Set<String> = [LegadoCrashLog.crashURL.lastPathComponent, LegadoCrashLog.trailURL.lastPathComponent,
+                                        LegadoCrashLog.previousTrailURL.lastPathComponent, "闪退日志-已读.txt"]
+            candidates += items.filter {
+                !ownLogs.contains($0.lastPathComponent)
+                    && !$0.lastPathComponent.contains("闪退日志") && !$0.lastPathComponent.contains("运行轨迹")
+                    && ["epub", "txt"].contains($0.pathExtension.lowercased())
+                    && (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+            }
+        }
+        guard !candidates.isEmpty else { return }
+        if !bookLibrary.hasLoaded { await bookLibrary.load() }
+        var added: [String] = []
+        for url in candidates {
+            bookLibrary.clearError()
+            await bookLibrary.importPickedLocalFiles([LocalBookImportFile(url: url)])
+            if bookLibrary.errorMessage == nil {
+                added.append(url.deletingPathExtension().lastPathComponent)
+                // 已复制进书库，移走原文件，避免下次再导入一遍。
+                try? fm.removeItem(at: url)
+            }
+        }
+        guard !added.isEmpty else { return }
+        sourceLibrary.notice = .init(kind: .success,
+                                     title: added.count == 1 ? "《\(added[0])》已加入书架" : "已加入 \(added.count) 本书",
+                                     detail: "来自「文件」App 里的墨卷阅读文件夹")
     }
 }
 
@@ -373,16 +415,47 @@ enum ShelfBackgroundRefresh {
 /// 其它种类（标题样式、高亮规则、气泡样式）也直接导入到对应的设置里。
 @MainActor
 enum ThemeOpenRouter {
-    static func importOpened(_ url: URL) -> SourceLibraryModel.Notice {
+    /// 从微信 / 文件 App 打开主题文件：先弹出预览卡片（名字、种类、配色），点「导入并使用」才真正导入。
+    @MainActor
+    static func presentOpened(_ url: URL, report: @escaping (SourceLibraryModel.Notice) -> Void) {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let raw: Data
+        let opened: (kind: ThemeFileCodec.Kind?, json: Data)
         do {
-            let raw = try Data(contentsOf: url)
-            let opened = try ThemeFileCodec.open(raw)
-            switch opened.kind {
+            raw = try Data(contentsOf: url)
+            let value = try ThemeFileCodec.open(raw)
+            opened = (value.kind, value.json)
+        } catch {
+            report(.init(kind: .error, title: "导入失败", detail: error.localizedDescription))
+            return
+        }
+        guard let kind = opened.kind else {
+            report(.init(kind: .error, title: "导入失败", detail: ThemeFileCodec.CodecError.unreadable.localizedDescription))
+            return
+        }
+        let name = url.deletingPathExtension().lastPathComponent
+        let appPreview: AppearanceLiveModel.PendingImport? = kind == .appTheme
+            ? AppearanceLiveModel.shared.makePending(raw: raw) : nil
+        ThemeImportPresenter.present(kind: kind, fileName: name, appPreview: appPreview) {
+            // 先把内容写到临时文件：有的导入接口按文件读取，原文件的访问权限这时已经结束。
+            let temp = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try? FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+            let copy = temp.appendingPathComponent(url.lastPathComponent)
+            try? raw.write(to: copy)
+            defer { try? FileManager.default.removeItem(at: temp) }
+            report(importOpened(copy, raw: raw, json: opened.json, kind: kind))
+        }
+    }
+
+    @MainActor
+    static func importOpened(_ url: URL, raw: Data, json: Data, kind: ThemeFileCodec.Kind) -> SourceLibraryModel.Notice {
+        do {
+            switch kind {
             case .appTheme:
                 let model = AppearanceLiveModel.shared
-                model.importTheme(from: url)
+                model.importTheme(data: raw)
                 let text = model.message ?? "已导入外观主题"
                 model.message = nil
                 let failed = !text.hasPrefix("已导入")
@@ -396,17 +469,93 @@ enum ThemeOpenRouter {
                 ReaderTitleStyleStore.save(config)
                 return .init(kind: .success, title: "章节标题样式已导入", detail: "下次打开书生效")
             case .highlightRules:
-                let count = try ReaderHighlightStore.shared.importRules(opened.json)
+                let count = try ReaderHighlightStore.shared.importRules(json)
                 return .init(kind: count > 0 ? .success : .error, title: "正则高亮规则",
                              detail: count > 0 ? "已导入 \(count) 条规则" : "文件里没有可用的规则")
             case .bubbleStyle:
-                let count = try BubbleStyleStore.shared.importStyles(opened.json)
+                let count = try BubbleStyleStore.shared.importStyles(json)
                 return .init(kind: .success, title: "段评气泡样式已导入", detail: "已导入 \(count) 个样式")
-            case nil:
-                throw ThemeFileCodec.CodecError.unreadable
             }
         } catch {
             return .init(kind: .error, title: "导入失败", detail: error.localizedDescription)
+        }
+    }
+}
+
+/// 用 UIKit 直接弹出半屏预览卡片：不依赖当前在哪个页面、有没有别的弹窗。
+@MainActor
+enum ThemeImportPresenter {
+    static func present(kind: ThemeFileCodec.Kind, fileName: String,
+                        appPreview: AppearanceLiveModel.PendingImport?, onConfirm: @escaping () -> Void) {
+        guard let presenter = SystemPresenter.topController else { return }
+        weak var hostRef: UIViewController?
+        let sheet = ThemeOpenPreviewSheet(kind: kind, fileName: fileName, appPreview: appPreview) {
+            hostRef?.dismiss(animated: true) { onConfirm() }
+        } onCancel: {
+            hostRef?.dismiss(animated: true)
+        }
+        let host = UIHostingController(rootView: sheet)
+        hostRef = host
+        host.modalPresentationStyle = .pageSheet
+        if let controller = host.sheetPresentationController {
+            controller.detents = [.medium()]
+            controller.prefersGrabberVisible = true
+            controller.preferredCornerRadius = 24
+        }
+        presenter.present(host, animated: true)
+    }
+}
+
+/// 打开主题文件时的预览：外观主题显示浅色 / 深色配色；其它种类显示种类和文件名。
+struct ThemeOpenPreviewSheet: View {
+    let kind: ThemeFileCodec.Kind
+    let fileName: String
+    let appPreview: AppearanceLiveModel.PendingImport?
+    let onConfirm: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        if let appPreview {
+            ThemeImportPreviewSheet(pending: appPreview, onConfirm: onConfirm, onCancel: onCancel)
+        } else {
+            VStack(spacing: 18) {
+                Text("导入\(kind.title)").font(.headline).padding(.top, 22)
+                Image(systemName: icon)
+                    .font(.system(size: 40, weight: .light))
+                    .foregroundStyle(.tint)
+                    .frame(width: 84, height: 84)
+                    .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                VStack(spacing: 4) {
+                    Text(fileName).font(.title3.weight(.semibold)).lineLimit(2).multilineTextAlignment(.center)
+                    Text("导入后可在「\(kind.location)」里查看和修改").font(.footnote).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(.horizontal, 24)
+                HStack(spacing: 12) {
+                    Button(action: onCancel) {
+                        Text("取消").frame(maxWidth: .infinity).frame(height: 46)
+                            .background(Color.secondary.opacity(0.12), in: Capsule())
+                    }
+                    Button(action: onConfirm) {
+                        Text("导入并使用").fontWeight(.semibold).foregroundStyle(.white)
+                            .frame(maxWidth: .infinity).frame(height: 46)
+                            .background(Color.accentColor, in: Capsule())
+                    }
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 24)
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private var icon: String {
+        switch kind {
+        case .appTheme: "paintpalette"
+        case .readerTheme: "book"
+        case .titleStyle: "textformat"
+        case .highlightRules: "highlighter"
+        case .bubbleStyle: "text.bubble"
         }
     }
 }

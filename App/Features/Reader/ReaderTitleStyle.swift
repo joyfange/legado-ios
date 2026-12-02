@@ -1244,12 +1244,14 @@ struct ReaderTitleStyleSection: View {
                         Text(preset.name).foregroundStyle(palette.primary)
                         Spacer()
                         if config.presetID == preset.id {
-                            Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold)).foregroundStyle(Color.orange)
+                            Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold)).foregroundStyle(palette.accent)
                         }
                     }
+                    // 和其它设置行一样放在主题卡片（玻璃 / 透明 / 系统）上，以前是裸露的一行行文字。
                     .padding(.horizontal, 16)
-                    .frame(minHeight: 48)
-                    .contentShape(Rectangle())
+                    .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                    .background { ThemeCardSurface(radius: 14) }
+                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("reader.titleStyle.preset.\(preset.id)")
@@ -1295,8 +1297,8 @@ struct ReaderTitleStyleSection: View {
                     .fill(Color(uiColor: dark ? backgroundDark : backgroundLight)))
                 .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(palette.secondary.opacity(0.15), lineWidth: 0.75))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .padding(12)
+                .background { ThemeCardSurface(radius: 14) }
                 .allowsHitTesting(false)
             ReaderSettingsFootnote(text: "切换浅色 / 深色查看和微调对应模板。")
         }
@@ -1424,8 +1426,9 @@ struct ReaderTitlePresetNameSheet: View {
     var body: some View {
         ReadingNavigationStack {
             Form {
-                TextField("预设名称", text: $name)
+                TextField("预设名称", text: $name).themedFormRows()
             }
+            .themedFormPage()
             .navigationTitle("存为我的预设")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1465,18 +1468,21 @@ struct ReaderTitleRegexEditor: View {
                         .frame(minHeight: 100)
                         .disableAutocorrection(true)
                         .textInputAutocapitalization(.never)
+                        .readingScrollContentBackgroundHidden()
+                        .themedFormRows()
                 } header: { Text("正则") } footer: {
                     Text(isValid ? "第一个括号是章节数，第二个括号是章节名。" : "正则写法有误。")
                 }
                 Section("试一试") {
-                    TextField("示例标题", text: $sample)
-                    LabeledRow(title: "章节数", value: result.number.isEmpty ? "（无）" : result.number)
-                    LabeledRow(title: "章节名", value: result.name)
+                    TextField("示例标题", text: $sample).themedFormRows()
+                    LabeledRow(title: "章节数", value: result.number.isEmpty ? "（无）" : result.number).themedFormRows()
+                    LabeledRow(title: "章节名", value: result.name).themedFormRows()
                 }
                 Section {
-                    Button("恢复默认正则") { regex = ReaderTitleStyleConfig.defaultRegex }
+                    Button("恢复默认正则") { regex = ReaderTitleStyleConfig.defaultRegex }.themedFormRows()
                 }
             }
+            .themedFormPage()
             .navigationTitle("章节数提取正则")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

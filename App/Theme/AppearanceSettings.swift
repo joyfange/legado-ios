@@ -131,9 +131,9 @@ final class AppearanceLiveModel: ObservableObject {
         let dark: AppThemeSwatches
         let imageCount: Int
     }
-    @Published var pendingImport: PendingImport?
 
-    func previewImport(data raw: Data) {
+    /// 只解析、不导入，给预览卡片用；解析失败时写 message 并返回 nil。
+    func makePending(raw: Data) -> PendingImport? {
         do {
             let data = try ThemeFileCodec.open(raw, expecting: .appTheme)
             var theme: AppTheme
@@ -146,20 +146,24 @@ final class AppearanceLiveModel: ObservableObject {
             }
             if let custom = theme.customization { ThemeColorPreset.apply(custom, to: &theme) }
             let name = Self.displayName(of: theme).trimmingCharacters(in: .whitespacesAndNewlines)
-            pendingImport = PendingImport(raw: raw, name: name.isEmpty ? "导入的主题" : name,
-                                          light: theme.light, dark: theme.dark, imageCount: images)
+            return PendingImport(raw: raw, name: name.isEmpty ? "导入的主题" : name,
+                                 light: theme.light, dark: theme.dark, imageCount: images)
         } catch let error as ThemeFileCodec.CodecError {
             message = error.localizedDescription
         } catch {
             message = "无法导入这个主题文件。"
         }
+        return nil
     }
 
-    func confirmPendingImport() {
-        guard let pending = pendingImport else { return }
-        pendingImport = nil
-        importTheme(data: pending.raw)
+    /// 在设置页里导入：弹出同一张预览卡片（UIKit 直接弹，和从微信打开时一样）。
+    func previewImport(data raw: Data) {
+        guard let pending = makePending(raw: raw) else { return }
+        ThemeImportPresenter.present(kind: .appTheme, fileName: pending.name, appPreview: pending) { [weak self] in
+            self?.importTheme(data: raw)
+        }
     }
+
 
     func importTheme(data raw: Data) {
         do {
@@ -357,14 +361,6 @@ struct AppearanceSettingsView: View {
             Button("取消", role: .cancel) {}
         }
         .systemShare(url: $exportURL)
-        .sheet(item: $model.pendingImport) { pending in
-            ThemeImportPreviewSheet(pending: pending) {
-                model.confirmPendingImport()
-            } onCancel: {
-                model.pendingImport = nil
-            }
-            .readingPresentationDetents([.medium])
-        }
     }
 
     private var backgroundTitle: String {
@@ -878,7 +874,8 @@ struct AppearanceThemeSwitchPage: View {
     private func tile(_ preset: ThemeColorPreset) -> some View {
         let selected = selectedID == preset.id
         let button = Button { select(preset.id) } label: {
-            ThemeColorPresetTile(preset: preset, selected: selected, linked: settings.bindReaderTheme && selected)
+            // 编辑深色主题时色块显示每套配色的深色效果（以前不管选哪边都显示亮色色块，看起来像没切换）。
+            ThemeColorPresetTile(preset: preset, selected: selected, linked: settings.bindReaderTheme && selected, dark: slotIsDark)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(preset.name)
@@ -946,11 +943,12 @@ struct ThemeColorPresetTile: View {
     let preset: ThemeColorPreset
     let selected: Bool
     var linked = false
+    var dark = false
 
     var body: some View {
         VStack(spacing: 6) {
             ZStack(alignment: .topTrailing) {
-                ThemeColorPresetPreview(preset: preset)
+                ThemeColorPresetPreview(preset: preset, dark: dark)
                     .overlay {
                         if selected {
                             RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -980,18 +978,27 @@ struct ThemeColorPresetTile: View {
 /// 色块里的迷你预览。
 struct ThemeColorPresetPreview: View {
     let preset: ThemeColorPreset
+    var dark = false
 
     var body: some View {
         RoundedRectangle(cornerRadius: 9, style: .continuous)
-            .fill(LinearGradient(colors: [AppThemeColor.color(preset.tileStart), AppThemeColor.color(preset.tileEnd)],
+            .fill(LinearGradient(colors: dark
+                                 ? [AppThemeColor.color(preset.darkBackground), AppThemeColor.color(preset.darkBackgroundEnd)]
+                                 : [AppThemeColor.color(preset.tileStart), AppThemeColor.color(preset.tileEnd)],
                                  startPoint: .topLeading, endPoint: .bottomTrailing))
+            .overlay {
+                if dark {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+                }
+            }
             .overlay(alignment: .leading) {
                 HStack(spacing: 6) {
-                    Circle().fill(AppThemeColor.color(preset.accent)).frame(width: 10, height: 10)
+                    Circle().fill(AppThemeColor.color(dark ? preset.darkAccent : preset.accent)).frame(width: 10, height: 10)
                     VStack(alignment: .leading, spacing: 2.6) {
-                        Capsule().fill(Color(white: 0.07)).frame(width: 29, height: 2.6)
-                        Capsule().fill(Color(white: 0.33)).frame(width: 22, height: 2.6)
-                        Capsule().fill(Color(white: 0.55)).frame(width: 14, height: 2.6)
+                        Capsule().fill(Color(white: dark ? 0.95 : 0.07)).frame(width: 29, height: 2.6)
+                        Capsule().fill(Color(white: dark ? 0.7 : 0.33)).frame(width: 22, height: 2.6)
+                        Capsule().fill(Color(white: dark ? 0.5 : 0.55)).frame(width: 14, height: 2.6)
                     }
                 }
                 .padding(.leading, 7)
@@ -1731,8 +1738,7 @@ struct ThemeImportPreviewSheet: View {
 
     var body: some View {
         VStack(spacing: 18) {
-            Capsule().fill(Color.secondary.opacity(0.3)).frame(width: 36, height: 5).padding(.top, 8)
-            Text("导入主题").font(.headline)
+            Text("导入外观主题").font(.headline).padding(.top, 22)
             HStack(spacing: 14) {
                 swatch(pending.light, title: "浅色")
                 swatch(pending.dark, title: "深色")

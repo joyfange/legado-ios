@@ -170,6 +170,7 @@ final class BookLibraryModel: ObservableObject {
                 await persistGroups([.init(groupId: BookGroup.idAll, groupName: "全部", order: 0)])
             }
             await seedSmartShelves()
+            await relocateLocalBooks()
             await refreshDownloaded()
             for book in books where book.origin == "local" && book.coverUrl?.isEmpty != false {
                 guard !Task.isCancelled, let url = URL(string: book.bookUrl),
@@ -617,10 +618,54 @@ final class BookLibraryModel: ObservableObject {
         errorMessage = failures.isEmpty ? nil : failures.joined(separator: "\n")
     }
 
+    /// 本地书记录的是文件的绝对路径。iOS 每次安装或更新应用，应用沙盒的路径（中间那段 UUID）都可能变，
+    /// 书架上的书就会显示「本地书文件已丢失」，文件其实还在 LocalBooks 目录里。
+    /// 打开书架时按文件名在当前目录里重新找到它，改写路径，阅读进度和书签都保留。
+    func relocateLocalBooks() async {
+        let directory = localDirectory.standardizedFileURL
+        var updated = books
+        var moved: [(old: String, new: String)] = []
+        for index in updated.indices where updated[index].origin == "local" {
+            guard let url = URL(string: updated[index].bookUrl), url.isFileURL,
+                  !FileManager.default.fileExists(atPath: url.path) else { continue }
+            let candidate = directory.appendingPathComponent(url.lastPathComponent)
+            guard FileManager.default.fileExists(atPath: candidate.path),
+                  !updated.contains(where: { $0.bookUrl == candidate.absoluteString }) else { continue }
+            moved.append((updated[index].bookUrl, candidate.absoluteString))
+            updated[index].bookUrl = candidate.absoluteString
+        }
+        guard !moved.isEmpty, await persist(updated) else { return }
+        for (old, new) in moved {
+            if let progress = pendingProgress.removeValue(forKey: old) { pendingProgress[new] = progress }
+            try? await chapterRepository.remove(bookURL: old)
+        }
+        persistPendingProgress()
+    }
+
     func addLocalFile(at url: URL) async throws {
         guard !books.contains(where: { $0.bookUrl == url.absoluteString }) else { return }
         let report = try await Task.detached { [localService] in try localService.openFile(at: url) }.value
         guard !books.contains(where: { $0.bookUrl == url.absoluteString }) else { return }
+        // 书架上已经有这本书、只是文件丢了：重新导入后接回原来那条记录，进度不丢，也不会多出一本同名书。
+        if let index = books.firstIndex(where: { book in
+            guard book.origin == "local", book.name == report.book.name, book.author == report.book.author,
+                  let old = URL(string: book.bookUrl), old.isFileURL else { return false }
+            return !FileManager.default.fileExists(atPath: old.path)
+        }) {
+            var updated = books
+            let old = updated[index].bookUrl
+            updated[index].bookUrl = report.book.bookUrl
+            updated[index].originName = report.book.originName
+            if updated[index].coverUrl?.isEmpty != false { updated[index].coverUrl = report.book.coverUrl }
+            updated[index].totalChapterNum = report.book.totalChapterNum
+            guard await persist(updated) else { throw LocalFileError.saveFailed(errorMessage ?? "无法写入数据库") }
+            if let progress = pendingProgress.removeValue(forKey: old) {
+                pendingProgress[report.book.bookUrl] = progress
+                persistPendingProgress()
+            }
+            try? await chapterRepository.remove(bookURL: old)
+            return
+        }
         guard await persist(books + [report.book]) else {
             throw LocalFileError.saveFailed(errorMessage ?? "无法写入数据库")
         }

@@ -755,9 +755,14 @@ struct ReaderTitleTemplateEditor: View {
                     .font(.system(size: 13, design: .monospaced))
                     .disableAutocorrection(true)
                     .textInputAutocapitalization(.never)
-                    .padding(.horizontal, 10)
+                    .readingScrollContentBackgroundHidden()
+                    .padding(8)
+                    .background { ThemeCardSurface(radius: 14) }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
             }
             .padding(.top, 8)
+            .background { AppThemeCanvas().ignoresSafeArea() }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

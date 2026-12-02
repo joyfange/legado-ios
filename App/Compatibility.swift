@@ -710,3 +710,15 @@ private struct SystemFilePickerModifier: ViewModifier {
         }
     }
 }
+
+extension View {
+    /// 系统 Form / List 换成和设置页一致的主题外观：页面底用主题画布，每一行放在主题卡片（玻璃 / 透明 / 系统）上。
+    func themedFormPage() -> some View {
+        readingScrollContentBackgroundHidden()
+            .background { AppThemeCanvas().ignoresSafeArea() }
+    }
+
+    func themedFormRows() -> some View {
+        listRowBackground(ThemeCardSurface(radius: 0))
+    }
+}

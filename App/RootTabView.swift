@@ -1795,6 +1795,7 @@ private struct EmptyBookshelfHero: View {
 struct BookshelfReadView: View {
     let book: Book
     let source: BookSource?
+    @Environment(\.dismiss) private var dismiss
     @StateObject private var model = BookshelfReadViewModel()
     /// 目录读好就直接创建阅读页，和推入动画一起滑进来（参考应用），不再先显示一页空白背景。
     private var showsReader: Bool { !model.chapters.isEmpty && model.resolvedBook != nil }
@@ -1817,7 +1818,26 @@ struct BookshelfReadView: View {
                 // 不做淡入：正文直接出现，避免「背景空白 → 淡出正文」的停顿感。
                 .transition(.identity)
             } else if let errorMessage = model.errorMessage {
+                // 出错页带返回按钮，并恢复右滑返回（阅读页隐藏了导航栏，以前只能杀掉应用）。
                 ReadingUnavailableView("无法打开书籍", systemImage: "book.closed", description: Text(errorMessage))
+                    .overlay(alignment: .topLeading) {
+                        Button { dismiss() } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 17, weight: .semibold))
+                                .frame(width: 44, height: 44)
+                                .background { ThemeSurface(shape: Circle()) }
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.leading, 16)
+                        .padding(.top, 8)
+                        .accessibilityLabel("返回")
+                    }
+                    .background(ReaderInteractivePopEnabler().frame(width: 0, height: 0))
+                    .contentShape(Rectangle())
+                    // 从「继续阅读」打开时是全屏页，没有系统返回手势：右滑或下滑都能退出。
+                    .gesture(DragGesture(minimumDistance: 24).onEnded { value in
+                        if value.translation.width > 80 || value.translation.height > 120 { dismiss() }
+                    })
                     .transition(.opacity)
             } else {
                 ReaderOpeningPlaceholder(book: book)
@@ -5724,6 +5744,7 @@ private struct BookshelfShelfView: View {
         let perchedIDs = Set(perched.values.flatMap { $0.map { "o:" + $0.0.id } })
         let target = dropTargetID
         let insertion = insertionIndex
+        var newOrder: [String]?
 
         if let target {
             if draggingID.hasPrefix("b:") {
@@ -5781,10 +5802,13 @@ private struct BookshelfShelfView: View {
             }
             // 保留文件夹里那些书原来的位置记录，书拿出文件夹时回到原处附近。
             let ids = sequence + order.filter { !sequence.contains($0) }
-            order = ids
+            newOrder = ids
             BookshelfShelfOrder.save(ids)
         }
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+        // 新顺序和「拖动偏移归零」放在同一个动画里：以前顺序是瞬间换好的，书的底座先跳到新位置、
+        // 身上还带着整段拖动偏移，看上去先往拖动方向多冲一截再弹回来。现在从手指处直接落到新位置。
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+            if let newOrder { order = newOrder }
             self.draggingID = nil
             dragTranslation = .zero
             insertionIndex = nil
