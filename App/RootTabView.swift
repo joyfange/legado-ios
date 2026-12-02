@@ -10018,7 +10018,7 @@ private struct BookshelfMoreMenu: View, Equatable {
 
     private static let sortTitles = ["最近阅读", "最近更新", "书名", "加入顺序"]
 
-    static func == (lhs: Self, rhs: Self) -> Bool {
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.layout == rhs.layout && lhs.sortMode == rhs.sortMode && lhs.sortAscending == rhs.sortAscending
     }
 
