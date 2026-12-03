@@ -712,8 +712,9 @@ enum SceneURLHook {
         let method = class_getInstanceMethod(cls, selector)
         let original = method.map { unsafeBitCast(method_getImplementation($0), to: Original.self) }
         let block: @convention(block) (AnyObject, UIScene, NSSet) -> Void = { target, scene, contexts in
+            nonisolated(unsafe) let received = contexts
             MainActor.assumeIsolated {
-                let urls = contexts.compactMap { ($0 as? UIOpenURLContext)?.url }
+                let urls = received.compactMap { ($0 as? UIOpenURLContext)?.url }
                 LegadoCrashLog.mark("系统送来文件 \(urls.map(\.lastPathComponent).joined(separator: ","))")
                 OpenedURLInbox.post(urls)
             }
@@ -733,8 +734,9 @@ enum SceneURLHook {
         typealias Original = @convention(c) (AnyObject, Selector, UIScene, UISceneSession, UIScene.ConnectionOptions) -> Void
         let original = unsafeBitCast(method_getImplementation(method), to: Original.self)
         let block: @convention(block) (AnyObject, UIScene, UISceneSession, UIScene.ConnectionOptions) -> Void = { target, scene, session, options in
+            nonisolated(unsafe) let received = options
             MainActor.assumeIsolated {
-                let urls = options.urlContexts.map(\.url)
+                let urls = received.urlContexts.map(\.url)
                 LegadoCrashLog.mark("场景连接（系统） 文件数=\(urls.count) \(urls.map(\.lastPathComponent).joined(separator: ","))")
                 if !urls.isEmpty {
                     // 界面还没准备好：稍后由界面的 .task 取走。
