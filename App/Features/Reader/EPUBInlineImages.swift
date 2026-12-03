@@ -6,7 +6,7 @@ import UIKit
 enum EPUBInlineImages {
     // MARK: 解码（带缓存，排版时同步取）
 
-    private static let cache: NSCache<NSString, UIImage> = {
+    nonisolated(unsafe) private static let cache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
         cache.countLimit = 24
         return cache
