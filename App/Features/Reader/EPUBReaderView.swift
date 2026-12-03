@@ -191,7 +191,7 @@ final class EPUBReaderModel: ObservableObject, EPUBNavigatorDelegate {
             el = el.parentElement;
           }
           var all = document.querySelectorAll('img, svg image');
-          var text = (document.body && document.body.innerText || '').replace(/\s+/g, '');
+          var text = (document.body && document.body.innerText || '').replace(/\\s+/g, '');
           if (all.length === 1 && text.length < 60) return href(all[0]) || all[0].src;
           return null;
         })(\(Int(local.x)), \(Int(local.y)))
