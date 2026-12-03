@@ -387,7 +387,7 @@ final class ReaderViewModel: ObservableObject {
             fromCache = false
             do {
                 report = try await Task.detached { [localService, book, chapter] in
-                    try localService.loadContent(book: book, chapter: chapter)
+                    try EPUBInlineContent.content(service: localService, book: book, chapter: chapter)
                 }.value
             } catch {
                 report = .init(diagnostics: [
@@ -571,7 +571,7 @@ final class ReaderViewModel: ObservableObject {
         } else {
             do {
                 report = try await Task.detached { [localService, book, chapter] in
-                    try localService.loadContent(book: book, chapter: chapter)
+                    try EPUBInlineContent.content(service: localService, book: book, chapter: chapter)
                 }.value
             } catch {
                 return (chapter.title, "", error.localizedDescription)
@@ -615,7 +615,7 @@ final class ReaderViewModel: ObservableObject {
         } else {
             do {
                 report = try await Task.detached { [localService, book, chapter] in
-                    try localService.loadContent(book: book, chapter: chapter)
+                    try EPUBInlineContent.content(service: localService, book: book, chapter: chapter)
                 }.value
             } catch {
                 return nil

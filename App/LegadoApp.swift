@@ -97,37 +97,103 @@ struct LegadoApp: App {
                     default: break
                     }
                 }
-                .onOpenURL { url in
-                    Task {
-                        if url.isFileURL && ["epub", "txt"].contains(url.pathExtension.lowercased()) {
-                            let file = LocalBookImportFile(url: url)
-                            await bookLibrary.load()
-                            await bookLibrary.importPickedLocalFiles([file])
-                            sourceLibrary.notice = .init(kind: bookLibrary.errorMessage == nil ? .success : .error,
-                                                         title: bookLibrary.errorMessage == nil ? "《\(url.deletingPathExtension().lastPathComponent)》已加入书架" : "导入失败",
-                                                         detail: bookLibrary.errorMessage ?? url.lastPathComponent)
-                            return
-                        }
-                        // 主题文件（.mjtheme，或旧版主题 JSON）：直接导入对应的主题，不再被当成书源文件。
-                        if url.isFileURL, ThemeFileCodec.recognizes(url) {
-                            ThemeOpenRouter.presentOpened(url) { sourceLibrary.notice = $0 }
-                            return
-                        }
-                        await sourceLibrary.load()
-                        if url.scheme?.lowercased() == "legado", url.path.lowercased() == "/replacerule" {
-                            await replaceRuleLibrary.load()
-                            await replaceRuleLibrary.importText(url.absoluteString)
-                            if let notice = replaceRuleLibrary.notice {
-                                sourceLibrary.notice = .init(kind: notice.kind == .error ? .error : .success, title: notice.title, detail: notice.detail)
-                                replaceRuleLibrary.notice = nil
-                            }
-                        } else { await sourceLibrary.handleDeepLink(url) }
-                    }
+                // 打开文件 / 链接有两条路：SwiftUI 的 onOpenURL，以及场景代理（从微信、Telegram 的分享面板
+                // 「用其他应用打开」时，有时只走场景代理，onOpenURL 不触发——之前选了本应用却导入不进来）。
+                // 两条都交给 handleOpened，按地址去重，同一个文件只导入一次。
+                .onOpenURL { url in Task { await handleOpened(url) } }
+                .onReceive(NotificationCenter.default.publisher(for: OpenedURLInbox.notification)) { _ in
+                    Task { for url in OpenedURLInbox.drain() { await handleOpened(url) } }
+                }
+                .task {
+                    for url in OpenedURLInbox.drain() { await handleOpened(url) }
                 }
         }
     }
 }
 
+
+extension LegadoApp {
+    @MainActor
+    func handleOpened(_ url: URL) async {
+        guard OpenedURLInbox.claim(url) else { return }
+        if url.isFileURL && ["epub", "txt"].contains(url.pathExtension.lowercased()) {
+            if !bookLibrary.hasLoaded { await bookLibrary.load() }
+            bookLibrary.clearError()
+            await bookLibrary.importPickedLocalFiles([LocalBookImportFile(url: url)])
+            let failed = bookLibrary.errorMessage != nil
+            sourceLibrary.notice = .init(kind: failed ? .error : .success,
+                                         title: failed ? "导入失败" : "《\(url.deletingPathExtension().lastPathComponent)》已加入书架",
+                                         detail: bookLibrary.errorMessage ?? "可以在书架里打开阅读")
+            // 系统放进本应用 Documents/Inbox 的副本已经复制进书库，删掉，避免「文件」里堆积、下次又导入一遍。
+            if !failed, let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
+               url.standardizedFileURL.path.hasPrefix(documents.standardizedFileURL.path) {
+                try? FileManager.default.removeItem(at: url)
+            }
+            return
+        }
+        // 主题文件（.mjtheme，或旧版主题 JSON）：先预览再导入。
+        if url.isFileURL, ThemeFileCodec.recognizes(url) {
+            ThemeOpenRouter.presentOpened(url) { sourceLibrary.notice = $0 }
+            return
+        }
+        await sourceLibrary.load()
+        if url.scheme?.lowercased() == "legado", url.path.lowercased() == "/replacerule" {
+            await replaceRuleLibrary.load()
+            await replaceRuleLibrary.importText(url.absoluteString)
+            if let notice = replaceRuleLibrary.notice {
+                sourceLibrary.notice = .init(kind: notice.kind == .error ? .error : .success, title: notice.title, detail: notice.detail)
+                replaceRuleLibrary.notice = nil
+            }
+        } else { await sourceLibrary.handleDeepLink(url) }
+    }
+}
+
+/// 场景代理收到的地址先放在这里，界面准备好后取走；同一地址几秒内只处理一次。
+@MainActor
+enum OpenedURLInbox {
+    static let notification = Notification.Name("legado.openedURL")
+    private static var pending: [URL] = []
+    private static var recent: [String: Date] = [:]
+    /// 正在导入的文件：「回到前台自动导入」看到它就跳过，避免两边同时导入同一个文件。
+    static var inFlight: Set<String> = []
+
+    static func post(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        pending += urls
+        NotificationCenter.default.post(name: notification, object: nil)
+    }
+
+    static func drain() -> [URL] {
+        defer { pending = [] }
+        return pending
+    }
+
+    static func claim(_ url: URL) -> Bool {
+        let key = url.standardizedFileURL.absoluteString
+        let now = Date()
+        recent = recent.filter { now.timeIntervalSince($0.value) < 10 }
+        guard recent[key] == nil else { return false }
+        recent[key] = now
+        inFlight.insert(url.standardizedFileURL.path)
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            inFlight.remove(url.standardizedFileURL.path)
+        }
+        return true
+    }
+}
+
+final class LegadoSceneDelegate: NSObject, UIWindowSceneDelegate {
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        let urls = connectionOptions.urlContexts.map(\.url)
+        Task { @MainActor in OpenedURLInbox.post(urls) }
+    }
+
+    func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+        let urls = URLContexts.map(\.url)
+        Task { @MainActor in OpenedURLInbox.post(urls) }
+    }
+}
 
 extension LegadoApp {
     /// 在系统「文件」App 里把 EPUB / TXT 放进「墨卷阅读」文件夹（或从别处「存储到文件 → 墨卷阅读」）后，
@@ -150,10 +216,18 @@ extension LegadoApp {
                     && (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
             }
         }
+        candidates = candidates.filter { !OpenedURLInbox.inFlight.contains($0.standardizedFileURL.path) }
+        guard !candidates.isEmpty else { return }
+        // 稍等一下：从别的应用打开文件时 onOpenURL 往往紧跟着回到前台到来，让它先认领。
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        candidates = candidates.filter {
+            !OpenedURLInbox.inFlight.contains($0.standardizedFileURL.path) && FileManager.default.fileExists(atPath: $0.path)
+        }
         guard !candidates.isEmpty else { return }
         if !bookLibrary.hasLoaded { await bookLibrary.load() }
         var added: [String] = []
         for url in candidates {
+            guard OpenedURLInbox.claim(url) else { continue }
             bookLibrary.clearError()
             await bookLibrary.importPickedLocalFiles([LocalBookImportFile(url: url)])
             if bookLibrary.errorMessage == nil {
@@ -177,6 +251,13 @@ final class LegadoAppDelegate: NSObject, UIApplicationDelegate {
             UserDefaults.standard.set("1", forKey: "screenOrientation")
         }
         return true
+    }
+
+    func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession,
+                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let configuration = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        configuration.delegateClass = LegadoSceneDelegate.self
+        return configuration
     }
 
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {

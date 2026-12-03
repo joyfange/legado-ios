@@ -24,6 +24,10 @@ struct ReaderView: View {
     @State private var showsTableOfContents = false
     @State private var showsBookmarks = false
     @State private var illustrationChapter: BookChapter?
+    /// 正文里轻点的 EPUB 图片：全屏查看。
+    @State private var previewImage: ReaderPreviewImage?
+    /// 打开 EPUB 时用原书排版（CSS、图片版式全保留）还是和书源的书一样的统一阅读界面。
+    @AppStorage("epubOriginalLayout") private var epubOriginalLayout = false
     @State private var showsAutoReadControls = false
     @State private var showsStyleControls = false
     @State private var isAutoReading = false
@@ -246,7 +250,7 @@ struct ReaderView: View {
 
 
     var body: some View {
-        if usesEPUBLayout, book.origin == "local", URL(string: book.bookUrl)?.pathExtension.lowercased() == "epub" {
+        if usesEPUBLayout, epubOriginalLayout, isLocalEPUB {
             EPUBReaderView(book: book, chapters: model.chapters, initialIndex: model.currentIndex)
         } else {
             textReaderBody
@@ -426,6 +430,7 @@ struct ReaderView: View {
         }
         .sheet(isPresented: $showsTableOfContents) { tableOfContents.readerPanelAppearance(followsPanelTheme).readerGlassSheet(!followsPanelTheme) }
         .sheet(isPresented: $showsBookmarks) { bookmarksSheet.readerPanelAppearance(followsPanelTheme).readerGlassSheet(!followsPanelTheme) }
+        .fullScreenCover(item: $previewImage) { item in ReaderImagePreview(url: item.url) }
         .sheet(item: $reviewPage) { page in
             ReaderReviewSheet(page: page)
         }
@@ -1163,7 +1168,7 @@ struct ReaderView: View {
             || showsReaderMenu
             || showsTableOfContents
             || showsBookmarks
-            || illustrationChapter != nil
+            || illustrationChapter != nil || previewImage != nil
             || showsAutoReadControls
             || showsStyleControls
             || showsContentSearch
@@ -2428,6 +2433,18 @@ struct ReaderView: View {
                 ReaderSettingsFootnote(text: "本地 TXT / EPUB 直接读取原文件。本章编辑与网络刷新仅对网络书籍开放。")
             }
         }
+        if isLocalEPUB {
+            AppearanceGroup("EPUB", prominent: true) {
+                AppearanceToggleRow(title: "使用原书排版", isOn: Binding(
+                    get: { epubOriginalLayout },
+                    set: { on in
+                        closeSettingsPanels()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { epubOriginalLayout = on }
+                    }
+                ))
+                ReaderSettingsFootnote(text: "开启后按书里自带的版式、字体和图片位置显示（适合图文书、排版讲究的书）；关闭时和书源的书一样，用你的字体、主题、翻页方式和工具栏。")
+            }
+        }
         AppearanceGroup("操作", prominent: true) {
             Button {
                 closeSettingsPanels()
@@ -2501,6 +2518,10 @@ struct ReaderView: View {
 
     /// 段评气泡 / 插图点击：网址直接半屏打开；书源回调先在后台执行拿到网址。
     private func openReviewLink(_ url: URL) {
+        if url.isFileURL {
+            previewImage = ReaderPreviewImage(url: url)
+            return
+        }
         // 气泡设置 › 交互 › 触感反馈。
         if BubblePreferences.hapticsEnabled { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
         guard let script = ReaderInlineMarkup.script(from: url) else {
@@ -4058,4 +4079,9 @@ struct ReaderDelayedAppear<Content: View>: View {
                 withAnimation(.easeIn(duration: 0.2)) { visible = true }
             }
     }
+}
+
+struct ReaderPreviewImage: Identifiable {
+    let url: URL
+    var id: String { url.absoluteString }
 }

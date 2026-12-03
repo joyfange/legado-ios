@@ -200,7 +200,8 @@ struct EPUBReaderView: View {
     @State private var saveTask: Task<Void, Never>?
     @AppStorage("epubFontScale") private var fontScale = 1.0
     @AppStorage("epubScroll") private var scroll = false
-    @AppStorage("epubPublisherStyles") private var publisherStyles = false
+    @AppStorage("epubPublisherStyles") private var publisherStyles = true
+    @AppStorage("epubOriginalLayout") private var epubOriginalLayout = false
     @AppStorage("epubTheme2") private var theme = "reader"
     @AppStorage("epubLineHeight") private var lineHeight = 1.6
     @AppStorage("epubMargins") private var pageMargins = 1.0
@@ -252,7 +253,7 @@ struct EPUBReaderView: View {
             value.textColor = ReadiumNavigator.Color(hex: readerStyle.foreground.readerHex)
         }
         if !publisherStyles {
-            // 不用原书排版时才能改行距、页边距、对齐（Readium 的规则）。
+            // 不保留书里的 CSS 时才能改行距、页边距、对齐（Readium 的规则）。
             value.lineHeight = lineHeight
             value.pageMargins = pageMargins
             value.textAlign = justify ? .justify : .start
@@ -448,11 +449,23 @@ struct EPUBReaderView: View {
                     }
                     Toggle("上下滚动阅读", isOn: $scroll)
                 } footer: { Text("「跟随阅读主题」使用阅读设置里选的配色，和文字阅读一致。") }
+                Section {
+                    Toggle("使用原书排版", isOn: Binding(
+                        get: { epubOriginalLayout },
+                        set: { on in
+                            showsSettings = false
+                            saveProgress()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { epubOriginalLayout = on }
+                        }
+                    ))
+                } footer: {
+                    Text("关闭后回到和书源的书一样的阅读界面：同一套工具栏、字体、主题和翻页方式。")
+                }
                 Section("字号  \(Int(fontScale * 100))%") {
                     Slider(value: $fontScale, in: 0.7...2.2, step: 0.05)
                 }
                 Section {
-                    Toggle("使用原书排版", isOn: $publisherStyles)
+                    Toggle("保留书里的 CSS 样式", isOn: $publisherStyles)
                     if !publisherStyles {
                         VStack(alignment: .leading) {
                             Text("行距  \(String(format: "%.1f", lineHeight))").font(.subheadline)
@@ -465,7 +478,7 @@ struct EPUBReaderView: View {
                         Toggle("两端对齐", isOn: $justify)
                     }
                 } footer: {
-                    Text("关闭「使用原书排版」后可以调整行距、页边距和对齐；有些书的原排版很挤，关掉更好读。")
+                    Text("关闭「保留书里的 CSS 样式」后可以调整行距、页边距和对齐。")
                 }
             }
             .navigationTitle("EPUB 排版").navigationBarTitleDisplayMode(.inline)

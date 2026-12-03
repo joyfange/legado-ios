@@ -1795,6 +1795,7 @@ private struct EmptyBookshelfHero: View {
 struct BookshelfReadView: View {
     let book: Book
     let source: BookSource?
+    @EnvironmentObject private var library: BookLibraryModel
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = BookshelfReadViewModel()
     /// 目录读好就直接创建阅读页，和推入动画一起滑进来（参考应用），不再先显示一页空白背景。
@@ -1818,19 +1819,15 @@ struct BookshelfReadView: View {
                 // 不做淡入：正文直接出现，避免「背景空白 → 淡出正文」的停顿感。
                 .transition(.identity)
             } else if let errorMessage = model.errorMessage {
-                // 出错页带返回按钮，并恢复右滑返回（阅读页隐藏了导航栏，以前只能杀掉应用）。
+                // 出错页用系统导航栏自带的返回按钮（之前又加了一个，出现两个），并恢复右滑返回。
                 ReadingUnavailableView("无法打开书籍", systemImage: "book.closed", description: Text(errorMessage))
-                    .overlay(alignment: .topLeading) {
-                        Button { dismiss() } label: {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 17, weight: .semibold))
-                                .frame(width: 44, height: 44)
-                                .background { ThemeSurface(shape: Circle()) }
+                    // 只保留一个返回按钮：隐藏系统的，自己放一个（推入时返回上一页，全屏打开时关闭）。
+                    .navigationBarBackButtonHidden(true)
+                    .toolbar {
+                        ToolbarItem(placement: .navigationBarLeading) {
+                            Button { dismiss() } label: { Image(systemName: "chevron.left") }
+                                .accessibilityLabel("返回")
                         }
-                        .buttonStyle(.plain)
-                        .padding(.leading, 16)
-                        .padding(.top, 8)
-                        .accessibilityLabel("返回")
                     }
                     .background(ReaderInteractivePopEnabler().frame(width: 0, height: 0))
                     .contentShape(Rectangle())
@@ -1849,7 +1846,16 @@ struct BookshelfReadView: View {
         .background(ReaderOpeningBackdrop().ignoresSafeArea())
         .task {
             LegadoCrashLog.mark("打开书籍《\(book.name)》 来源 \(source?.bookSourceName ?? "本地")")
-            await model.load(book: book, source: source)
+            var target = book
+            // 本地书文件不在记录的位置（应用更新后沙盒路径变了）：先在书库目录里找回来再打开。
+            if book.origin == "local", let url = URL(string: book.bookUrl), url.isFileURL,
+               !FileManager.default.fileExists(atPath: url.path) {
+                let moved = await library.relocateLocalBooks()
+                if let new = moved[book.bookUrl], let found = library.books.first(where: { $0.bookUrl == new }) {
+                    target = found
+                }
+            }
+            await model.load(book: target, source: source)
             LegadoCrashLog.mark("目录读取完成 \(model.chapters.count) 章 错误 \(model.errorMessage ?? "无")")
         }
     }

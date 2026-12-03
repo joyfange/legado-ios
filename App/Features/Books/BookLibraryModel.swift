@@ -621,25 +621,77 @@ final class BookLibraryModel: ObservableObject {
     /// 本地书记录的是文件的绝对路径。iOS 每次安装或更新应用，应用沙盒的路径（中间那段 UUID）都可能变，
     /// 书架上的书就会显示「本地书文件已丢失」，文件其实还在 LocalBooks 目录里。
     /// 打开书架时按文件名在当前目录里重新找到它，改写路径，阅读进度和书签都保留。
-    func relocateLocalBooks() async {
+    @discardableResult
+    func relocateLocalBooks() async -> [String: String] {
         let directory = localDirectory.standardizedFileURL
+        let fm = FileManager.default
         var updated = books
         var moved: [(old: String, new: String)] = []
-        for index in updated.indices where updated[index].origin == "local" {
-            guard let url = URL(string: updated[index].bookUrl), url.isFileURL,
-                  !FileManager.default.fileExists(atPath: url.path) else { continue }
-            let candidate = directory.appendingPathComponent(url.lastPathComponent)
-            guard FileManager.default.fileExists(atPath: candidate.path),
-                  !updated.contains(where: { $0.bookUrl == candidate.absoluteString }) else { continue }
-            moved.append((updated[index].bookUrl, candidate.absoluteString))
-            updated[index].bookUrl = candidate.absoluteString
+        let missing = updated.indices.filter { index in
+            guard updated[index].origin == "local", let url = URL(string: updated[index].bookUrl), url.isFileURL else { return false }
+            return !fm.fileExists(atPath: url.path)
         }
-        guard !moved.isEmpty, await persist(updated) else { return }
+        guard !missing.isEmpty else { return [:] }
+        var dropped: [Int] = []
+        // LocalBooks 里还没被书架引用的文件（按文件名、再按解析出的书名作者去配对）。
+        func unclaimed() -> [URL] {
+            let files = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+            let claimed = Set(updated.compactMap { URL(string: $0.bookUrl)?.standardizedFileURL.path })
+            return files.filter { LocalBookService.supports($0) && !claimed.contains($0.standardizedFileURL.path) }
+        }
+        for index in missing {
+            guard let url = URL(string: updated[index].bookUrl) else { continue }
+            let pool = unclaimed()
+            let name = url.lastPathComponent
+            var match = pool.first { $0.lastPathComponent == name }
+                ?? pool.first { $0.lastPathComponent.precomposedStringWithCanonicalMapping.lowercased()
+                    == name.precomposedStringWithCanonicalMapping.lowercased() }
+            if match == nil {
+                // 文件名对不上（以前导入时改过名、加过「(2)」等）：解析文件的书名和作者来认。
+                let book = updated[index]
+                let sameKind = pool.filter { $0.pathExtension.lowercased() == url.pathExtension.lowercased() }
+                for file in sameKind {
+                    let report = try? await Task.detached(priority: .utility) { [localService] in try localService.openFile(at: file) }.value
+                    guard let parsed = report?.book else { continue }
+                    if parsed.name == book.name, parsed.author == book.author || book.author.isEmpty || parsed.author.isEmpty {
+                        match = file
+                        break
+                    }
+                }
+                // 只剩一本同类型的文件、书架上也只丢了一本：基本可以确定是它。
+                if match == nil, missing.count == 1, sameKind.count == 1,
+                   sameKind[0].deletingPathExtension().lastPathComponent.contains(book.name) {
+                    match = sameKind[0]
+                }
+            }
+            if match == nil {
+                // 文件还在，但书架上已经有另一条记录指向它（之前「丢失」后又重新导入了一次）：
+                // 合并成一本，进度取较新的那条，不再留一条打不开的。
+                let candidate = directory.appendingPathComponent(name).standardizedFileURL.path
+                if let other = updated.indices.first(where: { other in
+                    other != index && URL(string: updated[other].bookUrl)?.standardizedFileURL.path == candidate
+                }) {
+                    if updated[index].durChapterTime > updated[other].durChapterTime {
+                        applyProgress(BookProgress(book: updated[index]), to: &updated[other])
+                    }
+                    moved.append((updated[index].bookUrl, updated[other].bookUrl))
+                    dropped.append(index)
+                    continue
+                }
+            }
+            guard let match else { continue }
+            moved.append((updated[index].bookUrl, match.absoluteString))
+            updated[index].bookUrl = match.absoluteString
+            updated[index].originName = match.lastPathComponent
+        }
+        for index in dropped.sorted(by: >) { updated.remove(at: index) }
+        guard !moved.isEmpty, await persist(updated) else { return [:] }
         for (old, new) in moved {
             if let progress = pendingProgress.removeValue(forKey: old) { pendingProgress[new] = progress }
             try? await chapterRepository.remove(bookURL: old)
         }
         persistPendingProgress()
+        return Dictionary(moved.map { ($0.old, $0.new) }, uniquingKeysWith: { first, _ in first })
     }
 
     func addLocalFile(at url: URL) async throws {

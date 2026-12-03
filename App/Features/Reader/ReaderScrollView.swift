@@ -546,7 +546,8 @@ final class ReaderScrollChapterLayout {
                 showsBubbles: configuration.showsReviewBubbles,
                 bubbleStyle: configuration.reviewBubbleStyle,
                 bubbleAccent: configuration.reviewBubbleAccent,
-                customBubbleRevision: configuration.reviewBubbleImageRevision
+                customBubbleRevision: configuration.reviewBubbleImageRevision,
+                imageBox: CGSize(width: textWidth, height: UIScreen.main.bounds.height * 0.8)
             )
         }
         ReaderHighlighter.apply(to: attributed, in: NSRange(location: bodyLocation, length: attributed.length - bodyLocation),

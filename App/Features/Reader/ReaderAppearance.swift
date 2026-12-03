@@ -688,7 +688,8 @@ enum ReaderInlineMarkup {
                 ))
             }
         }
-        return .image(url.flatMap { ["http", "https"].contains($0.scheme?.lowercased() ?? "") ? $0 : nil })
+        // file://：本地 EPUB 解出来的图片，正文里直接画成整张图。
+        return .image(url.flatMap { ["http", "https", "file"].contains($0.scheme?.lowercased() ?? "") ? $0 : nil })
     }
 
     static let scriptScheme = "legado-review-js"
@@ -724,7 +725,7 @@ enum ReaderInlineMarkup {
     }
 
     /// Replaces each marker inside `range` without changing the text length.
-    static func decorate(_ text: NSMutableAttributedString, in range: NSRange, font: UIFont, foreground: UIColor, accent: UIColor, showsBubbles: Bool = true, bubbleStyle: Int = 0, bubbleAccent: Bool = false, customBubbleRevision: Int = 0) {
+    static func decorate(_ text: NSMutableAttributedString, in range: NSRange, font: UIFont, foreground: UIColor, accent: UIColor, showsBubbles: Bool = true, bubbleStyle: Int = 0, bubbleAccent: Bool = false, customBubbleRevision: Int = 0, imageBox: CGSize = .zero) {
         guard range.length > 0 else { return }
         styleCommentCards(text, in: range, font: font, foreground: foreground, accent: accent)
         guard let expression = tagExpression,
@@ -746,6 +747,52 @@ enum ReaderInlineMarkup {
                 image = CommentBubble.image(label: bubble.text, fontSize: font.pointSize, color: bubble.color ?? (bubble.emphasis ? accent : foreground),
                                             sourceImageURL: bubble.imageURL)
                 link = bubble.url
+            case .image(let url?) where url.isFileURL:
+                // 本地 EPUB 的图片：按页面大小画整张图，单独居中一行；轻点全屏查看。
+                guard let picture = EPUBInlineImages.image(at: url) else {
+                    image = bubbleImage(text: "插图", font: font, color: foreground, style: 0)
+                    link = nil
+                    break
+                }
+                let box = imageBox.width > 0 ? imageBox
+                    : CGSize(width: UIScreen.main.bounds.width - 48, height: UIScreen.main.bounds.height * 0.7)
+                let size = EPUBInlineImages.displaySize(for: picture, box: box)
+                let attachment = NSTextAttachment()
+                attachment.image = picture
+                attachment.bounds = CGRect(origin: .zero, size: size)
+                var attributes = text.attributes(at: match.range.location, effectiveRange: nil)
+                attributes[.attachment] = attachment
+                attributes.removeValue(forKey: .underlineStyle)
+                let paragraphRange = (text.string as NSString).paragraphRange(for: match.range)
+                let style = ((attributes[.paragraphStyle] as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+                style.alignment = .center
+                style.firstLineHeadIndent = 0
+                style.headIndent = 0
+                style.lineHeightMultiple = 0
+                style.minimumLineHeight = 0
+                style.maximumLineHeight = 0
+                style.paragraphSpacingBefore = max(style.paragraphSpacingBefore, 6)
+                attributes[.paragraphStyle] = style
+                let replacement = NSMutableAttributedString(attachment: attachment)
+                replacement.setAttributes(attributes, range: NSRange(location: 0, length: replacement.length))
+                text.replaceCharacters(in: NSRange(location: match.range.location, length: 1), with: replacement)
+                let hidden = NSRange(location: match.range.location + 1, length: match.range.length - 1)
+                text.addAttributes([.font: UIFont.systemFont(ofSize: 0.01), .foregroundColor: UIColor.clear, .kern: 0], range: hidden)
+                text.removeAttribute(.underlineStyle, range: hidden)
+                // 同一段里的缩进空格等也隐藏掉，图片才能真正居中、不被挤到下一行。
+                let whole = (text.string as NSString)
+                var index = paragraphRange.location
+                while index < match.range.location {
+                    let character = whole.character(at: index)
+                    if character == 0x3000 || character == 0x20 || character == 0x09 || character == 0xA0 {
+                        text.addAttributes([.font: UIFont.systemFont(ofSize: 0.01), .foregroundColor: UIColor.clear, .kern: 0],
+                                           range: NSRange(location: index, length: 1))
+                    }
+                    index += 1
+                }
+                text.addAttribute(.paragraphStyle, value: style, range: NSIntersectionRange(paragraphRange, NSRange(location: 0, length: text.length)))
+                text.addAttribute(.readerLink, value: url, range: match.range)
+                continue
             case .image(let url):
                 image = bubbleImage(text: "插图", font: font, color: foreground, style: 0)
                 link = url
