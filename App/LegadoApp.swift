@@ -88,7 +88,7 @@ struct LegadoApp: App {
                         LegadoCrashLog.markClean()
                         ShelfBackgroundRefresh.schedule()
                     case .active:
-                        LegadoCrashLog.mark("回到前台")
+                        LegadoCrashLog.markActive()
                         Task { await importDroppedBooks() }
                         // 回到前台：距上次检查超过 30 分钟就再查一次更新，追更的书能及时出红点。
                         if !sourceLibrary.sources.isEmpty {
@@ -101,6 +101,8 @@ struct LegadoApp: App {
                 // 「用其他应用打开」时，有时只走场景代理，onOpenURL 不触发——之前选了本应用却导入不进来）。
                 // 两条都交给 handleOpened，按地址去重，同一个文件只导入一次。
                 .onOpenURL { url in Task { await handleOpened(url) } }
+                // 从别的应用打开文件时交给现有窗口处理，不另开一个新窗口（新窗口里收不到）。
+                .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
                 .onReceive(NotificationCenter.default.publisher(for: OpenedURLInbox.notification)) { _ in
                     Task { for url in OpenedURLInbox.drain() { await handleOpened(url) } }
                 }
@@ -115,19 +117,24 @@ struct LegadoApp: App {
 extension LegadoApp {
     @MainActor
     func handleOpened(_ url: URL) async {
+        LegadoCrashLog.mark("收到打开请求 \(url.isFileURL ? url.lastPathComponent : (url.scheme ?? ""))")
         guard OpenedURLInbox.claim(url) else { return }
         if url.isFileURL && ["epub", "txt"].contains(url.pathExtension.lowercased()) {
             if !bookLibrary.hasLoaded { await bookLibrary.load() }
             bookLibrary.clearError()
             await bookLibrary.importPickedLocalFiles([LocalBookImportFile(url: url)])
             let failed = bookLibrary.errorMessage != nil
+            LegadoCrashLog.mark(failed ? "导入失败 \(bookLibrary.errorMessage ?? "")" : "导入成功 \(url.lastPathComponent)")
             sourceLibrary.notice = .init(kind: failed ? .error : .success,
                                          title: failed ? "导入失败" : "《\(url.deletingPathExtension().lastPathComponent)》已加入书架",
                                          detail: bookLibrary.errorMessage ?? "可以在书架里打开阅读")
-            // 系统放进本应用 Documents/Inbox 的副本已经复制进书库，删掉，避免「文件」里堆积、下次又导入一遍。
-            if !failed, let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
-               url.standardizedFileURL.path.hasPrefix(documents.standardizedFileURL.path) {
-                try? FileManager.default.removeItem(at: url)
+            // 系统放进本应用 Documents / tmp Inbox 的副本已经复制进书库，删掉，避免堆积、下次又导入一遍。
+            if !failed {
+                let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+                let owned = [FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
+                             FileManager.default.temporaryDirectory]
+                    .compactMap { $0?.standardizedFileURL.resolvingSymlinksInPath().path }
+                if owned.contains(where: { path.hasPrefix($0) }) { try? FileManager.default.removeItem(at: url) }
             }
             return
         }
@@ -186,11 +193,13 @@ enum OpenedURLInbox {
 final class LegadoSceneDelegate: NSObject, UIWindowSceneDelegate {
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
         let urls = connectionOptions.urlContexts.map(\.url)
+        if !urls.isEmpty { LegadoCrashLog.mark("启动时带文件 \(urls.map(\.lastPathComponent).joined(separator: ","))") }
         Task { @MainActor in OpenedURLInbox.post(urls) }
     }
 
     func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
         let urls = URLContexts.map(\.url)
+        LegadoCrashLog.mark("场景收到文件 \(urls.map(\.lastPathComponent).joined(separator: ","))")
         Task { @MainActor in OpenedURLInbox.post(urls) }
     }
 }
@@ -203,7 +212,14 @@ extension LegadoApp {
         let fm = FileManager.default
         guard let documents = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
         var candidates: [URL] = []
-        for folder in [documents, documents.appendingPathComponent("Inbox", isDirectory: true)] {
+        // 别的应用「用其他应用打开」时，系统把文件副本放在 tmp/<应用标识>-Inbox（iOS 13 起）或 Documents/Inbox。
+        // 以前只扫 Documents，从微信、Telegram 分享过来的书就一直躺在 tmp 里没被导入。
+        var folders = [documents, documents.appendingPathComponent("Inbox", isDirectory: true)]
+        let tmp = fm.temporaryDirectory
+        if let entries = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: [.isDirectoryKey], options: []) {
+            folders += entries.filter { $0.lastPathComponent.hasSuffix("-Inbox") || $0.lastPathComponent == "Inbox" }
+        }
+        for folder in folders {
             guard let items = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey],
                                                           options: [.skipsHiddenFiles]) else { continue }
             // 应用自己写的闪退日志、运行轨迹也是 .txt，跳过。
@@ -239,7 +255,7 @@ extension LegadoApp {
         guard !added.isEmpty else { return }
         sourceLibrary.notice = .init(kind: .success,
                                      title: added.count == 1 ? "《\(added[0])》已加入书架" : "已加入 \(added.count) 本书",
-                                     detail: "来自「文件」App 里的墨卷阅读文件夹")
+                                     detail: "可以在书架里打开阅读")
     }
 }
 
@@ -279,6 +295,7 @@ enum LegadoCrashLog {
     static var trailURL: URL { directory.appendingPathComponent("运行轨迹.txt") }
     static var previousTrailURL: URL { directory.appendingPathComponent("上次运行轨迹.txt") }
     static let cleanMark = "【正常】"
+    static let backgroundFlagKey = "legado.crashlog.inBackground"
 
     /// 上次运行异常退出时的报告（闪退日志 + 最后的运行轨迹），没有则为 nil。
     nonisolated(unsafe) static var pendingReport: String?
@@ -292,7 +309,11 @@ enum LegadoCrashLog {
         try? fm.removeItem(at: previousTrailURL)
         if !previousTrail.isEmpty { try? previousTrail.write(to: previousTrailURL, atomically: true, encoding: .utf8) }
         let lastLine = previousTrail.split(separator: "\n").last.map(String.init) ?? ""
-        let abnormal = !previousTrail.isEmpty && !lastLine.contains(cleanMark)
+        // 进了后台之后被划掉、或被系统回收内存，都不算闪退：以前只看最后一行，后台里界面还会写几行日志，
+        // 每次划掉应用再打开都会弹「上次闪退记录」。
+        let wasInBackground = UserDefaults.standard.bool(forKey: backgroundFlagKey)
+        UserDefaults.standard.set(false, forKey: backgroundFlagKey)
+        let abnormal = !previousTrail.isEmpty && !lastLine.contains(cleanMark) && !wasInBackground
         if !crashText.isEmpty || abnormal {
             let tail = previousTrail.split(separator: "\n").suffix(40).joined(separator: "\n")
             pendingReport = (crashText.isEmpty ? "（没有捕获到信号，可能被系统直接结束）\n" : crashText)
@@ -359,7 +380,16 @@ enum LegadoCrashLog {
     }
 
     /// 正常进入后台 / 退出：下次启动不弹报告。
-    static func markClean() { mark(cleanMark) }
+    static func markClean() {
+        mark(cleanMark)
+        UserDefaults.standard.set(true, forKey: backgroundFlagKey)
+    }
+
+    /// 回到前台：之后再异常退出才算闪退。
+    static func markActive() {
+        UserDefaults.standard.set(false, forKey: backgroundFlagKey)
+        mark("回到前台")
+    }
 
     static func writeHeader() {
         guard crashFD >= 0, let header else { return }

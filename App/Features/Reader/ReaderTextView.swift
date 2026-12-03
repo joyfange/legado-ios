@@ -359,11 +359,15 @@ struct ReaderTextView: UIViewRepresentable {
                     bubbleAccent: reviewBubbleAccent,
                     customBubbleRevision: reviewBubbleImageRevision,
                     // EPUB 自带图片：宽不超过正文、高不超过一页（再留一点余量给行距），整张显示不截断。
-                    imageBox: CGSize(
-                        width: max(view.bounds.width - CGFloat(paddingLeft + paddingRight) - 8, 40),
-                        height: max(view.bounds.height - CGFloat(paddingTop + headerInset + paddingBottom + footerInset)
-                                    - CGFloat(lineSpacing) - CGFloat(paragraphSpacing) - 40, 60)
-                    )
+                    imageBox: {
+                        // 视图还没排好版（宽高为 0）时按屏幕算，避免图片被缩成一小条。
+                        let bounds = view.bounds.height > 200 ? view.bounds.size : UIScreen.main.bounds.size
+                        return CGSize(
+                            width: max(bounds.width - CGFloat(paddingLeft + paddingRight) - 8, 40),
+                            height: max(bounds.height - CGFloat(paddingTop + headerInset + paddingBottom + footerInset)
+                                        - CGFloat(lineSpacing) - CGFloat(paragraphSpacing) - 48, 120)
+                        )
+                    }()
                 )
             }
             // 正则高亮只作用于正文（不含章节标题）。

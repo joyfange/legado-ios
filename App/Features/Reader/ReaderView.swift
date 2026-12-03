@@ -28,6 +28,9 @@ struct ReaderView: View {
     @State private var previewImage: ReaderPreviewImage?
     /// 打开 EPUB 时用原书排版（CSS、图片版式全保留）还是和书源的书一样的统一阅读界面。
     @AppStorage("epubOriginalLayout") private var epubOriginalLayout = false
+    @AppStorage("epubPublisherStyles") private var epubPublisherStyles = true
+    /// 原书排版正文区的当前位置（不触发界面刷新，翻页时阅读页不用整页重算）。
+    @State private var epubBridge = EPUBPaneBridge()
     @State private var showsAutoReadControls = false
     @State private var showsStyleControls = false
     @State private var isAutoReading = false
@@ -190,8 +193,20 @@ struct ReaderView: View {
     @AppStorage("clickActionBottomRight") private var clickActionBR = 1
 
 
+    nonisolated(unsafe) private static var lastCreation: (key: String, time: Date)?
+
+    private static func markCreation(_ text: String, key: String) {
+        let now = Date()
+        if let last = lastCreation, last.key == key, now.timeIntervalSince(last.time) < 30 {
+            lastCreation = (key, now)
+            return
+        }
+        lastCreation = (key, now)
+        LegadoCrashLog.mark(text)
+    }
+
     init(book: Book, chapters: [BookChapter], initialIndex: Int, source: BookSource) {
-        LegadoCrashLog.mark("阅读页创建（书源）第 \(initialIndex) 章 / \(chapters.count)")
+        Self.markCreation("阅读页创建（书源）第 \(initialIndex) 章 / \(chapters.count)", key: book.bookUrl)
         _pageAnimation = State(initialValue: book.readConfig?.pageAnim.flatMap { $0 >= 0 ? $0 : nil }
             ?? Self.globalPageAnimation())
         _model = StateObject(wrappedValue: ReaderViewModel(
@@ -203,7 +218,8 @@ struct ReaderView: View {
     }
 
     init(book: Book, chapters: [BookChapter], initialIndex: Int, usesEPUBLayout: Bool = true) {
-        LegadoCrashLog.mark("阅读页创建（本地）第 \(initialIndex) 章 / \(chapters.count)")
+        // SwiftUI 每次刷新上层都会重新调用 init（模型只建一次），日志只记第一次，不刷屏。
+        Self.markCreation("阅读页创建（本地）第 \(initialIndex) 章 / \(chapters.count)", key: book.bookUrl)
         self.usesEPUBLayout = usesEPUBLayout
         _pageAnimation = State(initialValue: book.readConfig?.pageAnim.flatMap { $0 >= 0 ? $0 : nil }
             ?? Self.globalPageAnimation())
@@ -250,11 +266,8 @@ struct ReaderView: View {
 
 
     var body: some View {
-        if usesEPUBLayout, epubOriginalLayout, isLocalEPUB {
-            EPUBReaderView(book: book, chapters: model.chapters, initialIndex: model.currentIndex)
-        } else {
-            textReaderBody
-        }
+        // 原书排版和统一排版用的是同一个阅读页：工具栏、目录、设置、主题都一样，只换正文区。
+        textReaderBody
     }
 
     /// 修饰链分段并擦除类型：一整条 50 多个修饰符的链会让 SwiftUI 建视图时递归很深、
@@ -714,7 +727,9 @@ struct ReaderView: View {
     }
 
     @ViewBuilder private var readerContent: some View {
-        if let mediaURL = model.currentMediaURL {
+        if usesOriginalEPUB {
+            epubOriginalPane
+        } else if let mediaURL = model.currentMediaURL {
             // 短剧 / 漫剧 / 听书：正文是一个播放地址，直接播放，下面是选集。
             ReaderMediaChapterView(
                 url: mediaURL,
@@ -1664,6 +1679,42 @@ struct ReaderView: View {
         book.origin == "local" && URL(string: book.bookUrl)?.pathExtension.lowercased() == "epub"
     }
 
+    /// 本地 EPUB 且打开了「使用原书排版」：正文区换成按书本身版式显示的引擎。
+    private var usesOriginalEPUB: Bool { usesEPUBLayout && epubOriginalLayout && isLocalEPUB }
+
+    private var epubOriginalPane: some View {
+        EPUBOriginalPane(
+            book: book,
+            chapters: model.chapters,
+            initialIndex: model.currentIndex,
+            requestedIndex: model.currentIndex,
+            style: EPUBPaneStyle(
+                fontScale: min(max(fontSize / 18, 0.7), 2.4),
+                publisherStyles: epubPublisherStyles,
+                scroll: pageAnimation == 3,
+                isDark: resolvedStyle.isDark,
+                background: resolvedStyle.background.readerHex,
+                foreground: resolvedStyle.foreground.readerHex
+            ),
+            background: resolvedStyle.background,
+            bridge: epubBridge,
+            isMenuShown: { showsReaderMenu },
+            onMenu: { visible in
+                withAnimation(.easeOut(duration: 0.22)) { showsReaderMenu = visible }
+            },
+            onChapter: { index in
+                guard index != model.currentIndex, model.chapters.indices.contains(index) else { return }
+                model.select(index: index)
+            },
+            onImage: { url in previewImage = ReaderPreviewImage(url: url) },
+            onSave: { [weak library] chapter, json in
+                let current = book
+                Task { await library?.updateProgress(for: current, chapter: chapter, epubLocation: json) }
+            }
+        )
+        .id("epub-original")
+    }
+
     /// 书籍操作卡片（轻点右上角封面，从顶栏下方展开，和参考应用一致）：上面是封面、书名、作者、来源、进度；
     /// 下面是操作网格：刷新、刷新目录、清缓存并刷新、换源、替换净化、书签列表、浏览器打开，以及本书的其它操作。
     private var bookActionsCard: some View {
@@ -2116,7 +2167,7 @@ struct ReaderView: View {
     /// 进度区：上面一行章节名和本章页码；下面「‹ 滑块 ›」——左右箭头切换章节，
     /// 滑块拖动调整在本章里的位置，松手后跳过去。
     private var readerChapterControls: some View {
-        let fraction = scrubFraction ?? chapterSliderFraction
+        let fraction = scrubFraction ?? (usesOriginalEPUB ? epubBridge.chapterProgression : chapterSliderFraction)
         let pages = max(totalPages, 1)
         let previewPage = min(max(Int((fraction * Double(pages - 1)).rounded()) + 1, 1), pages)
         return VStack(spacing: 2) {
@@ -2125,7 +2176,7 @@ struct ReaderView: View {
                     .lineLimit(1)
                 Spacer(minLength: 8)
                 Group {
-                    if pageAnimation == 3 {
+                    if pageAnimation == 3 || usesOriginalEPUB {
                         Text(fraction, format: .percent.precision(.fractionLength(0)))
                     } else {
                         Text("\(scrubFraction == nil ? currentPage : previewPage)/\(pages)")
@@ -2142,14 +2193,14 @@ struct ReaderView: View {
                     .disabled(!model.canGoPrevious)
                     .opacity(model.canGoPrevious ? 1 : 0.25)
                 Slider(value: Binding(
-                    get: { scrubFraction ?? chapterSliderFraction },
+                    get: { scrubFraction ?? (usesOriginalEPUB ? epubBridge.chapterProgression : chapterSliderFraction) },
                     set: { scrubFraction = min(max($0, 0), 1) }
                 ), in: 0...1, onEditingChanged: { editing in
                     if !editing { commitScrub() }
                 })
                 .tint(appTheme.customization?.progressBarFollowsTheme == true
                       ? ReadingTheme.accent : readerChromeTint.opacity(0.8))
-                .disabled(model.content.isEmpty || model.isLoading)
+                .disabled(!usesOriginalEPUB && (model.content.isEmpty || model.isLoading))
                 .accessibilityLabel("阅读进度")
                 .accessibilityValue(chapterProgress.formatted(.percent.precision(.fractionLength(0))))
                 readerChromeIconButton("chevron.right", label: "下一章") { moveChapter(1) }
@@ -2162,6 +2213,12 @@ struct ReaderView: View {
     /// 松开进度条：按比例换算成本章正文里的字符位置并跳转。
     private func commitScrub() {
         guard let fraction = scrubFraction else { return }
+        if usesOriginalEPUB {
+            scrubFraction = nil
+            let bridge = epubBridge
+            Task { await bridge.reader?.go(toChapterProgression: fraction) }
+            return
+        }
         let length = model.content.utf16.count
         guard length > 0 else { scrubFraction = nil; return }
         let target = fraction >= 0.999 ? max(length - 1, 0) : min(max(Int(Double(length) * fraction), 0), max(length - 1, 0))
@@ -2442,7 +2499,10 @@ struct ReaderView: View {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { epubOriginalLayout = on }
                     }
                 ))
-                ReaderSettingsFootnote(text: "开启后按书里自带的版式、字体和图片位置显示（适合图文书、排版讲究的书）；关闭时和书源的书一样，用你的字体、主题、翻页方式和工具栏。")
+                if epubOriginalLayout {
+                    AppearanceToggleRow(title: "保留书里的字体和样式", isOn: $epubPublisherStyles)
+                }
+                ReaderSettingsFootnote(text: "开启后按书里自带的版式、字体和图片位置显示（适合图文书、排版讲究的书），工具栏、主题、字号、翻页方式仍用阅读设置里的；关闭时用你的字体和排版。")
             }
         }
         AppearanceGroup("操作", prominent: true) {
@@ -2875,6 +2935,16 @@ struct ReaderView: View {
 
 
     private func saveProgress(immediate: Bool = false) {
+        if usesOriginalEPUB {
+            // 原书排版：存引擎里的精确位置，不用文字页的字符位置（否则会把原书排版的位置冲掉）。
+            let currentBook = book
+            epubBridge.flush { chapter, json in
+                Task { @MainActor [weak library] in
+                    await library?.updateProgress(for: currentBook, chapter: chapter, epubLocation: json)
+                }
+            }
+            return
+        }
         guard let chapter = model.currentChapter else { return }
         let position = readerPosition
         let currentBook = book
