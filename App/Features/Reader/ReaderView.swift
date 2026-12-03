@@ -268,6 +268,38 @@ struct ReaderView: View {
     var body: some View {
         // 原书排版和统一排版用的是同一个阅读页：工具栏、目录、设置、主题都一样，只换正文区。
         textReaderBody
+            // 原书排版：搜索结果、书签、进度条等跳到本章某个位置时，换算成比例让引擎翻过去。
+            .onChange(of: readerJumpPosition) { position in
+                guard usesOriginalEPUB, let position else { return }
+                let length = max(model.content.utf16.count, 1)
+                let fraction = min(max(Double(position) / Double(length), 0), 1)
+                let bridge = epubBridge
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    await bridge.reader?.go(toChapterProgression: fraction)
+                }
+            }
+            // 原书排版的自动翻页：按「自动翻页速度」每屏停留的秒数翻下一页。
+            .task(id: usesOriginalEPUB && isAutoReading) {
+                guard usesOriginalEPUB, isAutoReading else { return }
+                while !Task.isCancelled, isAutoReading {
+                    try? await Task.sleep(nanoseconds: UInt64(max(autoReadSpeed, 1)) * 1_000_000_000)
+                    guard !Task.isCancelled, isAutoReading, !showsReaderMenu else { continue }
+                    await epubBridge.reader?.turn(1)
+                }
+            }
+            .onChange(of: epubOriginalLayout) { on in
+                guard isLocalEPUB, usesEPUBLayout else { return }
+                if !on {
+                    // 关掉原书排版：文字页跳到刚才读到的位置，并按文字页保存进度。
+                    let position = readerPosition
+                    readerJumpPosition = nil
+                    DispatchQueue.main.async {
+                        readerJumpPosition = position
+                        saveProgress(immediate: true)
+                    }
+                }
+            }
     }
 
     /// 修饰链分段并擦除类型：一整条 50 多个修饰符的链会让 SwiftUI 建视图时递归很深、
@@ -728,7 +760,12 @@ struct ReaderView: View {
 
     @ViewBuilder private var readerContent: some View {
         if usesOriginalEPUB {
-            epubOriginalPane
+            VStack(spacing: 0) {
+                if headerVisible { readerTipBar(isHeader: true) }
+                epubOriginalPane
+                if footerVisible { readerTipBar(isHeader: false) }
+            }
+            .coordinateSpace(name: ReaderTipCanvasView.space)
         } else if let mediaURL = model.currentMediaURL {
             // 短剧 / 漫剧 / 听书：正文是一个播放地址，直接播放，下面是选集。
             ReaderMediaChapterView(
@@ -1691,7 +1728,7 @@ struct ReaderView: View {
             style: EPUBPaneStyle(
                 fontScale: min(max(fontSize / 18, 0.7), 2.4),
                 publisherStyles: epubPublisherStyles,
-                scroll: pageAnimation == 3,
+                pageAnimation: pageAnimation,
                 isDark: resolvedStyle.isDark,
                 background: resolvedStyle.background.readerHex,
                 foreground: resolvedStyle.foreground.readerHex
@@ -1710,9 +1747,20 @@ struct ReaderView: View {
             onSave: { [weak library] chapter, json in
                 let current = book
                 Task { await library?.updateProgress(for: current, chapter: chapter, epubLocation: json) }
+            },
+            clickActions: { clickActions },
+            onAction: { action in handleTapAction(action) },
+            onPage: { page, total, progression in
+                // 页眉页脚的页码、进度，以及朗读从哪里开始，都跟着原书排版的当前页走。
+                if currentPage != page { currentPage = page }
+                if totalPages != total { totalPages = total }
+                let length = model.content.utf16.count
+                let position = length > 0 ? min(Int(Double(length) * progression), max(length - 1, 0)) : 0
+                if readerPosition != position { readerPosition = position }
             }
         )
-        .id("epub-original")
+        // 上下滚动 ↔ 按页翻：引擎重建一次，接着当前位置读（以前切回「无动画」还能上下滑）。
+        .id("epub-original-\(pageAnimation == 3)")
     }
 
     /// 书籍操作卡片（轻点右上角封面，从顶栏下方展开，和参考应用一致）：上面是封面、书名、作者、来源、进度；
@@ -2496,6 +2544,12 @@ struct ReaderView: View {
                     get: { epubOriginalLayout },
                     set: { on in
                         closeSettingsPanels()
+                        if on {
+                            // 打开原书排版：先按文字页存好进度，引擎从当前这一章开始（不用旧的原书排版位置）。
+                            saveProgress(immediate: true)
+                            epubBridge.locatorJSON = nil
+                            epubBridge.ignoresSavedLocation = true
+                        }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { epubOriginalLayout = on }
                     }
                 ))
@@ -3100,7 +3154,7 @@ struct ReaderView: View {
     /// 朗读起点：当前页第一个字。翻页模式按本页的排版范围取页首，滚动模式取屏幕顶部的字。
     /// （之前取「包含页首的那一段」的段首，这一段如果从上一页开始，就会翻回上一页从末尾那一行读起。）
     private var speechStartPosition: Int {
-        if pageAnimation != 3,
+        if pageAnimation != 3, !usesOriginalEPUB,
            let range = readerPageRanges.first(where: { readerPosition >= $0.location && readerPosition < NSMaxRange($0) }) {
             return range.location
         }
@@ -3108,7 +3162,8 @@ struct ReaderView: View {
     }
 
     private func startConfiguredSpeech(from explicitPosition: Int? = nil) {
-        if readAloudByPage {
+        // 原书排版没有文字页的分页结果，按段落从当前页对应的位置开始读。
+        if readAloudByPage && !usesOriginalEPUB {
             guard !readerPageRanges.isEmpty else {
                 guard !model.content.isEmpty else { return }
                 let generation = speechStartGeneration
@@ -3273,7 +3328,7 @@ struct ReaderView: View {
         speech.configure(
             followsSystemRate: ttsFollowSystem,
             speechRate: ttsSpeechRate,
-            readByPage: readAloudByPage,
+            readByPage: readAloudByPage && !usesOriginalEPUB,
             streamsHTTPAudio: streamReadAloudAudio,
             voiceIdentifier: systemTTSVoice,
             ignoresAudioFocus: ignoreAudioFocus,

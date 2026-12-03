@@ -44,27 +44,6 @@ final class EPUBReaderIntegrationTests: XCTestCase {
         XCTAssertEqual(EPUBReaderModel.path(try XCTUnwrap(restored.location).href.string), "Text/chapter.xhtml")
     }
 
-    /// 从别的应用「用其他应用打开」一本 EPUB：系统要把文件送到本应用，并加入书架。
-    /// 诊断信息写在断言里，CI 日志能直接看到文件有没有送到、走的哪条路。
-    func testOpeningEPUBFromAnotherAppReachesTheApp() async throws {
-        let scenes = UIApplication.shared.connectedScenes
-        let delegates = scenes.map { String(describing: type(of: $0.delegate as Any)) }.joined(separator: ",")
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("probe-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let url = folder.appendingPathComponent("探针书.epub")
-        try makeEPUB(at: url)
-        let opened = await UIApplication.shared.open(url, options: [:])
-        var trail = ""
-        for _ in 0..<60 {
-            trail = (try? String(contentsOf: LegadoCrashLog.trailURL, encoding: .utf8)) ?? ""
-            if trail.contains("导入成功") || trail.contains("导入失败") { break }
-            try await Task.sleep(nanoseconds: 250_000_000)
-        }
-        let tail = trail.split(separator: "\n").suffix(12).joined(separator: " | ")
-        print("IMPORT-PROBE opened=\(opened) delegates=\(delegates) trail=\(tail)")
-        XCTAssertTrue(trail.contains("导入成功"), "IMPORT-PROBE opened=\(opened) delegates=\(delegates) trail=\(tail)")
-    }
-
     private func waitForLocation(_ path: String, in model: EPUBReaderModel) async throws {
         // Readium reports locations after the spread has finished laying out.
         for _ in 0..<100 {

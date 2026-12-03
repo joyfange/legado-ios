@@ -10,7 +10,7 @@ import WebKit
 /// EPUB keeps its XHTML, CSS, SVG, images and navigation in Readium. The text
 /// reader remains available for the app's existing speech and text tools.
 @MainActor
-final class EPUBReaderModel: ObservableObject, EPUBNavigatorDelegate {
+final class EPUBReaderModel: NSObject, ObservableObject, EPUBNavigatorDelegate {
     struct TOCEntry: Identifiable {
         let id: Int
         let link: ReadiumShared.Link
@@ -32,12 +32,185 @@ final class EPUBReaderModel: ObservableObject, EPUBNavigatorDelegate {
     let chapters: [BookChapter]
     let initialIndex: Int
     private let httpClient = DefaultHTTPClient()
-    private var navigationAdapter: DirectionalNavigationAdapter?
+    /// 换翻页方式（上下滚动 ↔ 按页翻）重建引擎时接着读的位置。
+    var startLocatorJSON: String?
+    /// 翻页方式，和文字阅读页同一个设置：2 仿真、1 滑动、0 平移、4 无动画、3 上下滚动。
+    var pageAnimation = 1 { didSet { if oldValue != pageAnimation { updateNativeScrolling() } } }
+    /// 九宫格轻点动作（和文字阅读页同一套「点击区域设置」），以及非翻页动作交给阅读页处理。
+    var clickActions: () -> [Int] = { [2, 0, 1, 2, 0, 1, 2, 1, 1] }
+    var onAction: ((Int) -> Void)?
+    /// 每次停在新的一页：本章第几页、共几页、本章读到的比例（页眉页脚、朗读起点用）。
+    var onPage: ((Int, Int, Double) -> Void)?
+    private var isTurning = false
 
-    init(book: Book, chapters: [BookChapter], initialIndex: Int) {
+    init(book: Book, chapters: [BookChapter], initialIndex: Int, startLocatorJSON: String? = nil) {
         self.book = book
         self.chapters = chapters
         self.initialIndex = initialIndex
+        self.startLocatorJSON = startLocatorJSON
+        super.init()
+    }
+
+    // MARK: - 翻页（仿真、滑动、平移、无动画都生效）
+
+    private func handleTap(at point: CGPoint) async {
+        guard let navigator else { return }
+        if let file = await image(at: point) {
+            onImage?(file)
+            return
+        }
+        let bounds = navigator.view.bounds
+        let column = min(max(Int(point.x / max(bounds.width / 3, 1)), 0), 2)
+        let row = min(max(Int(point.y / max(bounds.height / 3, 1)), 0), 2)
+        let actions = clickActions()
+        let index = row * 3 + column
+        let action = index == 4 ? 0 : (actions.indices.contains(index) ? actions[index] : 0)
+        switch action {
+        case 1: await turn(1)
+        case 2: await turn(-1)
+        case -1: break
+        case 0: onMenu?(true)
+        default: onAction?(action)
+        }
+    }
+
+    func turn(_ direction: Int) async {
+        guard let navigator, !isTurning else { return }
+        isTurning = true
+        defer { isTurning = false }
+        func go(animated: Bool) async -> Bool {
+            let options = NavigatorGoOptions(animated: animated)
+            if direction > 0 { return await navigator.goForward(options: options) }
+            return await navigator.goBackward(options: options)
+        }
+        switch pageAnimation {
+        case 1, 3:
+            _ = await go(animated: true)
+        case 4:
+            _ = await go(animated: false)
+        default:
+            // 仿真、平移：先拍下当前页，瞬间翻到下一页，再让拍下的旧页卷起 / 滑走。
+            let container = navigator.view!
+            guard let snapshot = container.snapshotView(afterScreenUpdates: false) else {
+                _ = await go(animated: false)
+                return
+            }
+            snapshot.frame = container.bounds
+            container.addSubview(snapshot)
+            guard await go(animated: false) else {
+                snapshot.removeFromSuperview()
+                return
+            }
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            if pageAnimation == 2 {
+                await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                    UIView.transition(with: container, duration: 0.42,
+                                      options: [direction > 0 ? .transitionCurlUp : .transitionCurlDown, .curveEaseInOut],
+                                      animations: { snapshot.removeFromSuperview() },
+                                      completion: { _ in done.resume() })
+                }
+            } else {
+                snapshot.layer.shadowColor = UIColor.black.cgColor
+                snapshot.layer.shadowOpacity = 0.18
+                snapshot.layer.shadowRadius = 8
+                await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                    UIView.animate(withDuration: 0.28, delay: 0, options: .curveEaseOut, animations: {
+                        snapshot.transform = CGAffineTransform(translationX: (direction > 0 ? -1 : 1) * container.bounds.width, y: 0)
+                    }, completion: { _ in
+                        snapshot.removeFromSuperview()
+                        done.resume()
+                    })
+                }
+            }
+        }
+    }
+
+    /// 只有「滑动」「上下滚动」用引擎自带的拖动；其他翻页方式关掉拖动，左右轻扫由这里按所选动画翻页。
+    private func installSwipes(on controller: EPUBNavigatorViewController) {
+        for direction in [UISwipeGestureRecognizer.Direction.left, .right] {
+            let swipe = UISwipeGestureRecognizer(target: self, action: #selector(swiped(_:)))
+            swipe.direction = direction
+            swipe.cancelsTouchesInView = false
+            controller.view.addGestureRecognizer(swipe)
+        }
+        updateNativeScrolling()
+    }
+
+    @objc private func swiped(_ gesture: UISwipeGestureRecognizer) {
+        guard pageAnimation != 1, pageAnimation != 3, !isMenuShown() else { return }
+        Task { await turn(gesture.direction == .left ? 1 : -1) }
+    }
+
+    private let disabledScrollViews = NSHashTable<UIScrollView>.weakObjects()
+
+    func updateNativeScrolling() {
+        guard let view = navigator?.view else { return }
+        if pageAnimation == 1 || pageAnimation == 3 {
+            for scroll in disabledScrollViews.allObjects { scroll.isScrollEnabled = true }
+            disabledScrollViews.removeAllObjects()
+            return
+        }
+        func walk(_ view: UIView) {
+            if let scroll = view as? UIScrollView, scroll.isPagingEnabled || scroll.superview is WKWebView, scroll.isScrollEnabled {
+                scroll.isScrollEnabled = false
+                disabledScrollViews.add(scroll)
+            }
+            view.subviews.forEach(walk)
+        }
+        walk(view)
+    }
+
+    /// 当前页在本章里是第几页（按版面算）。
+    private func reportPage(_ locator: Locator) async {
+        guard let navigator, let onPage else { return }
+        let progression = locator.locations.progression ?? 0
+        var total = 1
+        if pageAnimation != 3,
+           case .success(let value) = await navigator.evaluateJavaScript(
+               "Math.max(1, Math.round(document.scrollingElement.scrollWidth / Math.max(window.innerWidth, 1)))"),
+           let number = value as? NSNumber {
+            total = max(number.intValue, 1)
+        }
+        let page = min(max(Int((progression * Double(total)).rounded(.down)) + 1, 1), total)
+        onPage(page, total, progression)
+    }
+
+    // MARK: - 图片显示
+
+    /// 书里的版式常把插图包在固定高度、裁掉溢出的盒子里，或者用 height="100%" 的 SVG 包着封面：
+    /// 在分页排版里这些盒子高度算出来很小，图片就只剩一条。统一改成按页面大小完整显示。
+    func navigator(_ navigator: EPUBNavigatorViewController, setupUserScripts userContentController: WKUserContentController) {
+        let css = """
+        img, svg, image { max-width: 100% !important; max-height: 92vh !important; }
+        img { height: auto !important; object-fit: contain !important; }
+        svg { height: auto !important; }
+        svg[height="100%"], svg[height="100vh"] { height: 92vh !important; width: 100% !important; }
+        """
+        let script = """
+        (function() {
+          var style = document.createElement('style');
+          style.textContent = \(String(reflecting: css));
+          (document.head || document.documentElement).appendChild(style);
+          function fix() {
+            var nodes = document.querySelectorAll('img, svg');
+            for (var i = 0; i < nodes.length; i++) {
+              var el = nodes[i].parentElement;
+              for (var depth = 0; el && el !== document.body && depth < 6; depth++) {
+                var cs = getComputedStyle(el);
+                if (cs.overflow !== 'visible' || cs.overflowY !== 'visible') { el.style.setProperty('overflow', 'visible', 'important'); }
+                if (cs.height !== 'auto' && el.clientHeight < nodes[i].getBoundingClientRect().height + 2) {
+                  el.style.setProperty('height', 'auto', 'important');
+                  el.style.setProperty('max-height', 'none', 'important');
+                }
+                el = el.parentElement;
+              }
+            }
+          }
+          if (document.readyState === 'loading') { document.addEventListener('DOMContentLoaded', fix); } else { fix(); }
+          window.addEventListener('load', fix);
+        })();
+        """
+        userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
     }
 
     var currentChapter: BookChapter? {
@@ -69,7 +242,10 @@ final class EPUBReaderModel: ObservableObject, EPUBNavigatorDelegate {
             let publication = try await opener.open(asset: asset, allowUserInteraction: false).get()
             try Task.checkCancellation()
             var initialLocation: Locator?
-            if initialIndex == book.durChapterIndex, let saved = book.readConfig?.epubLocation {
+            if let startLocatorJSON {
+                initialLocation = try? Locator(jsonString: startLocatorJSON)
+            }
+            if initialLocation == nil, initialIndex == book.durChapterIndex, let saved = book.readConfig?.epubLocation {
                 initialLocation = try? Locator(jsonString: saved)
             }
             if initialLocation == nil, initialIndex > 0,
@@ -93,27 +269,19 @@ final class EPUBReaderModel: ObservableObject, EPUBNavigatorDelegate {
             )
             controller.delegate = self
             controller.view.accessibilityIdentifier = "reader.epub"
-            // 轻点规则和文字阅读页一致：菜单开着时任何地方轻点先收起；
-            // 菜单关着时左右各三成翻页，中间轻点：点在图片上就全屏看图，否则打开菜单。
-            controller.addObserver(.tap { [weak self] _ in
-                guard let self, self.isMenuShown() else { return false }
-                self.onMenu?(false)
-                return true
-            })
-            let adapter = DirectionalNavigationAdapter(
-                pointerPolicy: .init(edges: .horizontal, minimumHorizontalEdgeSize: 60, horizontalEdgeThresholdPercent: 0.3),
-                animatedTransition: true
-            )
-            adapter.bind(to: controller)
-            navigationAdapter = adapter
+            // 轻点规则和文字阅读页完全一样：菜单开着时任何地方轻点先收起；
+            // 菜单关着时按「点击区域设置」的九宫格动作（翻页、菜单、目录、书签……），点在图片上就全屏看图。
             controller.addObserver(.tap { [weak self] event in
                 guard let self else { return false }
-                let point = event.location
-                Task { @MainActor in
-                    if let file = await self.image(at: point) { self.onImage?(file) } else { self.onMenu?(true) }
+                if self.isMenuShown() {
+                    self.onMenu?(false)
+                    return true
                 }
+                let point = event.location
+                Task { @MainActor in await self.handleTap(at: point) }
                 return true
             })
+            navigator = controller
             var entries: [TOCEntry] = []
             func append(_ links: [ReadiumShared.Link], depth: Int) {
                 for link in links {
@@ -124,7 +292,7 @@ final class EPUBReaderModel: ObservableObject, EPUBNavigatorDelegate {
             let toc = (try? await publication.tableOfContents().get()) ?? []
             append(toc.isEmpty ? publication.readingOrder : toc, depth: 0)
             tableOfContents = entries
-            navigator = controller
+            installSwipes(on: controller)
         } catch is CancellationError {
         } catch {
             errorMessage = error.localizedDescription
@@ -160,6 +328,8 @@ final class EPUBReaderModel: ObservableObject, EPUBNavigatorDelegate {
     func navigator(_ navigator: Navigator, locationDidChange locator: Locator) {
         location = locator
         if let chapter = currentChapter { onLocationChanged?(locator, chapter) }
+        updateNativeScrolling()
+        Task { await reportPage(locator) }
     }
 
     func navigator(_ navigator: Navigator, presentError error: NavigatorError) {
@@ -277,11 +447,22 @@ struct EPUBOriginalPane: View {
     let onChapter: (Int) -> Void
     let onImage: (URL) -> Void
     let onSave: (BookChapter, String) -> Void
+    var clickActions: () -> [Int] = { [2, 0, 1, 2, 0, 1, 2, 1, 1] }
+    var onAction: (Int) -> Void = { _ in }
+    var onPage: (Int, Int, Double) -> Void = { _, _, _ in }
 
     init(book: Book, chapters: [BookChapter], initialIndex: Int, requestedIndex: Int, style: EPUBPaneStyle,
          background: UIColor, bridge: EPUBPaneBridge, isMenuShown: @escaping () -> Bool, onMenu: @escaping (Bool) -> Void,
-         onChapter: @escaping (Int) -> Void, onImage: @escaping (URL) -> Void, onSave: @escaping (BookChapter, String) -> Void) {
-        _reader = StateObject(wrappedValue: EPUBReaderModel(book: book, chapters: chapters, initialIndex: initialIndex))
+         onChapter: @escaping (Int) -> Void, onImage: @escaping (URL) -> Void, onSave: @escaping (BookChapter, String) -> Void,
+         clickActions: @escaping () -> [Int], onAction: @escaping (Int) -> Void, onPage: @escaping (Int, Int, Double) -> Void) {
+        let start = bridge.locatorJSON
+        var opened = book
+        if start == nil, bridge.ignoresSavedLocation { opened.readConfig?.epubLocation = nil }
+        _reader = StateObject(wrappedValue: EPUBReaderModel(book: opened, chapters: chapters, initialIndex: initialIndex,
+                                                            startLocatorJSON: start))
+        self.clickActions = clickActions
+        self.onAction = onAction
+        self.onPage = onPage
         self.requestedIndex = requestedIndex
         self.style = style
         self.background = background
@@ -317,6 +498,10 @@ struct EPUBOriginalPane: View {
             reader.isMenuShown = isMenuShown
             reader.onMenu = onMenu
             reader.onImage = onImage
+            reader.clickActions = clickActions
+            reader.onAction = onAction
+            reader.onPage = onPage
+            reader.pageAnimation = style.pageAnimation
             reader.onLocationChanged = { [bridge] locator, chapter in
                 bridge.locatorJSON = locator.jsonString
                 bridge.chapter = chapter
@@ -337,7 +522,10 @@ struct EPUBOriginalPane: View {
             bridge.lastChapterIndex = requestedIndex
             await reader.open(preferences: preferences)
         }
-        .onChange(of: style) { reader.apply($0.preferences) }
+        .onChange(of: style) { value in
+            reader.pageAnimation = value.pageAnimation
+            reader.apply(value.preferences)
+        }
         .onChange(of: requestedIndex) { index in
             // 目录、上一章 / 下一章：阅读页换了章节，这里跟着跳过去。
             guard index != reader.currentChapter?.index || reader.location == nil else { return }
@@ -352,7 +540,8 @@ struct EPUBOriginalPane: View {
 struct EPUBPaneStyle: Equatable {
     var fontScale: Double
     var publisherStyles: Bool
-    var scroll: Bool
+    var pageAnimation: Int
+    var scroll: Bool { pageAnimation == 3 }
     var isDark: Bool
     var background: String
     var foreground: String
@@ -381,6 +570,8 @@ final class EPUBPaneBridge: @unchecked Sendable {
     var locatorJSON: String?
     var chapter: BookChapter?
     var lastChapterIndex = -1
+    /// 从文字页切到原书排版时不用上次原书排版存下的位置，从当前章开始。
+    var ignoresSavedLocation = false
     var saveTask: Task<Void, Never>?
 
     @MainActor var chapterProgression: Double { reader?.chapterProgression ?? 0 }

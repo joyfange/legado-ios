@@ -193,6 +193,7 @@ enum OpenedURLInbox {
 final class LegadoSceneDelegate: NSObject, UIWindowSceneDelegate {
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
         let urls = connectionOptions.urlContexts.map(\.url)
+        LegadoCrashLog.mark("场景连接 代理=\(scene.delegate.map { String(describing: type(of: $0)) } ?? "无") 文件数=\(urls.count)")
         if !urls.isEmpty { LegadoCrashLog.mark("启动时带文件 \(urls.map(\.lastPathComponent).joined(separator: ","))") }
         Task { @MainActor in OpenedURLInbox.post(urls) }
     }
