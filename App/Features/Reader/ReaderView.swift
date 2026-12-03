@@ -1729,6 +1729,11 @@ struct ReaderView: View {
                 fontScale: min(max(fontSize / 18, 0.7), 2.4),
                 publisherStyles: epubPublisherStyles,
                 pageAnimation: pageAnimation,
+                lineSpacing: lineSpacing,
+                paragraphSpacing: paragraphSpacing,
+                letterSpacing: letterSpacing,
+                horizontalPadding: (paddingLeft + paddingRight) / 2,
+                fontSize: fontSize,
                 isDark: resolvedStyle.isDark,
                 background: resolvedStyle.background.readerHex,
                 foreground: resolvedStyle.foreground.readerHex

@@ -1457,39 +1457,80 @@ struct ReaderTextView: UIViewRepresentable {
         }
 
         private func animateTurn(to target: CGFloat, direction: Int, in view: UITextView) {
-            isTurningPage = true
-            let completion: (Bool) -> Void = { [weak self] _ in self?.isTurningPage = false }
-            switch parent.isEInkMode ? 4 : parent.pageAnimation {
-            case 4:
-                view.setContentOffset(CGPoint(x: 0, y: target), animated: false)
-                isTurningPage = false
-            case 0:
-                let transition = CATransition()
-                transition.duration = 0.3
-                transition.type = direction > 0 ? .reveal : .moveIn
-                transition.subtype = direction > 0 ? .fromRight : .fromLeft
-                view.layer.add(transition, forKey: "reader-cover")
-                view.setContentOffset(CGPoint(x: 0, y: target), animated: false)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.31) { [weak self] in self?.isTurningPage = false }
-            case 1:
-                let transition = CATransition()
-                transition.duration = 0.3
-                transition.type = .push
-                transition.subtype = direction > 0 ? .fromRight : .fromLeft
-                view.layer.add(transition, forKey: "reader-slide")
-                view.setContentOffset(CGPoint(x: 0, y: target), animated: false)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.31) { [weak self] in self?.isTurningPage = false }
-            case 2:
-                UIView.transition(
-                    with: view,
-                    duration: 0.38,
-                    options: direction > 0 ? .transitionCurlUp : .transitionCurlDown,
-                    animations: { view.setContentOffset(CGPoint(x: 0, y: target), animated: false) },
-                    completion: completion
-                )
-            default:
+            let mode = parent.isEInkMode ? 4 : parent.pageAnimation
+            guard mode == 0 || mode == 1 || mode == 2 else {
+                if mode == 4 {
+                    view.setContentOffset(CGPoint(x: 0, y: target), animated: false)
+                    return
+                }
+                isTurningPage = true
                 view.setContentOffset(CGPoint(x: 0, y: target), animated: true)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self] in self?.isTurningPage = false }
+                return
+            }
+            // 以前用 CATransition / 在动画里改 contentOffset：系统在动画开始时把「新页」拍成静态图，
+            // 而 UITextView 还没来得及画出新页的文字，于是滑进来的是一张只有页眉的白页（平移、滑动不对劲）。
+            // 现在先拍下旧页盖在上面，正文直接跳到新页并立刻排版画好，再让「旧页快照」和「真实的新页」一起动。
+            guard let container = view.superview,
+                  let snapshot = view.snapshotView(afterScreenUpdates: false) else {
+                view.setContentOffset(CGPoint(x: 0, y: target), animated: false)
+                return
+            }
+            isTurningPage = true
+            snapshot.frame = view.frame
+            snapshot.isUserInteractionEnabled = false
+            view.setContentOffset(CGPoint(x: 0, y: target), animated: false)
+            view.layoutIfNeeded()
+            let width = view.bounds.width
+            let done: () -> Void = { [weak self, weak view] in
+                view?.transform = .identity
+                snapshot.removeFromSuperview()
+                self?.isTurningPage = false
+            }
+            switch mode {
+            case 0:
+                // 平移（覆盖）：往后翻，旧页向左滑走、露出下面的新页；往前翻，上一页从左边盖过来。
+                if direction > 0 {
+                    container.insertSubview(snapshot, aboveSubview: view)
+                    snapshot.layer.shadowColor = UIColor.black.cgColor
+                    snapshot.layer.shadowOpacity = 0.2
+                    snapshot.layer.shadowRadius = 8
+                    snapshot.layer.shadowOffset = CGSize(width: 3, height: 0)
+                    UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseOut]) {
+                        snapshot.transform = CGAffineTransform(translationX: -width, y: 0)
+                    } completion: { _ in done() }
+                } else {
+                    container.insertSubview(snapshot, belowSubview: view)
+                    view.transform = CGAffineTransform(translationX: -width, y: 0)
+                    view.layer.shadowColor = UIColor.black.cgColor
+                    view.layer.shadowOpacity = 0.2
+                    view.layer.shadowRadius = 8
+                    UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseOut]) {
+                        view.transform = .identity
+                    } completion: { _ in
+                        view.layer.shadowOpacity = 0
+                        done()
+                    }
+                }
+            case 1:
+                // 滑动：新旧两页并排一起移动。
+                container.insertSubview(snapshot, aboveSubview: view)
+                let offset = CGFloat(direction) * width
+                view.transform = CGAffineTransform(translationX: offset, y: 0)
+                UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseOut]) {
+                    view.transform = .identity
+                    snapshot.transform = CGAffineTransform(translationX: -offset, y: 0)
+                } completion: { _ in done() }
+            default:
+                // 仿真：旧页卷起翻走，露出已经画好的新页；往前翻时新页卷下来。
+                container.insertSubview(snapshot, aboveSubview: view)
+                UIView.transition(
+                    with: container,
+                    duration: 0.4,
+                    options: [direction > 0 ? .transitionCurlUp : .transitionCurlDown, .curveEaseInOut],
+                    animations: { snapshot.removeFromSuperview() },
+                    completion: { _ in done() }
+                )
             }
         }
 

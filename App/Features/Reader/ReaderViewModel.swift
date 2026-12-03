@@ -410,8 +410,15 @@ final class ReaderViewModel: ObservableObject {
             rules: usesReplaceRules ? rules : []
         )
         title = processed.title
-        content = processed.content
-        paragraphs = Self.makeParagraphs(processed.content)
+        var body = processed.content
+        // 本地书的分部页、扉页（只有一个标题，净化时重复标题又被去掉）解析后是空的：
+        // 以前显示「正文为空」，现在这一页只显示章节标题，翻过去就是下一章。
+        if source == nil, body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !report.diagnostics.contains(where: { $0.severity == .error }) {
+            body = "\u{200B}"
+        }
+        content = body
+        paragraphs = Self.makeParagraphs(body)
         diagnostics = report.diagnostics + processed.diagnostics
         neighborRules = rules
         prepareNeighborChapters()

@@ -1,4 +1,6 @@
 import SwiftUI
+import UIKit
+import ObjectiveC
 import MachO
 import BackgroundTasks
 import UserNotifications
@@ -194,6 +196,7 @@ final class LegadoSceneDelegate: NSObject, UIWindowSceneDelegate {
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
         let urls = connectionOptions.urlContexts.map(\.url)
         LegadoCrashLog.mark("场景连接 代理=\(scene.delegate.map { String(describing: type(of: $0)) } ?? "无") 文件数=\(urls.count)")
+        if let delegate = scene.delegate, let cls = object_getClass(delegate) { SceneURLHook.install(on: cls) }
         if !urls.isEmpty { LegadoCrashLog.mark("启动时带文件 \(urls.map(\.lastPathComponent).joined(separator: ","))") }
         Task { @MainActor in OpenedURLInbox.post(urls) }
     }
@@ -263,6 +266,7 @@ extension LegadoApp {
 final class LegadoAppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         LegadoCrashLog.install()
+        SceneURLHook.install()
         // 手机上旧版存下的「反向竖屏」会让打开书时闪退，换成竖向。
         if UIDevice.current.userInterfaceIdiom == .phone, UserDefaults.standard.string(forKey: "screenOrientation") == "4" {
             UserDefaults.standard.set("1", forKey: "screenOrientation")
@@ -669,5 +673,76 @@ struct ThemeOpenPreviewSheet: View {
         case .highlightRules: "highlighter"
         case .bubbleStyle: "text.bubble"
         }
+    }
+}
+
+
+/// SwiftUI 用自己的场景代理（AppSceneDelegate），我们在 configurationForConnecting 里给的代理类不会生效
+/// （运行轨迹里「场景连接 代理=AppSceneDelegate」）。从 Telegram、微信「用其他应用打开」送来的文件
+/// 只交给它，再由它转给 onOpenURL；中间任何一环没接上，文件就丢了。
+/// 这里直接在 SwiftUI 的场景代理上挂钩：系统一送来文件就记进运行轨迹并放进待导入队列，再照常交给 SwiftUI。
+enum SceneURLHook {
+    nonisolated(unsafe) private static var installed = false
+
+    static func install() {
+        guard !installed else { return }
+        installed = true
+        let names = ["SwiftUI.AppSceneDelegate", "_TtC7SwiftUI16AppSceneDelegate", "_TtC7SwiftUIP33_AppSceneDelegate"]
+        guard let cls = names.lazy.compactMap({ NSClassFromString($0) }).first else {
+            LegadoCrashLog.mark("场景挂钩：启动时没找到 SwiftUI 场景代理，等场景连接时再挂")
+            return
+        }
+        install(on: cls)
+    }
+
+    nonisolated(unsafe) private static var hookedClasses: Set<ObjectIdentifier> = []
+
+    /// 场景连接时按实际的代理类型再挂一次（类名对不上时的兜底）。
+    static func install(on cls: AnyClass) {
+        guard !hookedClasses.contains(ObjectIdentifier(cls)) else { return }
+        hookedClasses.insert(ObjectIdentifier(cls))
+        hookOpenURLContexts(cls)
+        hookWillConnect(cls)
+        LegadoCrashLog.mark("场景挂钩已安装 \(NSStringFromClass(cls))")
+    }
+
+    private static func hookOpenURLContexts(_ cls: AnyClass) {
+        let selector = NSSelectorFromString("scene:openURLContexts:")
+        typealias Original = @convention(c) (AnyObject, Selector, UIScene, NSSet) -> Void
+        let method = class_getInstanceMethod(cls, selector)
+        let original = method.map { unsafeBitCast(method_getImplementation($0), to: Original.self) }
+        let block: @convention(block) (AnyObject, UIScene, NSSet) -> Void = { target, scene, contexts in
+            MainActor.assumeIsolated {
+                let urls = contexts.compactMap { ($0 as? UIOpenURLContext)?.url }
+                LegadoCrashLog.mark("系统送来文件 \(urls.map(\.lastPathComponent).joined(separator: ","))")
+                OpenedURLInbox.post(urls)
+            }
+            original?(target, selector, scene, contexts)
+        }
+        let implementation = imp_implementationWithBlock(block)
+        if let method {
+            method_setImplementation(method, implementation)
+        } else {
+            class_addMethod(cls, selector, implementation, "v@:@@")
+        }
+    }
+
+    private static func hookWillConnect(_ cls: AnyClass) {
+        let selector = NSSelectorFromString("scene:willConnectToSession:options:")
+        guard let method = class_getInstanceMethod(cls, selector) else { return }
+        typealias Original = @convention(c) (AnyObject, Selector, UIScene, UISceneSession, UIScene.ConnectionOptions) -> Void
+        let original = unsafeBitCast(method_getImplementation(method), to: Original.self)
+        let block: @convention(block) (AnyObject, UIScene, UISceneSession, UIScene.ConnectionOptions) -> Void = { target, scene, session, options in
+            MainActor.assumeIsolated {
+                let urls = options.urlContexts.map(\.url)
+                LegadoCrashLog.mark("场景连接（系统） 文件数=\(urls.count) \(urls.map(\.lastPathComponent).joined(separator: ","))")
+                if !urls.isEmpty {
+                    // 界面还没准备好：稍后由界面的 .task 取走。
+                    OpenedURLInbox.post(urls)
+                }
+            }
+            original(target, selector, scene, session, options)
+        }
+        method_setImplementation(method, imp_implementationWithBlock(block))
     }
 }

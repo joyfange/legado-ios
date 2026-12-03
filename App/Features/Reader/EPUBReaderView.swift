@@ -55,10 +55,6 @@ final class EPUBReaderModel: NSObject, ObservableObject, EPUBNavigatorDelegate {
 
     private func handleTap(at point: CGPoint) async {
         guard let navigator else { return }
-        if let file = await image(at: point) {
-            onImage?(file)
-            return
-        }
         let bounds = navigator.view.bounds
         let column = min(max(Int(point.x / max(bounds.width / 3, 1)), 0), 2)
         let row = min(max(Int(point.y / max(bounds.height / 3, 1)), 0), 2)
@@ -66,18 +62,37 @@ final class EPUBReaderModel: NSObject, ObservableObject, EPUBNavigatorDelegate {
         let index = row * 3 + column
         let action = index == 4 ? 0 : (actions.indices.contains(index) ? actions[index] : 0)
         switch action {
+        // 翻页区直接翻，不先等「是不是点在图片上」的查询（以前要等这一步，连点几下才翻）。
         case 1: await turn(1)
         case 2: await turn(-1)
         case -1: break
-        case 0: onMenu?(true)
+        case 0:
+            if let file = await image(at: point) { onImage?(file) } else { onMenu?(true) }
         default: onAction?(action)
         }
     }
 
+    /// 动画进行中又点了翻页：记下来，动画一结束接着翻（以前直接丢掉，要点好几下）。
+    private var queuedTurns = 0
+
     func turn(_ direction: Int) async {
-        guard let navigator, !isTurning else { return }
+        guard navigator != nil else { return }
+        if isTurning {
+            queuedTurns = max(min(queuedTurns + direction, 3), -3)
+            return
+        }
         isTurning = true
-        defer { isTurning = false }
+        await performTurn(direction)
+        while queuedTurns != 0 {
+            let next = queuedTurns > 0 ? 1 : -1
+            queuedTurns -= next
+            await performTurn(next)
+        }
+        isTurning = false
+    }
+
+    private func performTurn(_ direction: Int) async {
+        guard let navigator else { return }
         func go(animated: Bool) async -> Bool {
             let options = NavigatorGoOptions(animated: animated)
             if direction > 0 { return await navigator.goForward(options: options) }
@@ -180,25 +195,31 @@ final class EPUBReaderModel: NSObject, ObservableObject, EPUBNavigatorDelegate {
     /// 书里的版式常把插图包在固定高度、裁掉溢出的盒子里，或者用 height="100%" 的 SVG 包着封面：
     /// 在分页排版里这些盒子高度算出来很小，图片就只剩一条。统一改成按页面大小完整显示。
     func navigator(_ navigator: EPUBNavigatorViewController, setupUserScripts userContentController: WKUserContentController) {
-        let css = """
-        img, svg, image { max-width: 100% !important; max-height: 92vh !important; }
-        img { height: auto !important; object-fit: contain !important; }
-        svg { height: auto !important; }
-        svg[height="100%"], svg[height="100vh"] { height: 92vh !important; width: 100% !important; }
-        """
+        // 不用 vh：分页排版里网页刚建好时高度还是 0，按 vh 算出来的最大高度极小，
+        // 插图（例如每章开头 756×420 的题图）就被压成一条。改为按实际页面高度（像素）限制，页面尺寸变了再算一次。
         let script = """
         (function() {
           var style = document.createElement('style');
-          style.textContent = \(String(reflecting: css));
+          style.id = 'legado-media-fix';
           (document.head || document.documentElement).appendChild(style);
+          function pageHeight() {
+            var h = window.innerHeight || document.documentElement.clientHeight || 0;
+            if (h < 200) { h = (window.screen && window.screen.height) ? window.screen.height * 0.8 : 600; }
+            return Math.floor(h * 0.94);
+          }
           function fix() {
+            var h = pageHeight();
+            style.textContent =
+              'img, svg, image, video { max-width: 100% !important; max-height: ' + h + 'px !important; box-sizing: border-box !important; }' +
+              'img { height: auto !important; object-fit: contain !important; }' +
+              'svg[height="100%"], svg[height="100vh"] { height: ' + h + 'px !important; width: 100% !important; }';
             var nodes = document.querySelectorAll('img, svg');
             for (var i = 0; i < nodes.length; i++) {
               var el = nodes[i].parentElement;
               for (var depth = 0; el && el !== document.body && depth < 6; depth++) {
                 var cs = getComputedStyle(el);
                 if (cs.overflow !== 'visible' || cs.overflowY !== 'visible') { el.style.setProperty('overflow', 'visible', 'important'); }
-                if (cs.height !== 'auto' && el.clientHeight < nodes[i].getBoundingClientRect().height + 2) {
+                if (cs.height !== 'auto' && el.clientHeight + 2 < nodes[i].getBoundingClientRect().height) {
                   el.style.setProperty('height', 'auto', 'important');
                   el.style.setProperty('max-height', 'none', 'important');
                 }
@@ -206,8 +227,12 @@ final class EPUBReaderModel: NSObject, ObservableObject, EPUBNavigatorDelegate {
               }
             }
           }
-          if (document.readyState === 'loading') { document.addEventListener('DOMContentLoaded', fix); } else { fix(); }
+          fix();
+          document.addEventListener('DOMContentLoaded', fix);
           window.addEventListener('load', fix);
+          window.addEventListener('resize', fix);
+          setTimeout(fix, 300);
+          setTimeout(fix, 1200);
         })();
         """
         userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
@@ -259,12 +284,7 @@ final class EPUBReaderModel: NSObject, ObservableObject, EPUBNavigatorDelegate {
                     preferences: preferences,
                     contentInset: [.compact: (top: 22, bottom: 26), .regular: (top: 44, bottom: 44)],
                     preloadPreviousPositionCount: 2,
-                    preloadNextPositionCount: 4,
-                    readiumCSSRSProperties: CSSRSProperties(
-                        maxMediaWidth: CSSPercentLength(1.0),
-                        maxMediaHeight: CSSVhLength(88),
-                        boxSizingMedia: .borderBox
-                    )
+                    preloadNextPositionCount: 4
                 )
             )
             controller.delegate = self
@@ -541,22 +561,34 @@ struct EPUBPaneStyle: Equatable {
     var fontScale: Double
     var publisherStyles: Bool
     var pageAnimation: Int
+    /// 阅读设置里的间距（和文字页同一套）：行距、段距（pt）、字距、左右边距（pt）、字号（pt）。
+    var lineSpacing: Double = 12
+    var paragraphSpacing: Double = 2
+    var letterSpacing: Double = 0
+    var horizontalPadding: Double = 16
+    var fontSize: Double = 18
     var scroll: Bool { pageAnimation == 3 }
     var isDark: Bool
     var background: String
     var foreground: String
 
     var preferences: EPUBPreferences {
+        // 间距设置必须在「不用出版方样式」时引擎才会应用，所以这里总是关掉出版方样式，
+        // 再用「保留书里的字体和样式」决定要不要覆盖对齐、断字（书里的字体、颜色、图片、标题样式始终保留）。
+        let size = max(fontSize, 10)
         var value = EPUBPreferences(
             fontSize: fontScale,
-            publisherStyles: publisherStyles,
+            publisherStyles: false,
             scroll: scroll,
             theme: isDark ? .dark : .light
         )
         value.backgroundColor = ReadiumNavigator.Color(hex: background)
         value.textColor = ReadiumNavigator.Color(hex: foreground)
+        value.lineHeight = min(max((size * 1.25 + lineSpacing) / size, 1.0), 2.6)
+        value.paragraphSpacing = min(max(paragraphSpacing / 16, 0), 2)
+        value.letterSpacing = min(max(letterSpacing, 0), 1)
+        value.pageMargins = min(max(horizontalPadding / 16, 0.3), 4)
         if !publisherStyles {
-            value.lineHeight = 1.7
             value.textAlign = .justify
             value.hyphens = false
         }

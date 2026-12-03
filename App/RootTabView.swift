@@ -370,8 +370,9 @@ private struct BookshelfView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 60)
                         } else if bookshelfLayout == "shelf" {
+                            // 和网格、列表走同一条路：阅读页从底部滑上来（以前仿真书架是从右边推进来）。
                             BookshelfShelfView(books: displayedBooks, groupID: selectedGroup.groupId) {
-                                shelfDestination = $0
+                                BookshelfFolderStore.shared.openRequest = $0
                             }
                         } else if bookshelfLayout.hasPrefix("grid") {
                             gridSection

@@ -16,11 +16,6 @@ enum EPUBInlineContent {
     /// 和 `LocalBookService.loadContent` 一样，只是 EPUB 正文里带上真正的图片。
     static func content(service: LocalBookService, book: Book, chapter: BookChapter) throws -> ChapterContentReport {
         var report = try service.loadContent(book: book, chapter: chapter)
-        // 分部页、扉页（只有一个标题，或者标题和下一章在同一个文件里）解析出来是空的：
-        // 以前显示「正文为空」，现在显示这一页的标题，翻过去就是下一章。
-        if report.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            report.content = "\n\n\n" + chapter.title
-        }
         guard let url = URL(string: book.bookUrl), url.isFileURL, url.pathExtension.lowercased() == "epub",
               report.content.contains("【插图 "), let expression = markerExpression else { return report }
         guard let images = try? service.loadIllustrations(book: book, chapter: chapter), !images.isEmpty else { return report }
