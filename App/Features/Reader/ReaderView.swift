@@ -26,8 +26,8 @@ struct ReaderView: View {
     @State private var illustrationChapter: BookChapter?
     /// 正文里轻点的 EPUB 图片：全屏查看。
     @State private var previewImage: ReaderPreviewImage?
-    /// 打开 EPUB 时用原书排版（CSS、图片版式全保留）还是和书源的书一样的统一阅读界面。
-    @AppStorage("epubOriginalLayout") private var epubOriginalLayout = false
+    /// 本地 EPUB 用自研 CoreText 引擎显示：是否保留书里的样式（对齐、缩进、颜色、边距），是否竖排。
+    @AppStorage("epubVerticalText") private var epubVerticalText = false
     @AppStorage("epubPublisherStyles") private var epubPublisherStyles = true
     /// 原书排版正文区的当前位置（不触发界面刷新，翻页时阅读页不用整页重算）。
     @State private var epubBridge = EPUBPaneBridge()
@@ -286,18 +286,6 @@ struct ReaderView: View {
                     try? await Task.sleep(nanoseconds: UInt64(max(autoReadSpeed, 1)) * 1_000_000_000)
                     guard !Task.isCancelled, isAutoReading, !showsReaderMenu else { continue }
                     await epubBridge.reader?.turn(1)
-                }
-            }
-            .onChange(of: epubOriginalLayout) { on in
-                guard isLocalEPUB, usesEPUBLayout else { return }
-                if !on {
-                    // 关掉原书排版：文字页跳到刚才读到的位置，并按文字页保存进度。
-                    let position = readerPosition
-                    readerJumpPosition = nil
-                    DispatchQueue.main.async {
-                        readerJumpPosition = position
-                        saveProgress(immediate: true)
-                    }
                 }
             }
     }
@@ -761,12 +749,9 @@ struct ReaderView: View {
 
     @ViewBuilder private var readerContent: some View {
         if usesOriginalEPUB {
-            VStack(spacing: 0) {
-                if headerVisible { readerTipBar(isHeader: true) }
-                epubOriginalPane
-                if footerVisible { readerTipBar(isHeader: false) }
-            }
-            .coordinateSpace(name: ReaderTipCanvasView.space)
+            // 页眉页脚由引擎画在每一页里（随页面一起翻），这里不再单独放页眉页脚栏。
+            epubOriginalPane
+                .ignoresSafeArea()
         } else if let mediaURL = model.currentMediaURL {
             // 短剧 / 漫剧 / 听书：正文是一个播放地址，直接播放，下面是选集。
             ReaderMediaChapterView(
@@ -1717,8 +1702,32 @@ struct ReaderView: View {
         book.origin == "local" && URL(string: book.bookUrl)?.pathExtension.lowercased() == "epub"
     }
 
-    /// 本地 EPUB 且打开了「使用原书排版」：正文区换成按书本身版式显示的引擎。
-    private var usesOriginalEPUB: Bool { usesEPUBLayout && epubOriginalLayout && isLocalEPUB }
+    /// 本地 EPUB：正文区换成自研 CoreText 引擎（原书排版：图片、注音、标题样式都保留）。
+    private var usesOriginalEPUB: Bool { usesEPUBLayout && isLocalEPUB }
+
+    private var epubPaneStyle: EPUBPaneStyle {
+        EPUBPaneStyle(
+            fontSize: fontSize,
+            fontName: ReaderTipFont.readerFont(path: fontPath, size: CGFloat(fontSize), weight: 0)?.fontName,
+            boldText: fontWeight == 1,
+            lineSpacing: lineSpacing,
+            paragraphSpacing: paragraphSpacing,
+            letterSpacing: letterSpacing,
+            indentEm: Double(paragraphIndent.count),
+            publisherStyles: epubPublisherStyles,
+            vertical: epubVerticalText,
+            paddingLeft: paddingLeft,
+            paddingRight: paddingRight,
+            paddingTop: paddingTop,
+            paddingBottom: paddingBottom,
+            pageAnimation: pageAnimation,
+            showsHeader: headerVisible,
+            showsFooter: footerVisible,
+            backgroundColor: resolvedStyle.background,
+            textColor: resolvedStyle.foreground,
+            backgroundImage: activeBackgroundImage
+        )
+    }
 
     private var epubOriginalPane: some View {
         EPUBOriginalPane(
@@ -1726,20 +1735,7 @@ struct ReaderView: View {
             chapters: model.chapters,
             initialIndex: model.currentIndex,
             requestedIndex: model.currentIndex,
-            style: EPUBPaneStyle(
-                fontScale: min(max(fontSize / 18, 0.7), 2.4),
-                publisherStyles: epubPublisherStyles,
-                pageAnimation: pageAnimation,
-                lineSpacing: lineSpacing,
-                paragraphSpacing: paragraphSpacing,
-                letterSpacing: letterSpacing,
-                horizontalPadding: (paddingLeft + paddingRight) / 2,
-                fontSize: fontSize,
-                isDark: resolvedStyle.isDark,
-                background: resolvedStyle.background.readerHex,
-                foreground: resolvedStyle.foreground.readerHex
-            ),
-            background: resolvedStyle.background,
+            style: epubPaneStyle,
             bridge: epubBridge,
             isMenuShown: { showsReaderMenu },
             onMenu: { visible in
@@ -1765,8 +1761,6 @@ struct ReaderView: View {
                 if readerPosition != position { readerPosition = position }
             }
         )
-        // 上下滚动 ↔ 按页翻：引擎重建一次，接着当前位置读（以前切回「无动画」还能上下滑）。
-        .id("epub-original-\(pageAnimation == 3)")
     }
 
     /// 书籍操作卡片（轻点右上角封面，从顶栏下方展开，和参考应用一致）：上面是封面、书名、作者、来源、进度；
@@ -2546,23 +2540,9 @@ struct ReaderView: View {
         }
         if isLocalEPUB {
             AppearanceGroup("EPUB", prominent: true) {
-                AppearanceToggleRow(title: "使用原书排版", isOn: Binding(
-                    get: { epubOriginalLayout },
-                    set: { on in
-                        closeSettingsPanels()
-                        if on {
-                            // 打开原书排版：先按文字页存好进度，引擎从当前这一章开始（不用旧的原书排版位置）。
-                            saveProgress(immediate: true)
-                            epubBridge.locatorJSON = nil
-                            epubBridge.ignoresSavedLocation = true
-                        }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { epubOriginalLayout = on }
-                    }
-                ))
-                if epubOriginalLayout {
-                    AppearanceToggleRow(title: "保留书里的字体和样式", isOn: $epubPublisherStyles)
-                }
-                ReaderSettingsFootnote(text: "开启后按书里自带的版式、字体和图片位置显示（适合图文书、排版讲究的书），工具栏、主题、字号、翻页方式仍用阅读设置里的；关闭时用你的字体和排版。")
+                AppearanceToggleRow(title: "保留书里的样式", isOn: $epubPublisherStyles)
+                AppearanceToggleRow(title: "竖排", isOn: $epubVerticalText)
+                ReaderSettingsFootnote(text: "EPUB 使用自研排版引擎：图片、章首插图、注音、标题样式按原书显示；字号、行距、段距、边距、主题、翻页方式用阅读设置里的。关闭「保留书里的样式」后对齐、缩进统一用你的设置。")
             }
         }
         AppearanceGroup("操作", prominent: true) {
