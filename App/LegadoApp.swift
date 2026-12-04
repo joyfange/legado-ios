@@ -118,9 +118,46 @@ struct LegadoApp: App {
 
 extension LegadoApp {
     @MainActor
+    /// 看文件开头判断是不是书：EPUB 是 zip 且第一项是 mimetype=application/epub+zip；TXT 按能否解成文字判断。
+    nonisolated static func sniffBookKind(_ url: URL) -> String? {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        let head = (try? handle.read(upToCount: 4096)) ?? Data()
+        guard head.count >= 4 else { return nil }
+        if head.starts(with: [0x50, 0x4B, 0x03, 0x04]) {
+            return String(decoding: head.prefix(200), as: UTF8.self).contains("application/epub+zip") ? "epub" : nil
+        }
+        // 只有没有扩展名的文件才按文字判断成 TXT（.json 等书源、规则文件照旧走原来的导入）。
+        guard url.pathExtension.isEmpty, !head.contains(0) else { return nil }
+        if let text = String(data: head, encoding: .utf8) {
+            let first = text.trimmingCharacters(in: .whitespacesAndNewlines).first
+            return first == "{" || first == "[" ? nil : "txt"
+        }
+        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        return String(data: head, encoding: gb18030) != nil ? "txt" : nil
+    }
+
     func handleOpened(_ url: URL) async {
         LegadoCrashLog.mark("收到打开请求 \(url.isFileURL ? url.lastPathComponent : (url.scheme ?? ""))")
         guard OpenedURLInbox.claim(url) else { return }
+        var url = url
+        // 有的应用送来的文件没有扩展名或扩展名不对（例如 Telegram 的缓存名）：按内容判断是不是 EPUB / TXT，
+        // 是的话复制一份改成正确扩展名再导入，不再当成书源链接处理掉。
+        if url.isFileURL, !["epub", "txt"].contains(url.pathExtension.lowercased()),
+           !ThemeFileCodec.recognizes(url), let kind = Self.sniffBookKind(url) {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let name = url.deletingPathExtension().lastPathComponent
+            let copy = FileManager.default.temporaryDirectory
+                .appendingPathComponent((name.isEmpty ? "导入的书" : name) + "." + kind)
+            try? FileManager.default.removeItem(at: copy)
+            if (try? FileManager.default.copyItem(at: url, to: copy)) != nil {
+                LegadoCrashLog.mark("按内容识别为 \(kind)：\(url.lastPathComponent)")
+                url = copy
+            }
+        }
         if url.isFileURL && ["epub", "txt"].contains(url.pathExtension.lowercased()) {
             if !bookLibrary.hasLoaded { await bookLibrary.load() }
             bookLibrary.clearError()
@@ -293,7 +330,13 @@ enum LegadoCrashLog {
     nonisolated(unsafe) static var header: UnsafeMutablePointer<CChar>?
     nonisolated(unsafe) static var trailFD: Int32 = -1
 
+    /// 运行轨迹、闪退记录放在应用私有目录（「文件」App 里看不到）：没出错时用户什么也看不到；
+    /// 只有上次闪退时，才把报告写成「闪退日志.txt」放进「文件」→「墨卷阅读」，方便发给开发者。
     static var directory: URL {
+        FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Logs", isDirectory: true)
+    }
+    static var visibleDirectory: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
     static var crashURL: URL { directory.appendingPathComponent("闪退日志.txt") }
@@ -308,6 +351,14 @@ enum LegadoCrashLog {
     @MainActor static func install() {
         let fm = FileManager.default
         try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        // 旧版放在「文件」里的轨迹文件清掉（每次打开都多出来的「运行轨迹」）。
+        for name in ["运行轨迹.txt", "上次运行轨迹.txt", "闪退日志-已读.txt"] {
+            try? fm.removeItem(at: visibleDirectory.appendingPathComponent(name))
+        }
+        let oldCrash = visibleDirectory.appendingPathComponent("闪退日志.txt")
+        if let size = (try? fm.attributesOfItem(atPath: oldCrash.path)[.size] as? NSNumber)?.intValue, size == 0 {
+            try? fm.removeItem(at: oldCrash)
+        }
         // 上次的轨迹：最后一行不是「正常」标记，说明是被系统杀掉或闪退。
         let previousTrail = (try? String(contentsOf: trailURL, encoding: .utf8)) ?? ""
         let crashText = (try? String(contentsOf: crashURL, encoding: .utf8)) ?? ""
@@ -323,6 +374,8 @@ enum LegadoCrashLog {
             let tail = previousTrail.split(separator: "\n").suffix(40).joined(separator: "\n")
             pendingReport = (crashText.isEmpty ? "（没有捕获到信号，可能被系统直接结束）\n" : crashText)
                 + "\n—— 上次运行轨迹 ——\n" + tail
+            // 出错了才放一份到「文件」里。
+            try? pendingReport?.write(to: visibleDirectory.appendingPathComponent("闪退日志.txt"), atomically: true, encoding: .utf8)
             // 已经展示过的闪退日志改名保存，避免每次启动都弹。
             if !crashText.isEmpty {
                 let old = directory.appendingPathComponent("闪退日志-已读.txt")

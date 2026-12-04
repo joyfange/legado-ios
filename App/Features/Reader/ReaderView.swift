@@ -356,7 +356,8 @@ struct ReaderView: View {
         }
         .animation(.easeOut(duration: 0.2), value: readerNotice)
         .animation(.spring(response: 0.32, dampingFraction: 0.86), value: showsBookActions)
-        .animation(.easeOut(duration: 0.22), value: showsReaderMenu)
+        // 「无动画」翻页时菜单也不做淡入淡出：以前点一下会看到半透明的顶栏、底栏残影。
+        .animation(pageAnimation == 4 ? nil : .easeOut(duration: 0.22), value: showsReaderMenu)
         .onAppear {
             LegadoCrashLog.mark("阅读页出现 翻页 \(pageAnimation) 主题 \(theme) 方向 \(screenOrientation) 亮度 \(storedReaderBrightness) 简繁 \(chineseConverterType)")
             activity.beginReading(book)
@@ -1742,7 +1743,7 @@ struct ReaderView: View {
             bridge: epubBridge,
             isMenuShown: { showsReaderMenu },
             onMenu: { visible in
-                withAnimation(.easeOut(duration: 0.22)) { showsReaderMenu = visible }
+                withAnimation(pageAnimation == 4 ? nil : .easeOut(duration: 0.22)) { showsReaderMenu = visible }
             },
             onChapter: { index in
                 guard index != model.currentIndex, model.chapters.indices.contains(index) else { return }

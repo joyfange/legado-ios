@@ -99,48 +99,26 @@ final class EPUBReaderModel: NSObject, ObservableObject, EPUBNavigatorDelegate {
             return await navigator.goBackward(options: options)
         }
         switch pageAnimation {
-        case 1, 3:
+        case 3:
             _ = await go(animated: true)
-        case 4:
-            _ = await go(animated: false)
-        default:
-            // 仿真、平移：先拍下当前页，瞬间翻到下一页，再让拍下的旧页卷起 / 滑走。
-            let container = navigator.view!
-            guard let snapshot = container.snapshotView(afterScreenUpdates: false) else {
+        case 0, 1, 2:
+            // 覆盖、滑动、仿真：整页（含页眉页脚）一起动，和文字页同一套动画。
+            guard let view = navigator.view, let session = PageTurnAnimator.begin(from: view) else {
                 _ = await go(animated: false)
                 return
             }
-            snapshot.frame = container.bounds
-            container.addSubview(snapshot)
             guard await go(animated: false) else {
-                snapshot.removeFromSuperview()
+                PageTurnAnimator.cancel(session)
                 return
             }
-            try? await Task.sleep(nanoseconds: 40_000_000)
-            if pageAnimation == 2 {
-                await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-                    UIView.transition(with: container, duration: 0.42,
-                                      options: [direction > 0 ? .transitionCurlUp : .transitionCurlDown, .curveEaseInOut],
-                                      animations: { snapshot.removeFromSuperview() },
-                                      completion: { _ in done.resume() })
-                }
-            } else {
-                snapshot.layer.shadowColor = UIColor.black.cgColor
-                snapshot.layer.shadowOpacity = 0.18
-                snapshot.layer.shadowRadius = 8
-                await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-                    UIView.animate(withDuration: 0.28, delay: 0, options: .curveEaseOut, animations: {
-                        snapshot.transform = CGAffineTransform(translationX: (direction > 0 ? -1 : 1) * container.bounds.width, y: 0)
-                    }, completion: { _ in
-                        snapshot.removeFromSuperview()
-                        done.resume()
-                    })
-                }
-            }
+            // 网页翻到新页后要一两帧才画出来，多等一会再拍新页。
+            await PageTurnAnimator.finish(session, mode: pageAnimation, direction: direction, settleDelay: 90_000_000)
+        default:
+            _ = await go(animated: false)
         }
     }
 
-    /// 只有「滑动」「上下滚动」用引擎自带的拖动；其他翻页方式关掉拖动，左右轻扫由这里按所选动画翻页。
+    /// 只有「上下滚动」用引擎自带的拖动；其他翻页方式关掉拖动（引擎拖动只移动正文，页眉页脚不动），左右轻扫由这里按所选动画整页翻。
     private func installSwipes(on controller: EPUBNavigatorViewController) {
         for direction in [UISwipeGestureRecognizer.Direction.left, .right] {
             let swipe = UISwipeGestureRecognizer(target: self, action: #selector(swiped(_:)))
@@ -152,7 +130,7 @@ final class EPUBReaderModel: NSObject, ObservableObject, EPUBNavigatorDelegate {
     }
 
     @objc private func swiped(_ gesture: UISwipeGestureRecognizer) {
-        guard pageAnimation != 1, pageAnimation != 3, !isMenuShown() else { return }
+        guard pageAnimation != 3, !isMenuShown() else { return }
         Task { await turn(gesture.direction == .left ? 1 : -1) }
     }
 
@@ -160,7 +138,7 @@ final class EPUBReaderModel: NSObject, ObservableObject, EPUBNavigatorDelegate {
 
     func updateNativeScrolling() {
         guard let view = navigator?.view else { return }
-        if pageAnimation == 1 || pageAnimation == 3 {
+        if pageAnimation == 3 {
             for scroll in disabledScrollViews.allObjects { scroll.isScrollEnabled = true }
             disabledScrollViews.removeAllObjects()
             return
@@ -284,7 +262,15 @@ final class EPUBReaderModel: NSObject, ObservableObject, EPUBNavigatorDelegate {
                     preferences: preferences,
                     contentInset: [.compact: (top: 22, bottom: 26), .regular: (top: 44, bottom: 44)],
                     preloadPreviousPositionCount: 2,
-                    preloadNextPositionCount: 4
+                    preloadNextPositionCount: 4,
+                    // 图片最大高度用像素，不用默认的 95vh：引擎预加载相邻章节时网页高度还是 0，
+                    // 按 vh 算出来的上限几乎为 0，章首题图就被压成一条（引擎自带样式带 !important，排在我们的样式之后，
+                    // 所以只能从这里改它的变量）。
+                    readiumCSSRSProperties: CSSRSProperties(
+                        maxMediaWidth: CSSPercentLength(1.0),
+                        maxMediaHeight: CSSPxLength(Double(UIScreen.main.bounds.height) * 0.72),
+                        boxSizingMedia: .borderBox
+                    )
                 )
             )
             controller.delegate = self
