@@ -117,7 +117,6 @@ struct LegadoApp: App {
 
 
 extension LegadoApp {
-    @MainActor
     /// 看文件开头判断是不是书：EPUB 是 zip 且第一项是 mimetype=application/epub+zip；TXT 按能否解成文字判断。
     nonisolated static func sniffBookKind(_ url: URL) -> String? {
         let scoped = url.startAccessingSecurityScopedResource()
@@ -139,6 +138,7 @@ extension LegadoApp {
         return String(data: head, encoding: gb18030) != nil ? "txt" : nil
     }
 
+    @MainActor
     func handleOpened(_ url: URL) async {
         LegadoCrashLog.mark("收到打开请求 \(url.isFileURL ? url.lastPathComponent : (url.scheme ?? ""))")
         guard OpenedURLInbox.claim(url) else { return }
