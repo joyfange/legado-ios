@@ -36,6 +36,9 @@ final class EPUBPageView: UIView {
     var chrome: EPUBPageChrome
     var part: Part
     let publication: EPUBPublication?
+    /// 朗读中的句段（本章字符范围）：画浅色底，跟读时看得出读到哪里。
+    var highlight: NSRange?
+    var highlightColor: UIColor = UIColor.systemYellow.withAlphaComponent(0.28)
 
     init(publication: EPUBPublication?, geometry: EPUBPageGeometry, appearance: EPUBPageAppearance,
          chrome: EPUBPageChrome, part: Part = .full) {
@@ -76,9 +79,12 @@ final class EPUBPageView: UIView {
             return
         }
         if part == .full { drawChrome() }
-        guard let frame = page.frame else { return }
         let origin = part == .contentOnly ? CGPoint(x: geometry.contentRect.minX, y: 0) : geometry.contentRect.origin
-        drawFrame(frame, at: origin, height: geometry.contentRect.height, context: context)
+        if let frame = page.frame {
+            drawFrame(frame, at: origin, height: geometry.contentRect.height, context: context)
+        } else if !page.lines.isEmpty {
+            drawLines(page.lines, at: origin, height: geometry.contentRect.height, context: context)
+        }
     }
 
     private func drawBackground(_ context: CGContext) {
@@ -137,16 +143,81 @@ final class EPUBPageView: UIView {
         return formatter
     }()
 
-    /// 整页图片：按整个屏幕等比缩放居中，不裁切、不压扁。
+    /// 整页图片：封面 / 插图页按整个屏幕等比完整显示（不裁切、不压扁）；
+    /// 卷首背景图（background-size: cover）等比铺满整个屏幕，多出的部分居中裁掉。
     private func drawFullPageImage(_ run: EPUBImageRun, context: CGContext) {
         let scale = window?.screen.scale ?? UIScreen.main.scale
-        let maxPixel = Int(max(bounds.width, bounds.height) * scale)
-        guard let image = publication?.image(at: run.path, maxPixel: maxPixel) else { return }
+        let maxPixel = Int(max(bounds.width, bounds.height) * scale * (run.fill ? 1.25 : 1))
+        guard let image = publication?.image(at: run.path, maxPixel: max(maxPixel, 64)) else { return }
         let size = CGSize(width: image.width, height: image.height)
-        let fit = min(bounds.width / size.width, bounds.height / size.height)
-        let target = CGRect(x: (bounds.width - size.width * fit) / 2, y: (bounds.height - size.height * fit) / 2,
-                            width: size.width * fit, height: size.height * fit)
+        guard size.width > 0, size.height > 0 else { return }
+        let factor = run.fill ? max(bounds.width / size.width, bounds.height / size.height)
+                              : min(bounds.width / size.width, bounds.height / size.height)
+        let target = CGRect(x: (bounds.width - size.width * factor) / 2, y: (bounds.height - size.height * factor) / 2,
+                            width: size.width * factor, height: size.height * factor)
+        context.saveGState()
+        context.clip(to: bounds)
+        context.interpolationQuality = .high
         UIImage(cgImage: image).draw(in: target)
+        context.restoreGState()
+    }
+
+    /// 横排：逐行逐段（CTRun）绘制。
+    /// 每段文字之前都把填充色重设为主题文字颜色——CoreText 画带颜色的段（红色标题、绿色强调）时会把
+    /// 上下文的填充色改掉且不恢复，之后「使用上下文颜色」的正文就跟着变红（章首页整页红字的原因）。
+    private func drawLines(_ lines: [EPUBLaidLine], at origin: CGPoint, height: CGFloat, context: CGContext) {
+        context.saveGState()
+        context.translateBy(x: origin.x, y: origin.y + height)
+        context.scaleBy(x: 1, y: -1)
+        context.textMatrix = .identity
+        let themeColor = appearance.text.cgColor
+        if let highlight, highlight.length > 0 {
+            context.setFillColor(highlightColor.cgColor)
+            for item in lines {
+                let intersection = NSIntersectionRange(item.range, highlight)
+                guard intersection.length > 0 else { continue }
+                let start = CTLineGetOffsetForStringIndex(item.line, intersection.location, nil)
+                var end = CTLineGetOffsetForStringIndex(item.line, NSMaxRange(intersection), nil)
+                if NSMaxRange(intersection) >= NSMaxRange(item.range) { end = max(end, item.width - CGFloat(CTLineGetTrailingWhitespaceWidth(item.line))) }
+                let y = height - item.baseline - item.descent
+                context.fill(CGRect(x: item.x + start - 1, y: y - 1, width: max(end - start, 2) + 2, height: item.ascent + item.descent + 2))
+            }
+        }
+        let rubyKey = kCTRubyAnnotationAttributeName as String
+        let underlineKey = kCTUnderlineStyleAttributeName as String
+        let colorKey = kCTForegroundColorAttributeName as String
+        for item in lines {
+            let baselineY = height - item.baseline
+            guard let runs = CTLineGetGlyphRuns(item.line) as? [CTRun] else { continue }
+            let hasRuby = runs.contains { (CTRunGetAttributes($0) as NSDictionary)[rubyKey] != nil }
+            if hasRuby {
+                // 注音由 CTLineDraw 一起画（CTRunDraw 不画注音）。
+                context.setFillColor(themeColor)
+                context.textPosition = CGPoint(x: item.x, y: baselineY)
+                CTLineDraw(item.line, context)
+                continue
+            }
+            for run in runs {
+                let attributes = CTRunGetAttributes(run) as NSDictionary
+                if attributes[EPUBAttribute.image.rawValue] != nil { continue }
+                context.setFillColor(themeColor)
+                context.setStrokeColor(themeColor)
+                context.textPosition = CGPoint(x: item.x, y: baselineY)
+                CTRunDraw(run, context, CFRange(location: 0, length: 0))
+                if let style = attributes[underlineKey] as? NSNumber, style.intValue != 0 {
+                    // CTRunDraw 不画下划线：自己画。
+                    let range = CTRunGetStringRange(run)
+                    let x0 = CTLineGetOffsetForStringIndex(item.line, range.location, nil)
+                    let x1 = CTLineGetOffsetForStringIndex(item.line, range.location + range.length, nil)
+                    let runColor = attributes[colorKey].map { $0 as! CGColor } ?? themeColor
+                    context.setFillColor(runColor)
+                    context.fill(CGRect(x: item.x + x0, y: baselineY - max(item.descent * 0.55, 1.5), width: max(x1 - x0, 0), height: 0.8))
+                }
+            }
+        }
+        context.setFillColor(themeColor)
+        drawImages(Self.imageRuns(lines: lines, height: height), context: context)
+        context.restoreGState()
     }
 
     private func drawFrame(_ frame: CTFrame, at origin: CGPoint, height: CGFloat, context: CGContext) {
@@ -157,13 +228,13 @@ final class EPUBPageView: UIView {
         context.setFillColor(appearance.text.cgColor)
         context.setStrokeColor(appearance.text.cgColor)
         CTFrameDraw(frame, context)
-        drawImages(in: frame, context: context)
+        drawImages(Self.imageRuns(in: frame), context: context)
         context.restoreGState()
     }
 
-    private func drawImages(in frame: CTFrame, context: CGContext) {
+    private func drawImages(_ items: [(EPUBImageRun, CGRect)], context: CGContext) {
         let scale = window?.screen.scale ?? UIScreen.main.scale
-        for (run, rect) in Self.imageRuns(in: frame) where !run.fullPage {
+        for (run, rect) in items where !run.fullPage {
             let maxPixel = Int(max(rect.width, rect.height) * scale)
             guard let image = publication?.image(at: run.path, maxPixel: max(maxPixel, 32)) else { continue }
             // CoreText 坐标（y 向上）里直接画 CGImage 正好是正的。
@@ -172,7 +243,26 @@ final class EPUBPageView: UIView {
         }
     }
 
-    /// 本页里的图片和它们在 CoreText 坐标里的位置。
+    /// 横排页里的图片和它们在 CoreText 坐标（y 向上，原点在正文区左下角）里的位置。
+    static func imageRuns(lines: [EPUBLaidLine], height: CGFloat) -> [(EPUBImageRun, CGRect)] {
+        var result: [(EPUBImageRun, CGRect)] = []
+        let key = EPUBAttribute.image.rawValue
+        for item in lines {
+            guard let runs = CTLineGetGlyphRuns(item.line) as? [CTRun] else { continue }
+            for run in runs {
+                guard let image = (CTRunGetAttributes(run) as NSDictionary)[key] as? EPUBImageRun else { continue }
+                var ascent: CGFloat = 0
+                var descent: CGFloat = 0
+                let width = CGFloat(CTRunGetTypographicBounds(run, CFRange(location: 0, length: 0), &ascent, &descent, nil))
+                let x = CTLineGetOffsetForStringIndex(item.line, CTRunGetStringRange(run).location, nil)
+                let baselineY = height - item.baseline
+                result.append((image, CGRect(x: item.x + x, y: baselineY - descent, width: width, height: ascent + descent)))
+            }
+        }
+        return result
+    }
+
+    /// 竖排页里的图片和它们在 CoreText 坐标里的位置。
     static func imageRuns(in frame: CTFrame) -> [(EPUBImageRun, CGRect)] {
         guard let lines = CTFrameGetLines(frame) as? [CTLine], !lines.isEmpty else { return [] }
         var origins = [CGPoint](repeating: .zero, count: lines.count)
@@ -206,18 +296,37 @@ final class EPUBPageView: UIView {
     func hit(at point: CGPoint) -> Hit {
         guard let page else { return Hit() }
         if let image = page.fullPageImage { return Hit(link: nil, image: image) }
-        guard let frame = page.frame, let layout else { return Hit() }
+        guard let layout else { return Hit() }
         let rect = part == .contentOnly
             ? CGRect(x: geometry.contentRect.minX, y: 0, width: geometry.contentRect.width, height: geometry.contentRect.height)
             : geometry.contentRect
         let local = CGPoint(x: point.x - rect.minX, y: rect.height - (point.y - rect.minY))
+        let string = layout.content.attributedString
+        if page.frame == nil {
+            for (image, imageRect) in Self.imageRuns(lines: page.lines, height: rect.height) where imageRect.insetBy(dx: -6, dy: -6).contains(local) {
+                return Hit(link: nil, image: image)
+            }
+            for item in page.lines {
+                let baselineY = rect.height - item.baseline
+                let box = CGRect(x: item.x, y: baselineY - item.descent - 4, width: item.width, height: item.ascent + item.descent + 8)
+                guard box.contains(local) else { continue }
+                let stringIndex = CTLineGetStringIndexForPosition(item.line, CGPoint(x: local.x - item.x, y: 0))
+                for candidate in [stringIndex, stringIndex - 1] where candidate >= 0 && candidate < string.length {
+                    if let link = string.attribute(EPUBAttribute.link, at: candidate, effectiveRange: nil) as? EPUBLinkTarget {
+                        return Hit(link: link, image: nil)
+                    }
+                }
+                return Hit()
+            }
+            return Hit()
+        }
+        guard let frame = page.frame else { return Hit() }
         for (image, imageRect) in Self.imageRuns(in: frame) where imageRect.insetBy(dx: -6, dy: -6).contains(local) {
             return Hit(link: nil, image: image)
         }
         guard let lines = CTFrameGetLines(frame) as? [CTLine], !lines.isEmpty else { return Hit() }
         var origins = [CGPoint](repeating: .zero, count: lines.count)
         CTFrameGetLineOrigins(frame, CFRange(location: 0, length: 0), &origins)
-        let string = layout.content.attributedString
         for (index, line) in lines.enumerated() {
             var ascent: CGFloat = 0
             var descent: CGFloat = 0

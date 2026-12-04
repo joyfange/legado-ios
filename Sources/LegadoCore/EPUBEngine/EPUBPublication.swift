@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreText
 import Foundation
 import ImageIO
 import SwiftSoup
@@ -56,6 +57,7 @@ public final class EPUBPublication: @unchecked Sendable {
     private let imageCache = NSCache<NSString, CGImage>()
     private var imageSizes: [String: CGSize] = [:]
     private var styleSheets: [String: EPUBStyleSheet] = [:]
+    private var fontDescriptors: [String: FontBox] = [:]
     static let resourceLimit = 48 * 1_024 * 1_024
 
     public convenience init(url: URL) throws {
@@ -232,14 +234,53 @@ public final class EPUBPublication: @unchecked Sendable {
     }
 
     func styleSheet(at path: String) -> EPUBStyleSheet {
+        styleSheet(at: path, depth: 0)
+    }
+
+    /// 读样式表：@import 的样式表排在前面（层叠顺序和浏览器一致），@font-face 的字体地址换算成书内路径。
+    private func styleSheet(at path: String, depth: Int) -> EPUBStyleSheet {
         lock.lock()
         if let sheet = styleSheets[path] { lock.unlock(); return sheet }
         lock.unlock()
-        let sheet = (try? text(at: path)).map { EPUBStyleSheet.parse($0) } ?? EPUBStyleSheet()
+        let parsed = (try? text(at: path)).map { EPUBStyleSheet.parse($0) } ?? EPUBStyleSheet()
+        var sheet = EPUBStyleSheet()
+        if depth < 4 {
+            for href in parsed.imports {
+                guard let ref = Self.resolve(href, relativeTo: path), ref.path != path else { continue }
+                sheet.append(styleSheet(at: ref.path, depth: depth + 1))
+            }
+        }
+        var own = parsed
+        own.fontFaces = parsed.fontFaces.map { face in
+            var resolved = face
+            resolved.sources = face.sources.compactMap { Self.resolve($0, relativeTo: path)?.path }
+            return resolved
+        }
+        sheet.append(own)
         lock.lock()
         styleSheets[path] = sheet
         lock.unlock()
         return sheet
+    }
+
+    /// 书里自带的字体文件（@font-face）→ CoreText 字体描述（只在本进程内使用，不注册到系统）。
+    public func fontDescriptor(at path: String) -> CTFontDescriptor? {
+        lock.lock()
+        if let cached = fontDescriptors[path] { lock.unlock(); return cached.descriptor }
+        lock.unlock()
+        var descriptor: CTFontDescriptor?
+        if contains(path), let data = try? self.data(at: path), data.count < 32 * 1_024 * 1_024 {
+            descriptor = CTFontManagerCreateFontDescriptorFromData(data as CFData)
+        }
+        lock.lock()
+        fontDescriptors[path] = FontBox(descriptor: descriptor)
+        lock.unlock()
+        return descriptor
+    }
+
+    private final class FontBox {
+        let descriptor: CTFontDescriptor?
+        init(descriptor: CTFontDescriptor?) { self.descriptor = descriptor }
     }
 
     /// 全书进度（0～1）：按 spine 各文件字节数估算，不需要排版整本书。

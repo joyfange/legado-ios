@@ -2,21 +2,40 @@ import CoreGraphics
 import CoreText
 import Foundation
 
-/// 一页：正文的字符范围 + 排好的 CTFrame；整页图片页没有 CTFrame。
+/// 排好的一行（横排）：CTLine + 行首位置。baseline 从正文区顶部往下量（UIKit 方向）。
+public struct EPUBLaidLine: @unchecked Sendable {
+    public let line: CTLine
+    public let range: NSRange
+    public let x: CGFloat
+    public let baseline: CGFloat
+    public let ascent: CGFloat
+    public let descent: CGFloat
+    public let width: CGFloat
+}
+
+/// 一页：正文的字符范围 + 排好的行（横排）或 CTFrame（竖排）；整页图片页两者都没有。
 public final class EPUBPage: @unchecked Sendable {
     public let index: Int
     public let range: NSRange
+    /// 竖排用 CTFramesetter 排的 CTFrame。
     public let frame: CTFrame?
+    /// 横排用自研逐行排版（中文禁则、标点挤压、行高可控）排好的行。
+    public let lines: [EPUBLaidLine]
     public let fullPageImage: EPUBImageRun?
     /// 本页文字实际占用的高度（上下滚动模式按它排列，章末短页不留大片空白）。
     public let usedHeight: CGFloat
 
-    init(index: Int, range: NSRange, frame: CTFrame?, fullPageImage: EPUBImageRun?, usedHeight: CGFloat) {
+    init(index: Int, range: NSRange, frame: CTFrame?, lines: [EPUBLaidLine] = [], fullPageImage: EPUBImageRun?, usedHeight: CGFloat) {
         self.index = index
         self.range = range
         self.frame = frame
+        self.lines = lines
         self.fullPageImage = fullPageImage
         self.usedHeight = usedHeight
+    }
+
+    func with(index: Int, range: NSRange) -> EPUBPage {
+        EPUBPage(index: index, range: range, frame: frame, lines: lines, fullPageImage: fullPageImage, usedHeight: usedHeight)
     }
 }
 
@@ -49,10 +68,7 @@ public final class EPUBChapterLayout: @unchecked Sendable {
     /// 本页开头在本章里的比例（0～1）。
     public func fraction(ofPage index: Int) -> Double {
         guard pages.indices.contains(index), content.length > 0 else { return 0 }
-        if index == pages.count - 1 && pages.count > 1 && index > 0 {
-            return min(Double(pages[index].range.location) / Double(content.length), 1)
-        }
-        return Double(pages[index].range.location) / Double(content.length)
+        return min(Double(pages[index].range.location) / Double(content.length), 1)
     }
 
     public func offset(forFraction fraction: Double) -> Int {
@@ -60,8 +76,11 @@ public final class EPUBChapterLayout: @unchecked Sendable {
     }
 }
 
-/// 自研 EPUB 引擎（第 3 层）：CTFramesetter 分页。
-/// 强制分页点（整页图片、page-break-before）把章节分成几段，每段用同一个 framesetter 连续取 CTFrame。
+/// 自研 EPUB 引擎（第 3 层）：分页。
+/// 横排：CTTypesetter 逐行断行，断点按中文禁则调整（行首不放「，。」」，行尾不放「「（」，「……」「——」不拆开），
+///       非段末行两端对齐；行距、段距由排版设置决定；标题不单独留在页底。
+/// 竖排：CTFramesetter（从右往左逐列）。
+/// 强制分页点（整页图片、page-break-before）把章节分成几段，每段单独分页。
 public enum EPUBPaginator {
     public static func layout(content: EPUBChapterContent, typesetting: EPUBTypesetting) -> EPUBChapterLayout {
         let string = content.attributedString
@@ -71,69 +90,226 @@ public enum EPUBPaginator {
             return EPUBChapterLayout(content: content, typesetting: typesetting,
                                      pages: [EPUBPage(index: 0, range: NSRange(location: 0, length: 0), frame: nil, fullPageImage: nil, usedHeight: 0)])
         }
-        let framesetter = CTFramesetterCreateWithAttributedString(string as CFAttributedString)
-        let path = CGPath(rect: CGRect(origin: .zero, size: size), transform: nil)
-        let frameAttributes: CFDictionary? = typesetting.vertical
-            ? [kCTFrameProgressionAttributeName: NSNumber(value: CTFrameProgression.rightToLeft.rawValue)] as CFDictionary
-            : nil
         let text = string.string as NSString
         var cuts = content.breaks.filter { $0 > 0 && $0 < length }
         cuts.append(length)
         var pages: [EPUBPage] = []
         var segmentStart = 0
+        let typesetter = typesetting.vertical ? nil : CTTypesetterCreateWithAttributedString(string as CFAttributedString)
+        let framesetter = typesetting.vertical ? CTFramesetterCreateWithAttributedString(string as CFAttributedString) : nil
         for segmentEnd in Array(Set(cuts)).sorted() where segmentEnd > segmentStart {
-            // 整页图片段
-            if let image = fullPageImage(in: string, range: NSRange(location: segmentStart, length: segmentEnd - segmentStart)) {
-                pages.append(EPUBPage(index: pages.count, range: NSRange(location: segmentStart, length: segmentEnd - segmentStart),
-                                      frame: nil, fullPageImage: image, usedHeight: size.height))
-                segmentStart = segmentEnd
-                continue
-            }
-            var location = segmentStart
-            var guardCount = 0
-            while location < segmentEnd && guardCount < 100_000 {
-                guardCount += 1
-                var frame = CTFramesetterCreateFrame(framesetter, CFRange(location: location, length: segmentEnd - location), path, frameAttributes)
-                var visible = CTFrameGetVisibleStringRange(frame)
-                if visible.length <= 0 {
-                    // 一行比整页还高（极少见）：放宽高度排一行，绘制时超出部分被裁掉，不会卡死。
-                    let tall = CGPath(rect: CGRect(x: 0, y: 0, width: size.width, height: size.height * 4), transform: nil)
-                    frame = CTFramesetterCreateFrame(framesetter, CFRange(location: location, length: 1), tall, frameAttributes)
-                    visible = CFRange(location: location, length: 1)
-                }
-                let range = NSRange(location: location, length: visible.length)
-                location += visible.length
-                if isBlank(text, range: range) && !(pages.isEmpty && location >= segmentEnd && segmentEnd == length) {
-                    continue
-                }
-                pages.append(EPUBPage(index: pages.count, range: range, frame: frame, fullPageImage: nil,
-                                      usedHeight: usedHeight(frame, height: size.height, vertical: typesetting.vertical)))
+            let segment = NSRange(location: segmentStart, length: segmentEnd - segmentStart)
+            if let image = fullPageImage(in: string, range: segment) {
+                pages.append(EPUBPage(index: pages.count, range: segment, frame: nil, fullPageImage: image, usedHeight: size.height))
+            } else if let typesetter {
+                pages += layoutLines(string: string, text: text, typesetter: typesetter, segment: segment, size: size)
+            } else if let framesetter {
+                pages += layoutFrames(text: text, framesetter: framesetter, segment: segment, size: size, isLastSegment: segmentEnd == length && pages.isEmpty)
             }
             segmentStart = segmentEnd
         }
         if pages.isEmpty {
-            let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: length), path, frameAttributes)
-            pages.append(EPUBPage(index: 0, range: NSRange(location: 0, length: length), frame: frame, fullPageImage: nil, usedHeight: size.height))
+            pages.append(EPUBPage(index: 0, range: NSRange(location: 0, length: length), frame: nil, fullPageImage: nil, usedHeight: 0))
         }
-        // 空白页被跳过时，后一页的起点前移到前一页末尾，保证每个偏移都有所属页。
+        // 每个偏移都要有所属页：首页从 0 开始，末页到结尾，相邻页首尾衔接（被跳过的空白并入前一页）。
         var normalized: [EPUBPage] = []
         for (index, page) in pages.enumerated() {
             let start = index == 0 ? 0 : page.range.location
-            let end = index == pages.count - 1 ? length : NSMaxRange(page.range)
-            normalized.append(EPUBPage(index: index, range: NSRange(location: start, length: max(end - start, 0)),
-                                       frame: page.frame, fullPageImage: page.fullPageImage, usedHeight: page.usedHeight))
-        }
-        // 相邻页首尾衔接
-        for index in normalized.indices.dropFirst() {
-            let previous = normalized[index - 1]
-            let current = normalized[index]
-            if NSMaxRange(previous.range) != current.range.location {
-                normalized[index - 1] = EPUBPage(index: previous.index,
-                                                 range: NSRange(location: previous.range.location, length: current.range.location - previous.range.location),
-                                                 frame: previous.frame, fullPageImage: previous.fullPageImage, usedHeight: previous.usedHeight)
-            }
+            let end = index == pages.count - 1 ? length : pages[index + 1].range.location
+            normalized.append(page.with(index: index, range: NSRange(location: start, length: max(end - start, 0))))
         }
         return EPUBChapterLayout(content: content, typesetting: typesetting, pages: normalized)
+    }
+
+    // MARK: - 横排逐行
+
+    struct ParagraphMetrics {
+        var alignment: CTTextAlignment = .natural
+        var firstIndent: CGFloat = 0
+        var headIndent: CGFloat = 0
+        var tailIndent: CGFloat = 0
+        var lineSpacing: CGFloat = 0
+        var spacingBefore: CGFloat = 0
+        var spacingAfter: CGFloat = 0
+
+        init(_ style: CTParagraphStyle?) {
+            guard let style else { return }
+            func float(_ spec: CTParagraphStyleSpecifier) -> CGFloat {
+                var value: CGFloat = 0
+                _ = CTParagraphStyleGetValueForSpecifier(style, spec, MemoryLayout<CGFloat>.size, &value)
+                return value
+            }
+            var align = CTTextAlignment.natural
+            _ = CTParagraphStyleGetValueForSpecifier(style, .alignment, MemoryLayout<CTTextAlignment>.size, &align)
+            alignment = align
+            firstIndent = float(.firstLineHeadIndent)
+            headIndent = float(.headIndent)
+            tailIndent = abs(float(.tailIndent))
+            lineSpacing = float(.minimumLineSpacing)
+            spacingBefore = float(.paragraphSpacingBefore)
+            spacingAfter = float(.paragraphSpacing)
+        }
+    }
+
+    /// 一行的断点：先让 CoreText 按宽度建议（已遵守 Unicode 断行规则），再按中文禁则往前挪。
+    static func lineBreak(typesetter: CTTypesetter, text: NSString, start: Int, end: Int, width: CGFloat) -> Int {
+        var count = CTTypesetterSuggestLineBreak(typesetter, start, Double(max(width, 1)))
+        if count <= 0 { count = 1 }
+        var breakAt = min(start + count, end)
+        guard breakAt < end else { return breakAt }
+        // 断点后面只剩段尾换行：整段放得下。
+        if breakAt == end - 1, text.character(at: breakAt) == 0x0A { return end }
+        var adjusted = breakAt
+        var steps = 0
+        while adjusted - start > 1, steps < 4, EPUBCJKRules.breakViolates(text, at: adjusted) {
+            adjusted -= 1
+            steps += 1
+        }
+        if adjusted - start >= 1, !EPUBCJKRules.breakViolates(text, at: adjusted) { breakAt = adjusted }
+        // 不把一个字（代理对、组合字符）拆开。
+        let composed = text.rangeOfComposedCharacterSequence(at: breakAt)
+        if composed.location < breakAt, composed.location > start { breakAt = composed.location }
+        return breakAt
+    }
+
+    static func layoutLines(string: NSAttributedString, text: NSString, typesetter: CTTypesetter,
+                            segment: NSRange, size: CGSize) -> [EPUBPage] {
+        var pages: [EPUBPage] = []
+        var lines: [EPUBLaidLine] = []
+        var pageStart = segment.location
+        var y: CGFloat = 0            // 本页已用高度
+        var pendingSpacing: CGFloat = 0
+        let segmentEnd = NSMaxRange(segment)
+
+        func flush(endingAt end: Int) {
+            guard !lines.isEmpty || end > pageStart else { return }
+            let range = NSRange(location: pageStart, length: max(end - pageStart, 0))
+            let used = lines.last.map { $0.baseline + $0.descent } ?? 0
+            if !lines.isEmpty || !isBlank(text, range: range) {
+                pages.append(EPUBPage(index: pages.count, range: range, frame: nil, lines: lines, fullPageImage: nil, usedHeight: min(used, size.height)))
+            }
+            lines = []
+            pageStart = end
+            y = 0
+        }
+
+        var paragraphStart = segment.location
+        while paragraphStart < segmentEnd {
+            // 段落范围（含段尾换行）
+            var paragraphEnd = paragraphStart
+            while paragraphEnd < segmentEnd, text.character(at: paragraphEnd) != 0x0A { paragraphEnd += 1 }
+            if paragraphEnd < segmentEnd { paragraphEnd += 1 }
+            let style = string.attribute(EPUBAttribute.paragraph, at: paragraphStart, effectiveRange: nil)
+            let metrics = ParagraphMetrics(style.map { $0 as! CTParagraphStyle })
+            pendingSpacing += metrics.spacingBefore
+
+            var lineStart = paragraphStart
+            var firstLine = true
+            var paragraphLines: [(range: NSRange, line: CTLine, x: CGFloat, ascent: CGFloat, descent: CGFloat, width: CGFloat)] = []
+            while lineStart < paragraphEnd {
+                let indent = firstLine ? metrics.firstIndent : metrics.headIndent
+                let available = max(size.width - indent - metrics.tailIndent, 12)
+                let breakAt = lineBreak(typesetter: typesetter, text: text, start: lineStart, end: paragraphEnd, width: available)
+                let isLast = breakAt >= paragraphEnd
+                var range = NSRange(location: lineStart, length: breakAt - lineStart)
+                // 行尾的换行符不参与排版宽度
+                if range.length > 0, text.character(at: NSMaxRange(range) - 1) == 0x0A { range.length -= 1 }
+                // 注意 CFRange 长度 0 表示「到结尾」：只有换行符的行用换行符本身建行。
+                var line = CTTypesetterCreateLine(typesetter, CFRange(location: range.location, length: max(range.length, 1)))
+                var ascent: CGFloat = 0
+                var descent: CGFloat = 0
+                var leading: CGFloat = 0
+                var width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+                let trailing = CGFloat(CTLineGetTrailingWhitespaceWidth(line))
+                var x = indent
+                switch metrics.alignment {
+                case .center:
+                    x += max((available - (width - trailing)) / 2, 0)
+                case .right:
+                    x += max(available - (width - trailing), 0)
+                case .justified, .natural, .left:
+                    // 两端对齐：段末行、以强制换行结束的行不拉伸；内容太短（不到 6 成）也不拉伸，避免字距稀疏。
+                    let endsWithBreak = range.length > 0 && text.character(at: NSMaxRange(range) - 1) == 0x2028
+                    if metrics.alignment == .justified, !isLast, !endsWithBreak, width - trailing > available * 0.6,
+                       let justified = CTLineCreateJustifiedLine(line, 1.0, Double(available)) {
+                        line = justified
+                        width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+                    }
+                default:
+                    break
+                }
+                if ascent + descent <= 0 { ascent = 1 }
+                paragraphLines.append((NSRange(location: lineStart, length: breakAt - lineStart), line, x, ascent, descent + max(leading, 0), width))
+                lineStart = breakAt
+                firstLine = false
+            }
+
+            for (index, item) in paragraphLines.enumerated() {
+                let spacingAbove = index == 0 ? (lines.isEmpty ? 0 : pendingSpacing) : metrics.lineSpacing
+                var top = y + spacingAbove
+                if top + item.ascent + item.descent > size.height + 0.5, !lines.isEmpty {
+                    // 标题不单独留在页底：标题是本页最后几行时整个标题挪到下一页。
+                    var carryFrom = item.range.location
+                    if index == 0, let previousHeadingStart = trailingHeadingStart(lines: lines, string: string) {
+                        carryFrom = previousHeadingStart
+                        lines.removeAll { $0.range.location >= previousHeadingStart }
+                    }
+                    flush(endingAt: carryFrom)
+                    if carryFrom < item.range.location {
+                        // 重新排挪下来的标题行：回到标题段落开头重来
+                        return pages + layoutLines(string: string, text: text, typesetter: typesetter,
+                                                   segment: NSRange(location: carryFrom, length: segmentEnd - carryFrom), size: size)
+                    }
+                    top = 0
+                }
+                let baseline = top + item.ascent
+                lines.append(EPUBLaidLine(line: item.line, range: item.range, x: item.x, baseline: baseline,
+                                          ascent: item.ascent, descent: item.descent, width: item.width))
+                y = baseline + item.descent
+            }
+            pendingSpacing = metrics.spacingAfter
+            paragraphStart = paragraphEnd
+        }
+        flush(endingAt: segmentEnd)
+        return pages
+    }
+
+    /// 本页末尾连续的标题行从哪个偏移开始（本页只有标题时不挪，避免死循环）。
+    private static func trailingHeadingStart(lines: [EPUBLaidLine], string: NSAttributedString) -> Int? {
+        var start: Int?
+        for line in lines.reversed() {
+            guard line.range.length > 0,
+                  string.attribute(EPUBAttribute.heading, at: line.range.location, effectiveRange: nil) != nil else { break }
+            start = line.range.location
+        }
+        guard let start, let first = lines.first, first.range.location < start else { return nil }
+        return start
+    }
+
+    // MARK: - 竖排（CTFramesetter）
+
+    static func layoutFrames(text: NSString, framesetter: CTFramesetter, segment: NSRange, size: CGSize, isLastSegment: Bool) -> [EPUBPage] {
+        let path = CGPath(rect: CGRect(origin: .zero, size: size), transform: nil)
+        let frameAttributes = [kCTFrameProgressionAttributeName: NSNumber(value: CTFrameProgression.rightToLeft.rawValue)] as CFDictionary
+        var pages: [EPUBPage] = []
+        var location = segment.location
+        let end = NSMaxRange(segment)
+        var guardCount = 0
+        while location < end && guardCount < 100_000 {
+            guardCount += 1
+            var frame = CTFramesetterCreateFrame(framesetter, CFRange(location: location, length: end - location), path, frameAttributes)
+            var visible = CTFrameGetVisibleStringRange(frame)
+            if visible.length <= 0 {
+                let tall = CGPath(rect: CGRect(x: 0, y: 0, width: size.width * 4, height: size.height), transform: nil)
+                frame = CTFramesetterCreateFrame(framesetter, CFRange(location: location, length: 1), tall, frameAttributes)
+                visible = CFRange(location: location, length: 1)
+            }
+            let range = NSRange(location: location, length: visible.length)
+            location += visible.length
+            if isBlank(text, range: range) && !(pages.isEmpty && location >= end && isLastSegment) { continue }
+            pages.append(EPUBPage(index: pages.count, range: range, frame: frame, fullPageImage: nil, usedHeight: size.height))
+        }
+        return pages
     }
 
     private static func fullPageImage(in string: NSAttributedString, range: NSRange) -> EPUBImageRun? {
@@ -159,15 +335,6 @@ public enum EPUBPaginator {
             }
         }
         return true
-    }
-
-    private static func usedHeight(_ frame: CTFrame, height: CGFloat, vertical: Bool) -> CGFloat {
-        guard !vertical, let lines = CTFrameGetLines(frame) as? [CTLine], let last = lines.last else { return height }
-        var origins = [CGPoint](repeating: .zero, count: lines.count)
-        CTFrameGetLineOrigins(frame, CFRange(location: 0, length: 0), &origins)
-        var descent: CGFloat = 0
-        _ = CTLineGetTypographicBounds(last, nil, &descent, nil)
-        return min(max(height - (origins[lines.count - 1].y - descent), 1), height)
     }
 }
 

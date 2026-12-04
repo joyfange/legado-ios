@@ -31,6 +31,8 @@ struct ReaderView: View {
     @AppStorage("epubPublisherStyles") private var epubPublisherStyles = true
     /// 原书排版正文区的当前位置（不触发界面刷新，翻页时阅读页不用整页重算）。
     @State private var epubBridge = EPUBPaneBridge()
+    /// 原书排版的朗读：正在读的 spine 和各段在引擎文字里的范围（引用类型，跟读时不触发整页刷新）。
+    @State private var epubSpeech = EPUBSpeechSession()
     @State private var showsAutoReadControls = false
     @State private var showsStyleControls = false
     @State private var isAutoReading = false
@@ -271,12 +273,28 @@ struct ReaderView: View {
             // 原书排版：搜索结果、书签、进度条等跳到本章某个位置时，换算成比例让引擎翻过去。
             .onChange(of: readerJumpPosition) { position in
                 guard usesOriginalEPUB, let position else { return }
-                let length = max(model.content.utf16.count, 1)
+                // 朗读跟读由引擎自己定位，不走这里。
+                guard !speech.isActive else { return }
+                let content = model.content as NSString
+                let length = max(content.length, 1)
                 let fraction = min(max(Double(position) / Double(length), 0), 1)
+                // 文本章节和原书排版的文字基本一致：取这个位置开始的一小段原文，在引擎文字里找到同一处再跳，
+                // 比按比例换算准（比例会被图片、标题、空行打乱）。
+                var snippet = ""
+                if position < content.length {
+                    let paragraph = content.paragraphRange(for: NSRange(location: position, length: 0))
+                    let end = min(NSMaxRange(paragraph), position + 16)
+                    snippet = content.substring(with: NSRange(location: position, length: max(end - position, 0)))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                }
                 let bridge = epubBridge
                 Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 500_000_000)
-                    await bridge.reader?.go(toChapterProgression: fraction)
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    if snippet.count >= 4 {
+                        bridge.reader?.go(toText: snippet, fraction: fraction)
+                    } else {
+                        bridge.reader?.go(toChapterProgression: fraction)
+                    }
                 }
             }
             // 原书排版的自动翻页：按「自动翻页速度」每屏停留的秒数翻下一页。
@@ -351,6 +369,7 @@ struct ReaderView: View {
             activity.beginReading(book)
             speech.onNextChapter = { moveSpeechToChapter(direction: 1) }
             speech.onPreviousChapter = { moveSpeechToChapter(direction: -1) }
+            speech.onSpokenRange = { index, range, spoken in followEPUBSpokenRange(index: index, range: range, spoken: spoken) }
             speech.onRemoteStop = {
                 speechTimerTask?.cancel()
                 speechTimerRemaining = 0
@@ -411,6 +430,7 @@ struct ReaderView: View {
             speechTimerRemaining = 0
             speech.onNextChapter = nil
             speech.onPreviousChapter = nil
+            speech.onSpokenRange = nil
             speech.onRemoteStop = nil
         }
     }
@@ -598,15 +618,24 @@ struct ReaderView: View {
         }
         .onChange(of: speech.isSpeaking) { _ in
             updateIdleTimer()
+            if usesOriginalEPUB, !speech.isActive, !epubSpeech.pendingRestart {
+                epubBridge.reader?.setSpeechHighlight(spine: epubSpeech.spine, range: nil)
+            }
         }
         .onChange(of: speech.completionCount) { _ in
-            if readAloudByPage {
+            if usesOriginalEPUB {
+                continueEPUBSpeechToNextSpine()
+            } else if readAloudByPage {
                 continueSpeechToNextPage()
             } else {
                 continueSpeechToNextChapter()
             }
         }
         .onChange(of: speech.currentSegmentIndex) { index in
+            if usesOriginalEPUB {
+                followEPUBSpeech(segment: index)
+                return
+            }
             guard model.paragraphs.indices.contains(index), !readAloudByPage else { return }
             readerJumpPosition = nil
             // 第一段只读本页部分时跳到本页页首，不翻回上一页。
@@ -1705,19 +1734,25 @@ struct ReaderView: View {
     /// 本地 EPUB：正文区换成自研 CoreText 引擎（原书排版：图片、注音、标题样式都保留）。
     private var usesOriginalEPUB: Bool { usesEPUBLayout && isLocalEPUB }
 
+    /// 原书排版的间距：用户在设置里调过就用用户的；没调过（还是文字阅读的默认值）时用仿「阅读」的书籍排版默认值——
+    /// 行距约 0.95 个字（行高约 2.35 倍字号）、段距约半个字、字距 0、左右边距约 1.5 个字（按参考视频逐帧量得）。
+    private func epubSpacing(_ key: String, _ value: Double, default fallback: Double) -> Double {
+        UserDefaults.standard.object(forKey: key) == nil ? fallback : value
+    }
+
     private var epubPaneStyle: EPUBPaneStyle {
         EPUBPaneStyle(
             fontSize: fontSize,
             fontName: ReaderTipFont.readerFont(path: fontPath, size: CGFloat(fontSize), weight: 0)?.fontName,
             boldText: fontWeight == 1,
-            lineSpacing: lineSpacing,
-            paragraphSpacing: paragraphSpacing,
-            letterSpacing: letterSpacing,
+            lineSpacing: epubSpacing("lineSpacingExtra", lineSpacing, default: (fontSize * 0.95).rounded()),
+            paragraphSpacing: epubSpacing("paragraphSpacing", paragraphSpacing, default: (fontSize * 0.55).rounded()),
+            letterSpacing: epubSpacing("letterSpacing", letterSpacing, default: 0),
             indentEm: Double(paragraphIndent.count),
             publisherStyles: epubPublisherStyles,
             vertical: epubVerticalText,
-            paddingLeft: paddingLeft,
-            paddingRight: paddingRight,
+            paddingLeft: epubSpacing("paddingLeft", paddingLeft, default: (fontSize * 1.5).rounded()),
+            paddingRight: epubSpacing("paddingRight", paddingRight, default: (fontSize * 1.5).rounded()),
             paddingTop: paddingTop,
             paddingBottom: paddingBottom,
             pageAnimation: pageAnimation,
@@ -1898,9 +1933,12 @@ struct ReaderView: View {
         items.append(ReaderBookActionItem("arrow.triangle.2.circlepath", "换源", enabled: model.canEditContent, action: {
             afterBookActions { openSourceSwitch() }
         }))
-        items.append(ReaderBookActionItem("wand.and.stars", "替换净化", action: {
-            afterBookActions { showsReplaceRules = true }
-        }))
+        // 原书排版直接显示书里的 XHTML，替换净化规则不作用于它：不显示这一项。
+        if !usesOriginalEPUB {
+            items.append(ReaderBookActionItem("wand.and.stars", "替换净化", action: {
+                afterBookActions { showsReplaceRules = true }
+            }))
+        }
         items.append(ReaderBookActionItem("bookmark", "书签列表", action: {
             afterBookActions { showsBookmarks = true }
         }))
@@ -2085,7 +2123,7 @@ struct ReaderView: View {
         ReaderSpeechPanel(
             speech: speech,
             chapterTitle: model.title,
-            paragraphCount: model.paragraphs.count,
+            paragraphCount: usesOriginalEPUB ? epubSpeech.paragraphs.count : model.paragraphs.count,
             tint: readerChromeTint,
             multiplier: ReaderSpeechRate.multiplier(rate: ttsSpeechRate, followsSystem: ttsFollowSystem),
             timerMinutes: speechTimerRemaining,
@@ -2129,7 +2167,7 @@ struct ReaderView: View {
             chapterTitle: model.title,
             chapterNumber: model.readableNumber(at: model.currentIndex),
             chapterCount: model.readableChapterCount,
-            paragraphCount: model.paragraphs.count,
+            paragraphCount: usesOriginalEPUB ? epubSpeech.paragraphs.count : model.paragraphs.count,
             chapters: model.chapters.enumerated().compactMap { item in
                 item.element.isVolume ? nil : ReaderSpeechChapterItem(id: item.offset, title: item.element.title)
             },
@@ -2741,6 +2779,10 @@ struct ReaderView: View {
             showsContentSearch = true
         case 13:
             isAutoReading = false
+            if usesOriginalEPUB {
+                if speech.isActive { speech.togglePause() } else { toggleSpeech() }
+                return
+            }
             configureSpeech()
             if let engine = selectedHTTPEngine {
                 speech.pauseOrResumeHTTP(engine: engine, text: model.content, continuesAcrossChapters: true)
@@ -2951,6 +2993,8 @@ struct ReaderView: View {
         let currentBook = book
         let position = readerPosition
         let content = model.content
+        // 原书排版：书签同时记下引擎里的精确位置（spine + 字符偏移），跳回时不靠比例换算。
+        let epubLocation = usesOriginalEPUB ? epubBridge.reader?.currentPageStart.json : nil
         isSavingBookmark = true
         Task {
             defer { isSavingBookmark = false }
@@ -2958,7 +3002,8 @@ struct ReaderView: View {
                 book: currentBook,
                 chapter: chapter,
                 position: position,
-                content: content
+                content: content,
+                epubLocation: epubLocation
             )
         }
     }
@@ -2971,6 +3016,22 @@ struct ReaderView: View {
         readerPosition = bookmark.chapterPosition
         readerJumpPosition = nil
         showsBookmarks = false
+        if usesOriginalEPUB {
+            let bridge = epubBridge
+            if let position = EPUBReadingPosition(json: bookmark.epubLocation) {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    bridge.reader?.jump(to: position)
+                }
+            } else {
+                // 旧书签只有文本位置：用书签摘录在引擎文字里找。
+                let excerpt = String(bookmark.bookText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(16))
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    bridge.reader?.go(toText: excerpt, fraction: 0)
+                }
+            }
+        }
     }
 
 
@@ -3111,6 +3172,16 @@ struct ReaderView: View {
     private func restartSpeechAtCurrentParagraph() {
         guard speech.isActive else { return }
         let index = speech.currentSegmentIndex
+        if usesOriginalEPUB {
+            let start = epubSpeech.paragraphs.indices.contains(index) ? epubSpeech.paragraphs[index].range.location : nil
+            speechStartGeneration &+= 1
+            epubSpeech.pendingRestart = true
+            speech.stop()
+            epubSpeech.pendingRestart = false
+            configureSpeech()
+            startEPUBSpeech(from: start.map { EPUBReadingPosition(spine: epubSpeech.spine, offset: $0) })
+            return
+        }
         let position = model.paragraphs.indices.contains(index)
             ? max(model.paragraphs[index].id, speechUI.firstSegmentStart ?? 0)
             : readerPosition
@@ -3148,7 +3219,11 @@ struct ReaderView: View {
     }
 
     private func startConfiguredSpeech(from explicitPosition: Int? = nil) {
-        // 原书排版没有文字页的分页结果，按段落从当前页对应的位置开始读。
+        // 原书排版：按引擎自己的文字，从当前页第一个字开始逐段读，读到哪翻到哪，读完接着读下一个文件。
+        if usesOriginalEPUB {
+            startEPUBSpeech(from: nil)
+            return
+        }
         if readAloudByPage && !usesOriginalEPUB {
             guard !readerPageRanges.isEmpty else {
                 guard !model.content.isEmpty else { return }
@@ -3273,6 +3348,17 @@ struct ReaderView: View {
     }
 
     private func moveSpeechToChapter(direction: Int) {
+        if usesOriginalEPUB {
+            guard let reader = epubBridge.reader,
+                  let spine = reader.nextReadableSpine(after: epubSpeech.spine, direction: direction < 0 ? -1 : 1) else { return }
+            epubSpeech.pendingRestart = true
+            speech.stop()
+            epubSpeech.pendingRestart = false
+            let position = EPUBReadingPosition(spine: spine, offset: 0)
+            reader.jump(to: position)
+            startEPUBSpeech(from: position)
+            return
+        }
         let canMove = direction < 0 ? model.canGoPrevious : model.canGoNext
         guard canMove else { return }
         speech.stop()
@@ -3281,6 +3367,75 @@ struct ReaderView: View {
         readerJumpPosition = nil
         if direction < 0 { model.goPrevious() } else { model.goNext() }
         readerPosition = model.requestedPosition
+    }
+
+    // MARK: 原书排版朗读
+
+    private func startEPUBSpeech(from position: EPUBReadingPosition?) {
+        guard let reader = epubBridge.reader else { return }
+        var start = position ?? reader.currentPageStart
+        var paragraphs = reader.speechParagraphs(from: start)
+        // 当前文件没有可读的文字（封面、插图页）：从下一个有文字的文件开始。
+        if paragraphs.isEmpty, let next = reader.nextReadableSpine(after: start.spine) {
+            start = EPUBReadingPosition(spine: next, offset: 0)
+            reader.jump(to: start)
+            paragraphs = reader.speechParagraphs(from: start)
+        }
+        guard !paragraphs.isEmpty else { return }
+        epubSpeech.spine = start.spine
+        epubSpeech.paragraphs = paragraphs.map { EPUBSpeechSession.Paragraph(text: $0.text, range: $0.range) }
+        epubSpeech.currentIndex = 0
+        reader.speechHighlightColor = (speechHighlightColor ?? UIColor.systemYellow).withAlphaComponent(0.22)
+        let text = paragraphs.map { $0.text }.joined(separator: "\n")
+        if let engine = selectedHTTPEngine {
+            speech.speakHTTP(engine: engine, text: text, continuesAcrossChapters: true, segmentIndexOffset: 0)
+        } else {
+            speech.speak(text, continuesAcrossChapters: true, segmentIndexOffset: 0)
+        }
+        followEPUBSpeech(segment: speech.currentSegmentIndex)
+    }
+
+    /// 开始读某一段：翻到这一段所在的页，并高亮这一段。
+    private func followEPUBSpeech(segment index: Int) {
+        guard speech.isActive, epubSpeech.paragraphs.indices.contains(index), let reader = epubBridge.reader else { return }
+        let paragraph = epubSpeech.paragraphs[index]
+        epubSpeech.currentIndex = index
+        reader.setSpeechHighlight(spine: epubSpeech.spine, range: speechHighlightEnabled ? paragraph.range : nil)
+        reader.follow(spine: epubSpeech.spine, offset: paragraph.range.location)
+    }
+
+    /// 系统语音逐词回调：长段落读到下一页时翻页。
+    private func followEPUBSpokenRange(index: Int, range: NSRange, spoken: String) {
+        guard usesOriginalEPUB, epubSpeech.paragraphs.indices.contains(index), let reader = epubBridge.reader else { return }
+        let paragraph = epubSpeech.paragraphs[index]
+        let source = paragraph.text as NSString
+        // 朗读文字是清理过的段落（去掉首尾空白），按开头几个字找回它在原段落里的起点。
+        let spokenText = spoken as NSString
+        let probe = spokenText.substring(to: min(6, spokenText.length))
+        let found = probe.isEmpty ? NSNotFound : source.range(of: probe).location
+        let base = found == NSNotFound ? 0 : found
+        let offset = paragraph.range.location + min(base + range.location, max(paragraph.range.length - 1, 0))
+        reader.follow(spine: epubSpeech.spine, offset: offset)
+    }
+
+    private func continueEPUBSpeechToNextSpine() {
+        guard let reader = epubBridge.reader else { return }
+        if speechUI.stopsAtChapterEnd {
+            speechUI.stopsAtChapterEnd = false
+            speechStartGeneration &+= 1
+            speech.stop()
+            reader.setSpeechHighlight(spine: epubSpeech.spine, range: nil)
+            return
+        }
+        guard let next = reader.nextReadableSpine(after: epubSpeech.spine) else {
+            reader.setSpeechHighlight(spine: epubSpeech.spine, range: nil)
+            speechTimerTask?.cancel()
+            speechTimerRemaining = 0
+            return
+        }
+        let position = EPUBReadingPosition(spine: next, offset: 0)
+        reader.jump(to: position)
+        startEPUBSpeech(from: position)
     }
 
     private func scheduleSpeechTimer(minutes: Int? = nil) {
@@ -4195,4 +4350,19 @@ struct ReaderDelayedAppear<Content: View>: View {
 struct ReaderPreviewImage: Identifiable {
     let url: URL
     var id: String { url.absoluteString }
+}
+
+
+/// 原书排版朗读的状态：读的是哪个 spine 文件、每段在引擎文字里的范围。
+final class EPUBSpeechSession {
+    struct Paragraph {
+        var text: String
+        var range: NSRange
+    }
+
+    var spine = 0
+    var paragraphs: [Paragraph] = []
+    var currentIndex = 0
+    /// 换声音 / 换章重新开始时先停再读：这段时间不清除高亮。
+    var pendingRestart = false
 }

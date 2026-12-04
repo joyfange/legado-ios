@@ -76,6 +76,104 @@ final class EPUBReaderIntegrationTests: XCTestCase {
         XCTAssertEqual(reopened.currentPosition.spine, 0)
     }
 
+    /// 回归：章首页标题是红色时，后面的正文画出来不能变红（CoreText 画完带颜色的字不恢复填充色）。
+    func testRedChapterTitleDoesNotTintBodyText() throws {
+        var body = "<h2 class=\"head\">第一章<br/><b></b></h2>"
+        for index in 0..<30 { body += "<p>第\(index)段正文，这里的文字应当使用主题颜色（黑色），而不是标题的红色。</p>" }
+        let html = "<html><head><style>h2 { color: #b50a02; font-size: 1em; } p { text-indent: 2em; }</style></head><body>\(body)</body></html>"
+        let typesetting = EPUBTypesetting(fontSize: 18, lineSpacing: 10, paragraphSpacing: 6, letterSpacing: 0, pageWidth: 330, pageHeight: 700)
+        let content = EPUBContentBuilder.build(html: html, path: "Text/A-1.xhtml", typesetting: typesetting)
+        let layout = EPUBPaginator.layout(content: content, typesetting: typesetting)
+        let page = try XCTUnwrap(layout.pages.first)
+        XCTAssertGreaterThan(page.lines.count, 3)
+        let geometry = EPUBPageGeometry(size: CGSize(width: 390, height: 780), contentRect: CGRect(x: 30, y: 40, width: 330, height: 700),
+                                        headerRect: .zero, footerRect: .zero)
+        let appearance = EPUBPageAppearance(background: .white, text: .black, backgroundImage: nil, showsHeader: false, showsFooter: false)
+        let view = EPUBPageView(publication: nil, geometry: geometry, appearance: appearance,
+                                chrome: EPUBPageChrome(title: "", pageText: "", percent: ""))
+        view.layout = layout
+        view.pageIndex = 0
+        let pixels = try render(view)
+        let titleBottom = 40 + page.lines[0].baseline + page.lines[0].descent
+        let bodyTop = 40 + page.lines[1].baseline - page.lines[1].ascent
+        XCTAssertGreaterThan(pixels.count(in: 0..<titleBottom, where: Self.isRed), 10, "标题是红色")
+        XCTAssertEqual(pixels.count(in: bodyTop..<780, where: Self.isRed), 0, "正文不能是红色")
+        XCTAssertGreaterThan(pixels.count(in: bodyTop..<780, where: Self.isDark), 100, "正文是主题色（黑色）")
+    }
+
+    /// 回归：封面（SVG 包着的图片）整页画出来，不是空白页。
+    func testFullPageCoverImageIsDrawn() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("cover.epub")
+        try makeEPUB(at: url)
+        let publication = try EPUBPublication(url: url)
+        let typesetting = EPUBTypesetting(fontSize: 18, pageWidth: 330, pageHeight: 700)
+        let layout = EPUBPaginator.layout(content: try EPUBContentBuilder.build(publication: publication, spineIndex: 0, typesetting: typesetting),
+                                          typesetting: typesetting)
+        XCTAssertEqual(layout.pages.count, 1)
+        XCTAssertNotNil(layout.pages[0].fullPageImage)
+        let geometry = EPUBPageGeometry(size: CGSize(width: 390, height: 780), contentRect: CGRect(x: 30, y: 40, width: 330, height: 700),
+                                        headerRect: .zero, footerRect: .zero)
+        let appearance = EPUBPageAppearance(background: .white, text: .black, backgroundImage: nil, showsHeader: false, showsFooter: false)
+        let view = EPUBPageView(publication: publication, geometry: geometry, appearance: appearance,
+                                chrome: EPUBPageChrome(title: "", pageText: "", percent: ""))
+        view.layout = layout
+        view.pageIndex = 0
+        let pixels = try render(view)
+        XCTAssertGreaterThan(pixels.count(in: 0..<780, where: { r, g, b in abs(Int(r) - 255) + abs(Int(g) - 255) + abs(Int(b) - 255) > 60 }), 5_000,
+                             "整页图片应当画满大部分页面")
+    }
+
+    private struct Pixels {
+        let data: [UInt8]
+        let width: Int
+        let height: Int
+        let scale: CGFloat
+
+        func count(in rows: Range<CGFloat>, where predicate: (UInt8, UInt8, UInt8) -> Bool) -> Int {
+            let start = max(Int(rows.lowerBound * scale), 0)
+            let end = min(Int(rows.upperBound * scale), height)
+            guard start < end else { return 0 }
+            var total = 0
+            for y in start..<end {
+                for x in 0..<width {
+                    let index = (y * width + x) * 4
+                    if predicate(data[index], data[index + 1], data[index + 2]) { total += 1 }
+                }
+            }
+            return total
+        }
+    }
+
+    private static func isRed(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> Bool { r > 120 && g < 90 && b < 90 && Int(r) - Int(g) > 60 }
+    private static func isDark(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> Bool { r < 90 && g < 90 && b < 90 }
+
+    private func render(_ view: EPUBPageView) throws -> Pixels {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2
+        format.opaque = true
+        let image = UIGraphicsImageRenderer(bounds: view.bounds, format: format).image { context in
+            UIColor.white.setFill()
+            context.fill(view.bounds)
+            view.draw(view.bounds)
+        }
+        let cgImage = try XCTUnwrap(image.cgImage)
+        let width = cgImage.width
+        let height = cgImage.height
+        var data = [UInt8](repeating: 0, count: width * height * 4)
+        let drawn = data.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        XCTAssertTrue(drawn)
+        return Pixels(data: data, width: width, height: height, scale: CGFloat(height) / view.bounds.height)
+    }
+
     private func makeEPUB(at url: URL) throws {
         let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAEAAAABgCAIAAAAip+O/AAABxklEQVR4nNXCA3YjAABF0becsW12bNdIGptt7Nq2bXeMjc06/j2XI8UG6RwtMUrnWGmtdI6XmaRzotwsnZMVFumcqrRK53SVTTpnqu3SOVvjkM45g1M6540u6VyodUvnoskjnUtmr3QuW3zSuWL1S+eqLSCda/agdK47QtK54QxL56arTjq33PXSue2JSOeONyqdu76YdO7549K5H0hI50EwKZ2HoZR0isJp6Tyqy0jncX1WOk8iOek8jeal8yxWkM7zeIN0XiQapfMy2SSdV6lm6bxOt0jnTaZVOm+zbdJ5l2uXzvt8h3Q+FDql87GhSzqfGrul87mpRzpfmnulU9zSJ52S1n7plLYNSKesfVA65R1D0qnoHJZOZdeIdKq6R6VT3TMmnZrecekY+iakY+yflE7twJR0TIPT0jEPzUjHMjwrHevInHRso/PSsY8tSMcxvigd58SSdFyTy9JxT61IxzO9Kh3vzJp0fLPr0vHPbUgnML8pneDClnRCi9vSCS/tSKdueVc69St70oms7ksnunYgndj6oXTiG1+lk9j8Jp3k1nfppLZ/SCe981M6md1f0snu/ZZObv+PdPIHf6VTOPwn/T/zbe3/96qaXAAAAABJRU5ErkJggg==")!
         var paragraphs = ""

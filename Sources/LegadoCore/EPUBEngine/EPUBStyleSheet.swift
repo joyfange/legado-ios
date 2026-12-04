@@ -17,7 +17,18 @@ struct EPUBStyleSheet: Sendable {
         let declarations: [String: String]
     }
 
+    /// @font-face：字体名 → 字体文件地址（解析时是相对 CSS 文件的原始地址，EPUBPublication 读样式表时换算成书内路径）。
+    struct FontFace: Sendable, Equatable {
+        var family: String
+        var sources: [String]
+        var bold: Bool = false
+        var italic: Bool = false
+    }
+
     var rules: [Rule] = []
+    var fontFaces: [FontFace] = []
+    /// @import 的样式表地址（相对本 CSS 文件）。
+    var imports: [String] = []
 
     static func parse(_ source: String, orderOffset: Int = 0) -> EPUBStyleSheet {
         var sheet = EPUBStyleSheet()
@@ -43,13 +54,22 @@ struct EPUBStyleSheet: Sendable {
                 }
                 guard scan < text.endIndex else { return }
                 let body = text[text.index(after: open)..<close]
-                if selectorText.hasPrefix("@") {
-                    let lower = selectorText.lowercased()
-                    if lower.hasPrefix("@media") || lower.hasPrefix("@supports") { parseBlock(body) }
+                // 选择器前面可能有 @charset / @import 这类以分号结尾的语句：先拆出来，剩下的才是选择器。
+                // （以前整段以 @ 开头就当成 at 规则跳过，main.css 开头的 body { } 因此整条丢失。）
+                var statements = selectorText.components(separatedBy: ";")
+                let cleaned = (statements.popLast() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                for statement in statements {
+                    let trimmed = statement.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.lowercased().hasPrefix("@import"), let url = importURL(trimmed) { sheet.imports.append(url) }
+                }
+                if cleaned.hasPrefix("@") {
+                    let lower = cleaned.lowercased()
+                    if lower.hasPrefix("@media") || lower.hasPrefix("@supports") {
+                        parseBlock(body)
+                    } else if lower.hasPrefix("@font-face"), let face = fontFace(String(body)) {
+                        sheet.fontFaces.append(face)
+                    }
                 } else {
-                    // 有的选择器前面残留 @import / @charset 语句
-                    let cleaned = selectorText.split(separator: ";").last.map(String.init)?
-                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? selectorText
                     let declarations = parseDeclarations(String(body))
                     if !declarations.isEmpty {
                         for selector in cleaned.split(separator: ",") {
@@ -63,7 +83,68 @@ struct EPUBStyleSheet: Sendable {
             }
         }
         parseBlock(css[css.startIndex...])
+        // 只有 @import、没有任何块的样式表
+        if !css.contains("{") {
+            for statement in css.components(separatedBy: ";") {
+                let trimmed = statement.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.lowercased().hasPrefix("@import"), let url = importURL(trimmed) { sheet.imports.append(url) }
+            }
+        }
         return sheet
+    }
+
+    private static let quotes = CharacterSet(charactersIn: "'\" ")
+
+    /// `@import url("a.css")` / `@import "a.css"` 里的地址。
+    static func importURL(_ statement: String) -> String? {
+        let rest = statement.dropFirst("@import".count).trimmingCharacters(in: .whitespacesAndNewlines)
+        if rest.lowercased().hasPrefix("url(") { return urls(in: rest).first }
+        let value = (rest.split(separator: " ").first.map(String.init) ?? "").trimmingCharacters(in: quotes)
+        return value.isEmpty ? nil : value
+    }
+
+    /// CSS 值里所有 url(...) 的地址。
+    static func urls(in value: String) -> [String] {
+        var result: [String] = []
+        var search = value[value.startIndex...]
+        while let range = search.range(of: "url(", options: .caseInsensitive) {
+            guard let close = search[range.upperBound...].firstIndex(of: ")") else { break }
+            let raw = search[range.upperBound..<close].trimmingCharacters(in: quotes)
+            if !raw.isEmpty { result.append(raw) }
+            search = search[search.index(after: close)...]
+        }
+        return result
+    }
+
+    /// @font-face 块：只收书里自带的字体文件（url），local() 是系统字体名，交给系统处理。
+    static func fontFace(_ body: String) -> FontFace? {
+        let declarations = parseDeclarations(body)
+        guard let family = declarations["font-family"].map(unquote), !family.isEmpty, let src = declarations["src"] else { return nil }
+        let sources = urls(in: src).filter {
+            let lower = $0.lowercased()
+            return !lower.hasPrefix("res:") && !lower.hasPrefix("file:") && !lower.hasPrefix("http")
+        }
+        guard !sources.isEmpty else { return nil }
+        let weight = declarations["font-weight"]?.lowercased() ?? ""
+        return FontFace(family: family, sources: sources,
+                        bold: weight == "bold" || (Int(weight) ?? 400) >= 600,
+                        italic: (declarations["font-style"]?.lowercased() ?? "").contains("italic"))
+    }
+
+    static func unquote(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: quotes)
+    }
+
+    /// font-family 列表（去掉引号）。
+    static func families(_ value: String) -> [String] {
+        value.split(separator: ",").map { unquote(String($0)) }.filter { !$0.isEmpty }
+    }
+
+    /// 书里自带的字体（按 font-family 列表顺序找第一个有字体文件的）。
+    func embeddedFonts(for familyList: String) -> [FontFace] {
+        Self.families(familyList).flatMap { family in
+            fontFaces.filter { $0.family.caseInsensitiveCompare(family) == .orderedSame }
+        }
     }
 
     static func stripComments(_ text: String) -> String {
@@ -211,6 +292,7 @@ struct EPUBStyleSheet: Sendable {
         rules.append(contentsOf: other.rules.map {
             Rule(chain: $0.chain, specificity: $0.specificity, order: $0.order + offset, declarations: $0.declarations)
         })
+        for face in other.fontFaces where !fontFaces.contains(face) { fontFaces.append(face) }
     }
 }
 

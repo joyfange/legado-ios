@@ -51,12 +51,15 @@ public final class EPUBImageRun: NSObject, @unchecked Sendable {
     public let size: CGSize
     /// 只有一张图的页面（封面、插图页）：单独占一页，按整页大小等比显示。
     public let fullPage: Bool
+    /// 整页图片铺满整个屏幕（CSS background-size: cover 的卷首图）；否则按整页等比完整显示。
+    public let fill: Bool
     public let alt: String
 
-    init(path: String, size: CGSize, fullPage: Bool, alt: String) {
+    init(path: String, size: CGSize, fullPage: Bool, fill: Bool = false, alt: String) {
         self.path = path
         self.size = size
         self.fullPage = fullPage
+        self.fill = fill
         self.alt = alt
     }
 }
@@ -80,6 +83,8 @@ public final class EPUBLinkTarget: NSObject, @unchecked Sendable {
 public enum EPUBAttribute {
     public static var image: NSAttributedString.Key { NSAttributedString.Key("LegadoEPUBImage") }
     public static var link: NSAttributedString.Key { NSAttributedString.Key("LegadoEPUBLink") }
+    /// 标题段落（分页时不让标题单独留在页底）。
+    public static var heading: NSAttributedString.Key { NSAttributedString.Key("LegadoEPUBHeading") }
     static var font: NSAttributedString.Key { NSAttributedString.Key(kCTFontAttributeName as String) }
     static var foregroundFromContext: NSAttributedString.Key { NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String) }
     static var foreground: NSAttributedString.Key { NSAttributedString.Key(kCTForegroundColorAttributeName as String) }
@@ -159,6 +164,10 @@ public enum EPUBContentBuilder {
         var preformatted = false
         var leftPt: Double = 0
         var rightPt: Double = 0
+        /// 书里自带字体（@font-face）的文件路径。
+        var fontPath: String?
+        /// 包含块的宽度（pt）：子元素的百分比宽度按它算（div 宽 45% 里的 img 宽 100% = 版心的 45%）。
+        var containerWidth: Double = 0
     }
 
     enum Display { case block, inline, none, listItem }
@@ -172,6 +181,8 @@ public enum EPUBContentBuilder {
         var breaks: Set<Int> = []
         var title = ""
         var sheet = EPUBStyleSheet()
+        /// 第一个外部样式表的路径（背景图 url 相对它解析）。
+        var sheetBasePath: String?
 
         // 段落状态
         private var inParagraph = false
@@ -221,6 +232,7 @@ public enum EPUBContentBuilder {
                            let href = try? element.attr("href"), let publication,
                            let ref = EPUBPublication.resolve(href, relativeTo: path) {
                             sheet.append(publication.styleSheet(at: ref.path))
+                            if sheetBasePath == nil { sheetBasePath = ref.path }
                         } else if tag == "style" {
                             sheet.append(EPUBStyleSheet.parse(element.data()))
                         }
@@ -234,10 +246,18 @@ public enum EPUBContentBuilder {
             if title.isEmpty { title = ((try? doc.title()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
             guard let body = doc.body() else { return }
             // 只有一张图、没有文字的页面（封面、插图页）按整页显示。
-            let text = ((try? body.text()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = ((try? body.text()) ?? "").trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{00A0}\u{3000}")))
             let imageCount = ((try? body.select("img, image").array()) ?? []).count
             fullPageImage = text.isEmpty && imageCount == 1
-            let style = Style()
+            var style = Style()
+            style.containerWidth = typesetting.pageWidth
+            // 没有文字、只有背景图的页面（卷首图：body { background: url(...) ; background-size: cover }）：整页铺满显示。
+            if text.isEmpty && imageCount == 0, let background = backgroundImagePath(body: body) {
+                appendImage(EPUBImageRun(path: background.path, size: CGSize(width: typesetting.pageWidth, height: typesetting.pageHeight),
+                                         fullPage: true, fill: background.cover, alt: title),
+                            ascent: 1, descent: 0, width: 1, style: style, ownParagraph: true)
+                return
+            }
             visitChildren(of: body, style: style, depth: 0)
             endParagraph()
             if output.length == 0 {
@@ -248,9 +268,35 @@ public enum EPUBContentBuilder {
             while output.length > 0, output.mutableString.character(at: output.length - 1) == 0x0A {
                 output.deleteCharacters(in: NSRange(location: output.length - 1, length: 1))
             }
+            if !typesetting.vertical { EPUBCJKRules.compressPunctuation(in: output, letterSpacing: typesetting.letterSpacing) }
         }
 
         func result() -> NSAttributedString { output.copy() as? NSAttributedString ?? NSAttributedString() }
+
+        /// body / html / body 下唯一的容器上声明的背景图（书内路径）以及是否 cover 铺满。
+        private func backgroundImagePath(body: Element) -> (path: String, cover: Bool)? {
+            var candidates: [Element] = [body]
+            if let html = body.parent() { candidates.append(html) }
+            var node: Element = body
+            while node.children().array().count == 1, let only = node.children().array().first {
+                candidates.append(only)
+                node = only
+            }
+            for element in candidates {
+                let tag = element.tagName().lowercased()
+                let declarations = declarations(for: element, tag: tag)
+                let value = declarations["background-image"] ?? declarations["background"] ?? ""
+                guard let href = EPUBStyleSheet.urls(in: value).first,
+                      let ref = (element.hasAttr("style") ? nil : sheetBasePath.flatMap { EPUBPublication.resolve(href, relativeTo: $0) })
+                        ?? EPUBPublication.resolve(href, relativeTo: path)
+                else { continue }
+                guard publication == nil || publication!.contains(ref.path) else { continue }
+                let size = (declarations["background-size"] ?? value).lowercased()
+                return (ref.path, !size.contains("contain"))
+            }
+            return nil
+        }
+
 
         // MARK: DOM 遍历
 
@@ -325,6 +371,14 @@ public enum EPUBContentBuilder {
                 pendingMargin = max(pendingMargin, margin(declarations["margin-top"], scale: child.scale))
                 if breakBefore, output.length > 0 { breaks.insert(output.length) }
                 var blockStyle = child
+                if let width = declarations["width"]?.lowercased(), !["img", "image", "svg"].contains(tag) {
+                    if width.hasSuffix("%"), let number = Double(width.dropLast()) {
+                        blockStyle.containerWidth = max(child.containerWidth * min(max(number, 1), 100) / 100, 8)
+                    } else if let em = EPUBCSSLength.em(width, fontSize: base) {
+                        let points = em * base * (width.hasSuffix("em") ? child.scale : 1)
+                        if points > 8 { blockStyle.containerWidth = min(points, child.containerWidth) }
+                    }
+                }
                 blockStyle.leftPt += margin(declarations["margin-left"], scale: child.scale) + margin(declarations["padding-left"], scale: child.scale)
                 blockStyle.rightPt += margin(declarations["margin-right"], scale: child.scale) + margin(declarations["padding-right"], scale: child.scale)
                 let isList = tag == "ol" || tag == "ul"
@@ -482,8 +536,19 @@ public enum EPUBContentBuilder {
                 let width = typesetting.pageWidth / (base * style.scale)
                 if let value = EPUBCSSLength.em(indent, fontSize: base, percentBase: width) { style.indentEm = max(value, 0) }
             }
-            if typesetting.publisherStyles, let color = declarations["color"], let parsed = Self.color(color) {
-                style.color = parsed
+            if typesetting.publisherStyles, let color = declarations["color"] {
+                // 无法识别的颜色值（如漏了 # 的 ffab18）保持继承；接近黑白的颜色交给主题。
+                if let parsed = Self.color(color) {
+                    style.color = parsed
+                } else if Self.isNeutralColor(color) {
+                    style.color = nil
+                }
+            }
+            if typesetting.publisherStyles, let family = declarations["font-family"] {
+                // 只用书里自带的字体文件；系统字体名（宋体、DK-SONGTI…）交给用户选的阅读字体。
+                style.fontPath = sheet.embeddedFonts(for: family).lazy
+                    .flatMap { $0.sources }
+                    .first { path in self.publication.map { $0.contains(path) && $0.fontDescriptor(at: path) != nil } ?? false }
             }
             if let decoration = declarations["text-decoration"]?.lowercased() ?? declarations["text-decoration-line"]?.lowercased() {
                 style.underline = decoration.contains("underline")
@@ -532,6 +597,14 @@ public enum EPUBContentBuilder {
             return CGColor(colorSpace: CGColorSpaceCreateDeviceRGB(), components: [CGFloat(r), CGFloat(g), CGFloat(b), 1])
         }
 
+        /// 接近黑色 / 白色 / 灰色的有效颜色（交给主题文字颜色）。
+        static func isNeutralColor(_ value: String) -> Bool {
+            let text = value.trimmingCharacters(in: .whitespaces).lowercased()
+            if ["black", "white", "inherit", "initial", "currentcolor", "windowtext"].contains(text) { return true }
+            guard text.hasPrefix("#") || text.hasPrefix("rgb") else { return false }
+            return color(text) == nil && (text.count == 4 || text.count == 7 || text.hasPrefix("rgb"))
+        }
+
         private func margin(_ value: String?, scale: Double) -> Double {
             guard typesetting.publisherStyles || value != nil else { return 0 }
             let width = typesetting.pageWidth / (base * scale)
@@ -544,10 +617,13 @@ public enum EPUBContentBuilder {
         func font(_ style: Style) -> CTFont {
             let size = CGFloat(base * style.scale * (style.superscript != 0 ? 0.8 : 1))
             let bold = style.bold || typesetting.boldText
-            let key = "\(size)|\(bold)|\(style.italic)"
+            let key = "\(size)|\(bold)|\(style.italic)|\(style.fontPath ?? "")"
             if let cached = fontCache[key] { return cached }
             var font: CTFont
-            if let name = typesetting.fontName, !name.isEmpty {
+            if let fontPath = style.fontPath, let descriptor = publication?.fontDescriptor(at: fontPath) {
+                // 书里自带的字体（多为只含标题用字的子集）：缺的字由系统字体补上。
+                font = CTFontCreateWithFontDescriptor(descriptor, size, nil)
+            } else if let name = typesetting.fontName, !name.isEmpty {
                 let candidate = CTFontCreateWithName(name as CFString, size, nil)
                 if (CTFontCopyPostScriptName(candidate) as String) == name {
                     font = candidate
@@ -608,11 +684,16 @@ public enum EPUBContentBuilder {
         func endParagraph() {
             guard inParagraph else { return }
             inParagraph = false
-            // 去掉段尾空格
+            // 去掉段尾空格和段尾的 <br/>（浏览器里块末尾的换行不产生空行：<h2>第一章<br/><b></b></h2>）
             while output.length > paragraphStart {
                 let last = output.mutableString.character(at: output.length - 1)
-                guard last == 0x20 else { break }
+                guard last == 0x20 || last == 0x2028 else { break }
                 output.deleteCharacters(in: NSRange(location: output.length - 1, length: 1))
+            }
+            // 段首的 <br/> 同样不产生空行（<h1><br/>第一部</h1> 除外：标题前留一行是作者有意为之，保留）
+            while output.length > paragraphStart, paragraphKind != .heading,
+                  output.mutableString.character(at: paragraphStart) == 0x2028 {
+                output.deleteCharacters(in: NSRange(location: paragraphStart, length: 1))
             }
             guard output.length > paragraphStart else {
                 return
@@ -621,6 +702,7 @@ public enum EPUBContentBuilder {
             output.append(NSAttributedString(string: "\n", attributes: attributes))
             let range = NSRange(location: paragraphStart, length: output.length - paragraphStart)
             output.addAttribute(EPUBAttribute.paragraph, value: makeParagraphStyle(), range: range)
+            if paragraphKind == .heading { output.addAttribute(EPUBAttribute.heading, value: true, range: range) }
             pendingMargin = 0
             lastWasSpace = true
         }
@@ -755,6 +837,7 @@ public enum EPUBContentBuilder {
             guard publication == nil || publication!.contains(ref.path) else { return }
             let width = CGFloat(typesetting.pageWidth)
             let height = CGFloat(typesetting.pageHeight)
+            let container = CGFloat(style.containerWidth > 0 ? min(style.containerWidth, typesetting.pageWidth) : typesetting.pageWidth)
             let fontSize = CGFloat(base * style.scale)
 
             if fullPageImage {
@@ -770,7 +853,7 @@ public enum EPUBContentBuilder {
             // CSS 指定的宽 / 高
             var cssWidth: CGFloat?
             if let value = declarations["width"]?.lowercased() {
-                if value.hasSuffix("%"), let number = Double(value.dropLast()) { cssWidth = width * CGFloat(number / 100) }
+                if value.hasSuffix("%"), let number = Double(value.dropLast()) { cssWidth = container * CGFloat(number / 100) }
                 else if let em = EPUBCSSLength.em(value, fontSize: base) { cssWidth = CGFloat(em) * CGFloat(base) * (value.hasSuffix("em") ? CGFloat(style.scale) : 1) }
             }
             var cssHeight: CGFloat?
@@ -800,7 +883,8 @@ public enum EPUBContentBuilder {
                 breaks.insert(output.length)
                 return
             }
-            var w = cssWidth ?? min(natural.width, width)
+            // 没写宽度：不放大，宽不超过包含块。
+            var w = cssWidth ?? min(natural.width, container)
             if cssWidth == nil, let cssHeight { w = cssHeight / max(ratio, 0.01) }
             w = min(max(w, 8), width)
             var h = w * ratio
@@ -902,6 +986,60 @@ public enum EPUBContentBuilder {
         ]
         return settings.withUnsafeBufferPointer { buffer in
             CTParagraphStyleCreate(buffer.baseAddress, buffer.count)
+        }
+    }
+}
+
+/// 中文排版规则（参考 W3C clreq《中文排版需求》、JIS X 4051 与 KOReader/crengine 的做法）：
+/// - 禁则：行首不出现「，。、；：？！」』）】》…」这类结束标点，行尾不出现「「『（【《」这类开始标点；
+///   「……」「——」不从中间断开。
+/// - 标点挤压：相邻两个全角标点（如「：「」「。」」「」，」）之间的空白压掉半个字，不出现一个字宽的空洞。
+public enum EPUBCJKRules {
+    /// 不能出现在行首的字符。
+    public static let noLineStart: Set<unichar> = Set("，。、；：？！」』）】》〉〕｝〗〙’”．,.;:?!)]}%‰℃°・·ー～ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ々〻".utf16)
+    /// 不能出现在行尾的字符。
+    public static let noLineEnd: Set<unichar> = Set("「『（【《〈〔｛〖〘‘“([{$¥￥#".utf16)
+    /// 两个相同字符成对出现时不从中间断开（省略号、破折号）。
+    public static let inseparable: Set<unichar> = Set("…—".utf16)
+
+    /// 结束类全角标点（字形靠左、右侧留白）。
+    static let closingPunctuation: Set<unichar> = Set("，。、；：」』）】》〉〕｝〗〙".utf16)
+    /// 开始类全角标点（字形靠右、左侧留白）。
+    static let openingPunctuation: Set<unichar> = Set("「『（【《〈〔｛〖〘".utf16)
+
+    /// 在 offset 处换行（offset 是下一行第一个字）是否违反禁则。
+    public static func breakViolates(_ text: NSString, at offset: Int) -> Bool {
+        guard offset > 0, offset < text.length else { return false }
+        let next = text.character(at: offset)
+        let previous = text.character(at: offset - 1)
+        if next == 0x0A || next == 0x2028 { return false }
+        if noLineStart.contains(next) || noLineEnd.contains(previous) { return true }
+        if previous == next, inseparable.contains(next) { return true }
+        return false
+    }
+
+    /// 标点挤压：给相邻全角标点中的前一个加负字距（不改文字，只改字宽）。
+    static func compressPunctuation(in string: NSMutableAttributedString, letterSpacing: Double) {
+        let text = string.mutableString
+        let length = text.length
+        guard length > 1 else { return }
+        let fontKey = EPUBAttribute.font
+        let kernKey = EPUBAttribute.kern
+        var index = 0
+        while index < length - 1 {
+            let current = text.character(at: index)
+            let next = text.character(at: index + 1)
+            let currentIsPunctuation = closingPunctuation.contains(current) || openingPunctuation.contains(current)
+            let nextIsPunctuation = closingPunctuation.contains(next) || openingPunctuation.contains(next)
+            // 开始标点后接结束标点（「」空引号）不压。
+            if currentIsPunctuation, nextIsPunctuation, !(openingPunctuation.contains(current) && closingPunctuation.contains(next)),
+               let font = string.attribute(fontKey, at: index, effectiveRange: nil) {
+                let ctFont = font as! CTFont
+                let size = Double(CTFontGetSize(ctFont))
+                let kern = letterSpacing * size - size * 0.5
+                string.addAttribute(kernKey, value: NSNumber(value: kern), range: NSRange(location: index, length: 1))
+            }
+            index += 1
         }
     }
 }

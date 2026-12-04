@@ -207,6 +207,9 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     /// AI 角色识别的状态（识别中 / 失败原因），阅读设置里显示。
     @Published private(set) var roleStatus: String?
     var onNextChapter: (() -> Void)?
+    /// 系统语音即将读到的字（段落序号、本片段文字里的范围）。不是 @Published：逐词回调不触发阅读页整页刷新，
+    /// 原书排版用它在长段落读到下一页时及时翻页。
+    var onSpokenRange: ((Int, NSRange, String) -> Void)?
     var onPreviousChapter: (() -> Void)?
     var onRemoteStop: (() -> Void)?
 
@@ -949,6 +952,12 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         systemSegmentIndex += 1
         if systemSegmentIndex < systemSegments.count { playCurrentSystemSegment() }
         else { finishNaturally() }
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, willSpeakRangeOfSpeechString characterRange: NSRange,
+                           utterance: AVSpeechUtterance) {
+        guard systemSegments.indices.contains(systemSegmentIndex), utterance.speechString == systemSegments[systemSegmentIndex] else { return }
+        onSpokenRange?(segmentIndexOffset + paragraphIndex(for: systemSegmentIndex), characterRange, utterance.speechString)
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {

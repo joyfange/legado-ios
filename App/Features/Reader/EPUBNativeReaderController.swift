@@ -309,6 +309,7 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
         let view = EPUBPageView(publication: publication, geometry: geometry, appearance: appearance, chrome: chrome(for: ref), part: part)
         view.layout = layout(for: ref.spine)
         view.pageIndex = ref.page
+        applyHighlight(to: view, spine: ref.spine)
         view.frame = CGRect(origin: .zero, size: geometry.size)
         return view
     }
@@ -316,18 +317,23 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     private func refreshVisiblePages() {
         for page in [currentPageView, interactive?.incoming, scrollChrome].compactMap({ $0 }) {
             page.appearance = appearance
+            if page.part != .chromeOnly { applyHighlight(to: page, spine: page.layout?.spineIndex ?? -1) }
             page.backgroundColor = page.part == .contentOnly ? .clear : style.backgroundColor
             page.setNeedsDisplay()
         }
         if let pageController {
             for host in (pageController.viewControllers ?? []).compactMap({ $0 as? EPUBPageHostController }) {
                 host.pageView.appearance = appearance
+                applyHighlight(to: host.pageView, spine: host.spine)
                 host.pageView.backgroundColor = style.backgroundColor
                 host.pageView.setNeedsDisplay()
             }
         }
         tableView?.visibleCells.forEach { cell in
-            (cell.contentView.subviews.first as? EPUBPageView)?.appearance = appearance
+            if let pageView = cell.contentView.subviews.first as? EPUBPageView {
+                pageView.appearance = appearance
+                applyHighlight(to: pageView, spine: pageView.layout?.spineIndex ?? -1)
+            }
             cell.contentView.subviews.first?.setNeedsDisplay()
         }
     }
@@ -734,6 +740,121 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
         let file = folder.appendingPathComponent(name)
         guard (try? data.write(to: file, options: .atomic)) != nil else { return }
         onImage(file)
+    }
+
+    // MARK: - 朗读（按本引擎的文字逐段读，读到哪翻到哪）
+
+    /// 朗读中的段落（本 spine 的字符范围）：页面上画浅色底。
+    private(set) var speechHighlight: (spine: Int, range: NSRange)?
+    var speechHighlightColor: UIColor = UIColor.systemYellow.withAlphaComponent(0.28)
+
+    private func applyHighlight(to view: EPUBPageView, spine: Int) {
+        view.highlightColor = speechHighlightColor
+        view.highlight = speechHighlight?.spine == spine ? speechHighlight?.range : nil
+    }
+
+    func setSpeechHighlight(spine: Int, range: NSRange?) {
+        let new = range.map { (spine: spine, range: $0) }
+        if new?.spine == speechHighlight?.spine, new?.range == speechHighlight?.range { return }
+        speechHighlight = new
+        refreshVisiblePages()
+    }
+
+    /// 从某个位置读到本 spine 结尾的段落：每段一行文字（不含换行）和它在本 spine 里的范围。
+    /// 第一段从位置所在处开始（本页从段落中间开始时只读本页这部分）。
+    func speechParagraphs(from position: EPUBReadingPosition) -> [(text: String, range: NSRange)] {
+        guard let layout = layout(for: position.spine) else { return [] }
+        let text = layout.content.text as NSString
+        var result: [(text: String, range: NSRange)] = []
+        var start = 0
+        let begin = min(max(position.offset, 0), text.length)
+        while start < text.length {
+            var end = start
+            while end < text.length, text.character(at: end) != 0x0A { end += 1 }
+            if end > begin {
+                let from = max(start, begin)
+                let range = NSRange(location: from, length: end - from)
+                let raw = text.substring(with: range)
+                    .replacingOccurrences(of: "\u{FFFC}", with: "")
+                    .replacingOccurrences(of: "\u{2028}", with: " ")
+                    .replacingOccurrences(of: "\r", with: " ")
+                if !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { result.append((text: raw, range: range)) }
+            }
+            start = end + 1
+        }
+        return result
+    }
+
+    /// 当前页第一个字的位置（朗读从这里开始）。
+    var currentPageStart: EPUBReadingPosition {
+        guard let layout = layouts[current.spine], layout.pages.indices.contains(current.page) else { return anchor }
+        let page = layout.pages[current.page]
+        // 页首若是上一段剩下的空白 / 换行，跳到第一个字。
+        let text = layout.content.text as NSString
+        var offset = page.range.location
+        while offset < NSMaxRange(page.range), [0x0A, 0x20, 0x2028, 0x3000, 0xFFFC].contains(text.character(at: offset)) { offset += 1 }
+        return EPUBReadingPosition(spine: current.spine, offset: offset < NSMaxRange(page.range) ? offset : page.range.location)
+    }
+
+    /// 下一个有文字可读的 spine（跳过封面、插图页）。
+    func nextReadableSpine(after spine: Int, direction: Int = 1) -> Int? {
+        guard let publication else { return nil }
+        var index = spine + direction
+        while publication.spine.indices.contains(index) {
+            if !speechParagraphs(from: EPUBReadingPosition(spine: index, offset: 0)).isEmpty { return index }
+            index += direction
+        }
+        return nil
+    }
+
+    /// 跟读：朗读位置不在当前页时翻过去（相邻页带翻页动画，远处直接跳）。
+    func follow(spine: Int, offset: Int) {
+        guard let layout = layout(for: spine) else { return }
+        let target = PageRef(spine: spine, page: layout.pageIndex(forOffset: offset))
+        guard target != current else { return }
+        if style.pageAnimation == 3 {
+            jump(to: EPUBReadingPosition(spine: spine, offset: layout.pages[target.page].range.location))
+            return
+        }
+        if !isAnimating, interactive == nil, neighbor(of: current, direction: 1) == target {
+            turn(1)
+        } else if !isAnimating {
+            jump(to: EPUBReadingPosition(spine: spine, offset: layout.pages[target.page].range.location))
+        }
+    }
+
+    /// 正文搜索、书签：在本章（目录章节对应的文件）里找这段文字，找到就跳到那个字；找不到按比例跳。
+    func go(toText snippet: String, fraction: Double) {
+        let needle = snippet.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let publication, !needle.isEmpty else {
+            go(toChapterProgression: fraction)
+            return
+        }
+        var spines = [current.spine]
+        if let chapter = currentBookChapter, let path = chapter.resourceUrl, let spine = publication.spineIndex(forPath: path), spine != current.spine {
+            spines.insert(spine, at: 0)
+        }
+        for spine in spines {
+            guard let layout = layout(for: spine) else { continue }
+            let text = layout.content.text as NSString
+            // 多处出现时取离比例位置最近的一处。
+            var best: Int?
+            var searchRange = NSRange(location: 0, length: text.length)
+            let expected = Int(Double(text.length) * fraction)
+            while true {
+                let found = text.range(of: needle, options: [], range: searchRange)
+                guard found.location != NSNotFound else { break }
+                if best == nil || abs(found.location - expected) < abs(best! - expected) { best = found.location }
+                let next = NSMaxRange(found)
+                guard next < text.length else { break }
+                searchRange = NSRange(location: next, length: text.length - next)
+            }
+            if let best {
+                jump(to: EPUBReadingPosition(spine: spine, offset: best))
+                return
+            }
+        }
+        go(toChapterProgression: fraction)
     }
 
     // MARK: - 仿真（卷页）
