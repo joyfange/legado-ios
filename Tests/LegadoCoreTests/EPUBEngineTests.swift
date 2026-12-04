@@ -79,7 +79,7 @@ struct EPUBEngineTests {
         var images: [EPUBImageRun] = []
         var links: [EPUBLinkTarget] = []
         let whole = NSRange(location: 0, length: chapter.length)
-        chapter.attributedString.enumerateAttributes(in: whole) { attributes, _, _ in
+        chapter.attributedString.enumerateAttributes(in: whole, options: []) { attributes, _, _ in
             if attributes[NSAttributedString.Key(kCTRubyAnnotationAttributeName as String)] != nil { rubyCount += 1 }
             if let image = attributes[EPUBAttribute.image] as? EPUBImageRun { images.append(image) }
             if let link = attributes[EPUBAttribute.link] as? EPUBLinkTarget { links.append(link) }

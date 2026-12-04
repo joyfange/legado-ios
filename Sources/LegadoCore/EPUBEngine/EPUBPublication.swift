@@ -131,16 +131,16 @@ public final class EPUBPublication: @unchecked Sendable {
         guard !spineItems.isEmpty else { throw EPUBError.invalidPackage }
         spine = spineItems
 
+        var encrypted: Set<String> = []
         if entries["META-INF/encryption.xml"] != nil,
            let data = try? Self.read("META-INF/encryption.xml", archive: archive, entries: entries),
            let encryption = try? EPUBEngineXML.parse(data) {
-            encryptedPaths = Set(encryption.descendants("CipherReference").compactMap {
+            encrypted = Set(encryption.descendants("CipherReference").compactMap {
                 $0.attributes["URI"].flatMap { Self.resolve($0, relativeTo: "")?.path }
             })
-        } else {
-            encryptedPaths = []
         }
-        guard !spineItems.contains(where: { encryptedPaths.contains($0.path) }) else { throw EPUBError.encrypted }
+        encryptedPaths = encrypted
+        guard !spineItems.contains(where: { encrypted.contains($0.path) }) else { throw EPUBError.encrypted }
 
         // 封面：cover-image 属性 → <meta name="cover"> → guide。
         var cover = items.first { $0.properties.contains("cover-image") && $0.mediaType.hasPrefix("image/") }?.path
@@ -198,7 +198,7 @@ public final class EPUBPublication: @unchecked Sendable {
         lock.lock()
         if let size = imageSizes[path] { lock.unlock(); return size }
         lock.unlock()
-        guard let data = try? data(at: path),
+        guard let data = try? self.data(at: path),
               let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
         var size: CGSize?
         if let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
@@ -219,7 +219,7 @@ public final class EPUBPublication: @unchecked Sendable {
     public func image(at path: String, maxPixel: Int = 2_048) -> CGImage? {
         let key = "\(path)|\(maxPixel)" as NSString
         if let cached = imageCache.object(forKey: key) { return cached }
-        guard let data = try? data(at: path),
+        guard let data = try? self.data(at: path),
               let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                   kCGImageSourceCreateThumbnailFromImageAlways: true,

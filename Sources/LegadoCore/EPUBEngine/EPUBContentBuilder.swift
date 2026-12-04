@@ -750,10 +750,8 @@ public enum EPUBContentBuilder {
             guard !src.isEmpty, let ref = EPUBPublication.resolve(src, relativeTo: path) else { return }
             let alt = (try? element.attr("alt")) ?? ""
             recordAnchor(element)
-            let natural: CGSize = {
-                if let size = publication?.imageSize(at: ref.path), size.width > 0, size.height > 0 { return size }
-                return CGSize(width: 300, height: 400)
-            }()
+            var natural = CGSize(width: 300, height: 400)
+            if let size = publication?.imageSize(at: ref.path), size.width > 0, size.height > 0 { natural = size }
             guard publication == nil || publication!.contains(ref.path) else { return }
             let width = CGFloat(typesetting.pageWidth)
             let height = CGFloat(typesetting.pageHeight)
