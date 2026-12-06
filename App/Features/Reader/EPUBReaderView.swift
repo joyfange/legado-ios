@@ -18,6 +18,10 @@ struct EPUBOriginalPane: UIViewControllerRepresentable {
     var clickActions: () -> [Int] = { [2, 0, 1, 2, 0, 1, 2, 1, 1] }
     var onAction: (Int) -> Void = { _ in }
     var onPage: (Int, Int, Double) -> Void = { _, _, _ in }
+    /// 「上滑退出阅读」（按页翻的模式）。
+    var onSwipeUp: (() -> Void)? = nil
+    /// 正则高亮：一个 spine 的文字 → 高亮范围。
+    var decorations: ((String) -> [EPUBDecorationSpan])? = nil
 
     final class Coordinator {
         var lastRequested = -1
@@ -62,6 +66,8 @@ struct EPUBOriginalPane: UIViewControllerRepresentable {
         controller.onImage = onImage
         controller.onAction = onAction
         controller.clickActions = clickActions
+        controller.onSwipeUp = onSwipeUp
+        controller.decorationProvider = decorations
         let bridge = bridge
         let onSave = onSave
         let onChapter = onChapter
@@ -92,15 +98,19 @@ struct EPUBOriginalPane: UIViewControllerRepresentable {
     }
 }
 
-/// 阅读页的设置（字体、字号、行距、段距、边距、主题、翻页方式）换算成 EPUB 引擎的设置。
+/// 阅读页的设置（字体、字号、字重、行距、段距、对齐、边距、主题、翻页方式、页眉页脚、文字处理）换算成 EPUB 引擎的设置。
 struct EPUBPaneStyle: Equatable {
     var fontSize: Double = 18
     var fontName: String?
     var boldText = false
+    /// 字重「细体」。
+    var lightText = false
     var lineSpacing: Double = 12
     var paragraphSpacing: Double = 2
     var letterSpacing: Double = 0
     var indentEm: Double = 2
+    /// 书里没写对齐方式时的对齐：0 左对齐、1 两端对齐、2 居中。
+    var textAlignment = 1
     var publisherStyles = true
     var vertical = false
     var paddingLeft: Double = 16
@@ -113,20 +123,33 @@ struct EPUBPaneStyle: Equatable {
     var backgroundColor: UIColor = .white
     var textColor: UIColor = .black
     var backgroundImage: UIImage?
+    /// 页眉页脚组件（和文字阅读页同一套设置）。
+    var tips = EPUBTipConfiguration()
+    /// 页眉 / 页脚四边边距（阅读设置「页眉页脚边距」）。
+    var headerPadding = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
+    var footerPadding = UIEdgeInsets(top: 6, left: 16, bottom: 6, right: 16)
+    /// 文字底线：0 关闭、1 实线、2 虚线。
+    var underlineMode = 0
+    /// 替换净化 + 繁简转换。
+    var textTransform: EPUBTextTransformer?
+    /// 正则高亮规则的版本（规则或明暗变了要重新计算高亮）。
+    var highlightKey = ""
+    /// 「上滑退出阅读」。
+    var swipeUpExit = false
 
     /// 改了要重新分页的设置。
     var typesettingKey: String {
-        "\(fontSize)|\(fontName ?? "")|\(boldText)|\(lineSpacing)|\(paragraphSpacing)|\(letterSpacing)|\(indentEm)|\(publisherStyles)|\(vertical)"
+        "\(fontSize)|\(fontName ?? "")|\(boldText)|\(lightText)|\(lineSpacing)|\(paragraphSpacing)|\(letterSpacing)|\(indentEm)|\(textAlignment)|\(publisherStyles)|\(vertical)|\(textTransform?.key ?? "")"
     }
 
     /// 改了正文区大小的设置。
     var chromeKey: String {
-        "\(paddingLeft)|\(paddingRight)|\(paddingTop)|\(paddingBottom)|\(showsHeader)|\(showsFooter)"
+        "\(paddingLeft)|\(paddingRight)|\(paddingTop)|\(paddingBottom)|\(showsHeader)|\(showsFooter)|\(headerPadding)|\(footerPadding)|\(tips.font.lineHeight)"
     }
 
-    /// 只改颜色：重画就行，不用重新分页。
+    /// 只改颜色、页眉页脚内容、底线、高亮：重画就行，不用重新分页。
     var appearanceKey: String {
-        "\(backgroundColor.description)|\(textColor.description)"
+        "\(backgroundColor.description)|\(textColor.description)|\(underlineMode)|\(highlightKey)"
     }
 }
 

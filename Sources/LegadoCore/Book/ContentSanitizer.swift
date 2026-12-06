@@ -424,6 +424,33 @@ public struct ContentSanitizer: Sendable {
         return text.applyingTransform(transform, reverse: false) ?? text
     }
 
+    /// EPUB 原书排版用的文字处理：替换净化（作用于正文的规则）+ 繁简转换，逐个文字节点调用。
+    /// 正则只编译一次；`@js:` 替换规则需要整章上下文和脚本引擎，逐节点执行太慢，这里跳过。
+    /// 没有任何需要处理的内容时返回 nil（排版缓存不受影响）。
+    public static func epubTextTransformer(book: Book, rules: [ReplaceRule], converter: Int) -> EPUBTextTransformer? {
+        let sanitizer = ContentSanitizer()
+        let ordered = rules.filter { $0.isEnabled && $0.scopeContent && !$0.pattern.isEmpty && !$0.replacement.hasPrefix("@js:") }
+            .filter { sanitizer.applies($0, to: book) }
+            .sorted { $0.sortOrder == $1.sortOrder ? $0.id < $1.id : $0.sortOrder < $1.sortOrder }
+        let convert = converter == 1 || converter == 2
+        guard !ordered.isEmpty || convert else { return nil }
+        let steps: [EPUBReplaceStep] = ordered.map { rule in
+            if rule.isRegex, let expression = try? NSRegularExpression(pattern: rule.pattern) {
+                return EPUBReplaceStep(expression: expression, literal: nil, replacement: rule.replacement)
+            }
+            return EPUBReplaceStep(expression: nil, literal: rule.pattern, replacement: rule.replacement)
+        }
+        var key = "c\(converter)"
+        for rule in ordered { key += "|\(rule.id):\(rule.isRegex ? 1 : 0):\(rule.pattern)=>\(rule.replacement)" }
+        let holder = EPUBReplaceSteps(steps: steps)
+        let toSimplified = converter == 1
+        return EPUBTextTransformer(key: key) { text in
+            var value = holder.apply(text)
+            if convert { value = ContentSanitizer.convertChinese(value, toSimplified: toSimplified) }
+            return value
+        }
+    }
+
     private func applies(_ rule: ReplaceRule, to book: Book) -> Bool {
         if let excluded = rule.excludeScope, !excluded.isEmpty,
            (!book.name.isEmpty && excluded.contains(book.name)) || (!book.origin.isEmpty && excluded.contains(book.origin)) { return false }
@@ -460,5 +487,35 @@ public struct ContentSanitizer: Sendable {
         value.unicodeScalars.filter {
             !CharacterSet.whitespacesAndNewlines.contains($0) && !CharacterSet.punctuationCharacters.contains($0)
         }.map(String.init).joined().lowercased()
+    }
+}
+
+/// 编译好的一条替换规则（EPUB 逐节点替换用）。
+struct EPUBReplaceStep {
+    let expression: NSRegularExpression?
+    let literal: String?
+    let replacement: String
+}
+
+/// 编译好的替换规则列表；NSRegularExpression 本身线程安全，可以在后台排版线程里共用。
+final class EPUBReplaceSteps: @unchecked Sendable {
+    let steps: [EPUBReplaceStep]
+
+    init(steps: [EPUBReplaceStep]) {
+        self.steps = steps
+    }
+
+    func apply(_ text: String) -> String {
+        var value = text
+        for step in steps {
+            if let expression = step.expression {
+                let range = NSRange(location: 0, length: (value as NSString).length)
+                guard expression.firstMatch(in: value, range: range) != nil else { continue }
+                value = expression.stringByReplacingMatches(in: value, range: range, withTemplate: step.replacement)
+            } else if let literal = step.literal, value.contains(literal) {
+                value = value.replacingOccurrences(of: literal, with: step.replacement)
+            }
+        }
+        return value
     }
 }

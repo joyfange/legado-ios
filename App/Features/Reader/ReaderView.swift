@@ -43,6 +43,8 @@ struct ReaderView: View {
     @State private var tocDescending = false
     @State private var showsContentSearch = false
     @State private var showsReplaceRules = false
+    /// 打开替换规则管理时的规则（关掉时有变化才重新净化本章）。
+    @State private var replaceRulesSnapshot: [ReplaceRule] = []
     @State private var quickReplacePick: ReaderTextPick?
     @State private var showsReaderSettings = false
     @State private var showsBookActions = false
@@ -68,6 +70,9 @@ struct ReaderView: View {
     @State private var tipPageJumpToken = 0
     @State private var tipPageJumpTarget = 0
     @State private var contentSearchQuery = ""
+    /// 原书排版的全书搜索结果（引擎文字里的精确位置）。
+    @State private var epubSearchHits: [EPUBNativeReaderController.SearchHit] = []
+    @State private var epubSearching = false
     @State private var readerPosition = 0
     @State private var readerPageRanges: [NSRange] = []
     @State private var speechPageIndex = 0
@@ -302,7 +307,8 @@ struct ReaderView: View {
                 guard usesOriginalEPUB, isAutoReading else { return }
                 while !Task.isCancelled, isAutoReading {
                     try? await Task.sleep(nanoseconds: UInt64(max(autoReadSpeed, 1)) * 1_000_000_000)
-                    guard !Task.isCancelled, isAutoReading, !showsReaderMenu else { continue }
+                    // 菜单、目录、设置等面板打开时暂停（和文字阅读页一样按 pausesAutoReading 判断）。
+                    guard !Task.isCancelled, isAutoReading, !pausesAutoReading else { continue }
                     await epubBridge.reader?.turn(1)
                 }
             }
@@ -524,8 +530,13 @@ struct ReaderView: View {
                 }
             }
         }
-        .sheet(isPresented: $showsReplaceRules) {
+        .sheet(isPresented: $showsReplaceRules, onDismiss: {
+            // 在规则管理里改了规则：就地重新净化本章（原书排版由引擎按新规则重新排版，见 epubPaneStyle.textTransform）。
+            guard replaceRules.rules != replaceRulesSnapshot else { return }
+            Task { await applyReplaceRulesInPlace() }
+        }) {
             ReadingNavigationStack { ReplaceRuleManagementView() }
+                .onAppear { replaceRulesSnapshot = replaceRules.rules }
         }
     }
 
@@ -719,7 +730,8 @@ struct ReaderView: View {
         .onChange(of: pageAnimation) { value in
             isAutoReading = false
             saveProgress(immediate: true)
-            readerJumpPosition = readerPosition
+            // 原书排版换翻页方式时引擎自己保留阅读锚点；这里再按文字位置跳一次反而会跳到近似位置。
+            if !usesOriginalEPUB { readerJumpPosition = readerPosition }
             currentPage = 1
             totalPages = 1
             UserDefaults.standard.set(value, forKey: "pageAnim")
@@ -1269,7 +1281,8 @@ struct ReaderView: View {
                 values: readerTipValues(date: context.date),
                 color: foregroundColor,
                 editing: tipEditor.editing,
-                band: isHeader ? 0 : 1
+                band: isHeader ? 0 : 1,
+                measureFont: ReaderTipFont.uiFont(path: fontPath, enabled: tipCustomFont)
             )
             .font(ReaderTipFont.font(path: fontPath, enabled: tipCustomFont))
             .foregroundStyle(foregroundColor)
@@ -1741,14 +1754,19 @@ struct ReaderView: View {
     }
 
     private var epubPaneStyle: EPUBPaneStyle {
-        EPUBPaneStyle(
+        let resolvedLineSpacing = epubSpacing("lineSpacingExtra", lineSpacing, default: (fontSize * 0.95).rounded())
+        // 「段落间空行」：按整行高度加在段落之间（和文字阅读页一样不改文字，进度不受影响）。
+        let blankLines = Double(max(paragraphBlankLines, 0)) * (fontSize * 1.25 + resolvedLineSpacing)
+        return EPUBPaneStyle(
             fontSize: fontSize,
             fontName: ReaderTipFont.readerFont(path: fontPath, size: CGFloat(fontSize), weight: 0)?.fontName,
             boldText: fontWeight == 1,
-            lineSpacing: epubSpacing("lineSpacingExtra", lineSpacing, default: (fontSize * 0.95).rounded()),
-            paragraphSpacing: epubSpacing("paragraphSpacing", paragraphSpacing, default: (fontSize * 0.55).rounded()),
+            lightText: fontWeight == 2,
+            lineSpacing: resolvedLineSpacing,
+            paragraphSpacing: epubSpacing("paragraphSpacing", paragraphSpacing, default: (fontSize * 0.55).rounded()) + blankLines,
             letterSpacing: epubSpacing("letterSpacing", letterSpacing, default: 0),
-            indentEm: Double(paragraphIndent.count),
+            indentEm: Double(ParagraphIndentControl.characterCount(of: paragraphIndent)),
+            textAlignment: centerText ? 2 : (fullJustify ? 1 : 0),
             publisherStyles: epubPublisherStyles,
             vertical: epubVerticalText,
             paddingLeft: epubSpacing("paddingLeft", paddingLeft, default: (fontSize * 1.5).rounded()),
@@ -1760,8 +1778,26 @@ struct ReaderView: View {
             showsFooter: footerVisible,
             backgroundColor: resolvedStyle.background,
             textColor: resolvedStyle.foreground,
-            backgroundImage: activeBackgroundImage
+            backgroundImage: activeBackgroundImage,
+            tips: epubTipConfiguration,
+            headerPadding: UIEdgeInsets(top: headerPaddingTop, left: headerPaddingLeft, bottom: headerPaddingBottom, right: headerPaddingRight),
+            footerPadding: UIEdgeInsets(top: footerPaddingTop, left: footerPaddingLeft, bottom: footerPaddingBottom, right: footerPaddingRight),
+            underlineMode: underlineMode,
+            textTransform: EPUBTextTransformCache.transformer(book: book, rules: model.usesReplaceRules ? replaceRules.rules : [],
+                                                              converter: chineseConverterType),
+            highlightKey: "\(highlightRules.revision)|\(highlightRules.enabled)|\(resolvedStyle.isDark)|\(resolvedStyle.foreground.description)",
+            swipeUpExit: swipeUpExit
         )
+    }
+
+    /// EPUB 页眉页脚：和文字阅读页同一套组件设置（组件布局，或关掉组件布局时的「页眉左 / 中 / 右」经典位置）。
+    private var epubTipConfiguration: EPUBTipConfiguration {
+        _ = (tipLayoutRevision, tipHeaderLeft, tipHeaderMiddle, tipHeaderRight, tipFooterLeft, tipFooterMiddle, tipFooterRight)
+        let layout = ReaderTipLayoutStore.load()
+        let first = layout.enabled ? layout.firstPage : ReaderTipLayoutStore.migratedFromSlots()
+        let body = layout.enabled ? layout.body : first
+        return EPUBTipConfiguration(firstPage: first, body: body, headerLine: showHeaderLine, footerLine: showFooterLine,
+                                    font: ReaderTipFont.uiFont(path: fontPath, enabled: tipCustomFont))
     }
 
     private var epubOriginalPane: some View {
@@ -1794,6 +1830,10 @@ struct ReaderView: View {
                 let length = model.content.utf16.count
                 let position = length > 0 ? min(Int(Double(length) * progression), max(length - 1, 0)) : 0
                 if readerPosition != position { readerPosition = position }
+            },
+            onSwipeUp: swipeUpExit ? { leaveReader() } : nil,
+            decorations: { [foreground = resolvedStyle.foreground] text in
+                EPUBHighlightSpans.make(text: text, foreground: foreground)
             }
         )
     }
@@ -1918,45 +1958,51 @@ struct ReaderView: View {
     /// 书籍操作网格里的项（先算出列表再按行排：LazyVGrid 的格子会各自做出现动画，和卡片本身的动画错开，出现「图标先浮出来」的残影）。
     private var bookActionItems: [ReaderBookActionItem] {
         var items: [ReaderBookActionItem] = []
-        items.append(ReaderBookActionItem("arrow.clockwise", "刷新", enabled: !model.isLoading && model.canEditContent, action: {
-            showsBookActions = false
-            refreshCurrentChapter()
-        }))
-        items.append(ReaderBookActionItem("list.bullet.rectangle", "刷新目录", enabled: model.canEditContent && !isRefreshingToc, action: {
-            showsBookActions = false
-            refreshTableOfContents()
-        }))
-        items.append(ReaderBookActionItem("trash.circle", "清缓存并刷新", enabled: !model.isLoading && model.canEditContent, action: {
-            showsBookActions = false
-            clearCacheAndRefresh()
-        }))
-        items.append(ReaderBookActionItem("arrow.triangle.2.circlepath", "换源", enabled: model.canEditContent, action: {
-            afterBookActions { openSourceSwitch() }
-        }))
-        // 原书排版直接显示书里的 XHTML，替换净化规则不作用于它：不显示这一项。
-        if !usesOriginalEPUB {
-            items.append(ReaderBookActionItem("wand.and.stars", "替换净化", action: {
-                afterBookActions { showsReplaceRules = true }
+        // 原书排版（本地 EPUB）：刷新、刷新目录、清缓存、换源、浏览器打开、编辑正文都只对书源书籍有意义，不显示。
+        let networkOnly = !usesOriginalEPUB
+        if networkOnly {
+            items.append(ReaderBookActionItem("arrow.clockwise", "刷新", enabled: !model.isLoading && model.canEditContent, action: {
+                showsBookActions = false
+                refreshCurrentChapter()
+            }))
+            items.append(ReaderBookActionItem("list.bullet.rectangle", "刷新目录", enabled: model.canEditContent && !isRefreshingToc, action: {
+                showsBookActions = false
+                refreshTableOfContents()
+            }))
+            items.append(ReaderBookActionItem("trash.circle", "清缓存并刷新", enabled: !model.isLoading && model.canEditContent, action: {
+                showsBookActions = false
+                clearCacheAndRefresh()
+            }))
+            items.append(ReaderBookActionItem("arrow.triangle.2.circlepath", "换源", enabled: model.canEditContent, action: {
+                afterBookActions { openSourceSwitch() }
             }))
         }
+        // 替换净化：原书排版也生效（引擎逐个文字节点套用作用于正文的规则）。
+        items.append(ReaderBookActionItem("wand.and.stars", "替换净化", action: {
+            afterBookActions { showsReplaceRules = true }
+        }))
         items.append(ReaderBookActionItem("bookmark", "书签列表", action: {
             afterBookActions { showsBookmarks = true }
         }))
-        items.append(ReaderBookActionItem("safari", "浏览器打开", enabled: chapterWebURL != nil, action: {
-            showsBookActions = false
-            if let url = chapterWebURL { openURL(url) }
-        }))
+        if networkOnly {
+            items.append(ReaderBookActionItem("safari", "浏览器打开", enabled: chapterWebURL != nil, action: {
+                showsBookActions = false
+                if let url = chapterWebURL { openURL(url) }
+            }))
+        }
         items.append(ReaderBookActionItem(bookmarkSaved ? "bookmark.fill" : "bookmark.circle", bookmarkSaved ? "取消书签" : "添加书签",
                    enabled: !isSavingBookmark, action: {
             toggleBookmark()
         }))
-        items.append(ReaderBookActionItem("square.and.pencil", "编辑正文", enabled: model.canEditContent && !model.content.isEmpty, action: {
-            afterBookActions {
-                editedContent = model.content
-                contentEditError = nil
-                showsContentEditor = true
-            }
-        }))
+        if networkOnly {
+            items.append(ReaderBookActionItem("square.and.pencil", "编辑正文", enabled: model.canEditContent && !model.content.isEmpty, action: {
+                afterBookActions {
+                    editedContent = model.content
+                    contentEditError = nil
+                    showsContentEditor = true
+                }
+            }))
+        }
         items.append(ReaderBookActionItem(isAutoReading ? "stop.circle" : "play.circle", isAutoReading ? "停止自动阅读" : "自动阅读", action: {
             if isAutoReading {
                 isAutoReading = false
@@ -2102,7 +2148,7 @@ struct ReaderView: View {
 
     /// 「大小」面板：替换底栏显示，轻点正文空白处收起。
     private var readerQuickStyleChrome: some View {
-        ReaderQuickStylePanel(pageAnimation: $pageAnimation, tint: readerChromeTint) { action in
+        ReaderQuickStylePanel(pageAnimation: $pageAnimation, tint: readerChromeTint, isEPUB: usesOriginalEPUB) { action in
             handleQuickStyleAction(action)
         }
         .padding(14)
@@ -2178,6 +2224,18 @@ struct ReaderView: View {
             onRateChange: { changeSpeechRate($0) },
             onSelectTimer: { setSpeechTimer($0) },
             onSeekParagraph: { index in
+                if usesOriginalEPUB {
+                    // 原书排版：段落是引擎文字里的段落，从那一段重新开始读。
+                    guard epubSpeech.paragraphs.indices.contains(index) else { return }
+                    let start = EPUBReadingPosition(spine: epubSpeech.spine, offset: epubSpeech.paragraphs[index].range.location)
+                    speechStartGeneration &+= 1
+                    epubSpeech.pendingRestart = true
+                    speech.stop()
+                    epubSpeech.pendingRestart = false
+                    configureSpeech()
+                    startEPUBSpeech(from: start)
+                    return
+                }
                 guard model.paragraphs.indices.contains(index) else { return }
                 restartSpeech(at: model.paragraphs[index].id)
             },
@@ -2206,8 +2264,14 @@ struct ReaderView: View {
         case .spacing:
             break
         case .headerFooter:
-            // 参考应用：页眉页脚在阅读页里原地编辑（拖动摆放组件）。
-            enterTipEditor()
+            if usesOriginalEPUB {
+                // 原书排版的页眉页脚由引擎画在每一页里，没有可拖动的编辑层：打开页眉页脚设置页（改动立即作用在页面上）。
+                showsReaderMenu = false
+                quickStyleDestination = .headerFooter
+            } else {
+                // 参考应用：页眉页脚在阅读页里原地编辑（拖动摆放组件）。
+                enterTipEditor()
+            }
         default:
             showsReaderMenu = false
             quickStyleDestination = action
@@ -2540,7 +2604,8 @@ struct ReaderView: View {
             pageAnimation: $pageAnimation,
             displayExtras: AnyView(readerDisplayExtras),
             speechExtras: AnyView(readerSpeechExtras),
-            close: closeSettingsPanels
+            close: closeSettingsPanels,
+            isEPUB: usesOriginalEPUB
         ))
         // 固定半屏、不压暗正文：调整时直接看到后面正文的变化。
         .readingLivePreviewSheet()
@@ -2555,6 +2620,7 @@ struct ReaderView: View {
 
     /// 只在阅读页才有的显示项：本章正文、自动阅读、点击区域、亮度。
     @ViewBuilder private var readerDisplayExtras: some View {
+        if !usesOriginalEPUB {
         AppearanceGroup("正文", prominent: true) {
             Button {
                 editedContent = model.content
@@ -2573,14 +2639,15 @@ struct ReaderView: View {
             .disabled(model.isLoading || !model.canEditContent)
             .opacity(model.isLoading || !model.canEditContent ? 0.45 : 1)
             if !model.canEditContent {
-                ReaderSettingsFootnote(text: "本地 TXT / EPUB 直接读取原文件。本章编辑与网络刷新仅对网络书籍开放。")
+                ReaderSettingsFootnote(text: "本地 TXT 直接读取原文件。本章编辑与网络刷新仅对网络书籍开放。")
             }
+        }
         }
         if isLocalEPUB {
             AppearanceGroup("EPUB", prominent: true) {
                 AppearanceToggleRow(title: "保留书里的样式", isOn: $epubPublisherStyles)
                 AppearanceToggleRow(title: "竖排", isOn: $epubVerticalText)
-                ReaderSettingsFootnote(text: "EPUB 使用自研排版引擎：图片、章首插图、注音、标题样式按原书显示；字号、行距、段距、边距、主题、翻页方式用阅读设置里的。关闭「保留书里的样式」后对齐、缩进统一用你的设置。")
+                ReaderSettingsFootnote(text: "EPUB 使用自研排版引擎：图片、章首插图、注音、标题样式按原书显示；字号、字重、字体、行距、段距、段落空行、缩进、对齐、边距、主题、页眉页脚、文字底线、简繁转换、替换净化、正则高亮和翻页方式用阅读设置里的。关闭「保留书里的样式」后对齐、缩进也统一用你的设置。章节标题样式、段评气泡只作用于文字阅读；高亮规则里的字体 / 字号在 EPUB 里不生效（只上色）。")
             }
         }
         AppearanceGroup("操作", prominent: true) {
@@ -2828,7 +2895,8 @@ struct ReaderView: View {
         let position = readerPosition
         await model.reapplyReplaceRules(replaceRules.rules)
         readerPosition = min(position, max(model.content.utf16.count - 1, 0))
-        readerJumpPosition = readerPosition
+        // 原书排版：规则 / 繁简变化会让引擎按新文字重新排版并保留锚点，不再按文字位置跳。
+        if !usesOriginalEPUB { readerJumpPosition = readerPosition }
         readerPageRanges = []
         readerRenderRevision &+= 1
     }
@@ -2891,7 +2959,9 @@ struct ReaderView: View {
     private var contentSearchSheet: some View {
         ReadingNavigationStack {
             Group {
-                if contentSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if usesOriginalEPUB {
+                    epubSearchContent
+                } else if contentSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     ReadingUnavailableView("搜索正文", systemImage: "magnifyingglass", description: Text("输入本章正文关键字"))
                 } else if contentSearchResults.isEmpty {
                     ReadingUnavailableView.search(text: contentSearchQuery)
@@ -2911,15 +2981,75 @@ struct ReaderView: View {
                     }
                 }
             }
-            .navigationTitle("正文搜索")
+            .navigationTitle(usesOriginalEPUB ? "全书搜索" : "正文搜索")
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $contentSearchQuery, prompt: "搜索本章")
+            .searchable(text: $contentSearchQuery, prompt: usesOriginalEPUB ? "搜索全书" : "搜索本章")
+            .task(id: usesOriginalEPUB ? contentSearchQuery : "") {
+                guard usesOriginalEPUB else { return }
+                let query = contentSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !query.isEmpty else {
+                    epubSearchHits = []
+                    epubSearching = false
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard !Task.isCancelled, let reader = epubBridge.reader else { return }
+                epubSearching = true
+                let hits = await reader.searchBook(query)
+                guard !Task.isCancelled else { return }
+                epubSearchHits = hits
+                epubSearching = false
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { showsContentSearch = false }
                 }
             }
         }
+    }
+
+    /// 原书排版：在整本书里搜（引擎按 spine 逐个文件找），点结果直接跳到那个字。
+    @ViewBuilder private var epubSearchContent: some View {
+        if contentSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            ReadingUnavailableView("全书搜索", systemImage: "magnifyingglass", description: Text("输入关键字，在整本书里查找"))
+        } else if epubSearchHits.isEmpty {
+            if epubSearching {
+                ProgressView("正在搜索…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ReadingUnavailableView.search(text: contentSearchQuery)
+            }
+        } else {
+            List {
+                Section {
+                    ForEach(epubSearchHits) { hit in
+                        Button {
+                            showsContentSearch = false
+                            let bridge = epubBridge
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 250_000_000)
+                                bridge.reader?.jump(to: hit.position)
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(hit.chapterTitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                epubSearchSnippet(hit).foregroundStyle(.primary).lineLimit(3)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                } footer: {
+                    Text(epubSearching ? "正在搜索…" : "共 \(epubSearchHits.count) 处\(epubSearchHits.count >= 300 ? "（只显示前 300 处）" : "")")
+                }
+            }
+        }
+    }
+
+    private func epubSearchSnippet(_ hit: EPUBNativeReaderController.SearchHit) -> Text {
+        let snippet = hit.snippet as NSString
+        guard NSMaxRange(hit.match) <= snippet.length else { return Text(hit.snippet) }
+        return Text(snippet.substring(to: hit.match.location))
+            + Text(snippet.substring(with: hit.match)).bold().foregroundColor(ReadingTheme.accent)
+            + Text(snippet.substring(from: NSMaxRange(hit.match)))
     }
 
     private var contentSearchResults: [ReaderParagraph] {
@@ -2965,6 +3095,17 @@ struct ReaderView: View {
     }
 
     private var bookmarksOnCurrentPage: [Bookmark] {
+        if usesOriginalEPUB, let reader = epubBridge.reader {
+            // 原书排版：按书签记下的引擎位置判断是否在这一页（旧书签没有引擎位置时按文字位置估算）。
+            _ = currentPage
+            let bookmarks = activity.bookmarks(for: book)
+            let precise = bookmarks.filter { bookmark in
+                EPUBReadingPosition(json: bookmark.epubLocation).map { reader.isOnCurrentPage($0) } ?? false
+            }
+            let legacy = model.bookmarks(at: readerPosition, in: bookmarks.filter { EPUBReadingPosition(json: $0.epubLocation) == nil },
+                                         pageRange: nil)
+            return precise + legacy
+        }
         let page = currentPage - 1
         let range = pageAnimation != 3 && readerPageRanges.indices.contains(page) ? readerPageRanges[page] : nil
         return model.bookmarks(at: readerPosition, in: activity.bookmarks, pageRange: range)

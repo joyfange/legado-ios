@@ -316,6 +316,88 @@ struct EPUBEngineTests {
         #expect(content.attributedString.attribute(kernKey, at: plain, effectiveRange: nil) == nil)
     }
 
+    /// 孤行 / 寡行控制：页底不留段落的第一行（段落还没完），页首不出现段落单独剩下的最后一行。
+    @Test func paginationAvoidsOrphansAndWidows() {
+        var body = ""
+        for index in 0..<50 {
+            let repeatCount = 1 + (index * 7) % 5
+            body += "<p>第\(index)段：" + String(repeating: "这是一段用来测试孤行和寡行控制的正文，", count: repeatCount) + "结束。</p>"
+        }
+        let html = "<html><body>\(body)</body></html>"
+        for height in [300.0, 337.0, 401.0, 455.0] {
+            let typesetting = EPUBTypesetting(fontSize: 17, lineSpacing: 8, paragraphSpacing: 6, letterSpacing: 0, pageWidth: 280, pageHeight: height)
+            let content = EPUBContentBuilder.build(html: html, path: "o.xhtml", typesetting: typesetting)
+            let layout = EPUBPaginator.layout(content: content, typesetting: typesetting)
+            let text = content.text as NSString
+            func paragraphStart(_ location: Int) -> Int {
+                var start = location
+                while start > 0, text.character(at: start - 1) != 0x0A { start -= 1 }
+                return start
+            }
+            func endsParagraph(_ line: EPUBLaidLine) -> Bool {
+                let end = NSMaxRange(line.range)
+                return end >= text.length || text.character(at: end - 1) == 0x0A
+            }
+            var covered = 0
+            for (index, page) in layout.pages.enumerated() {
+                for line in page.lines {
+                    #expect(line.range.location == covered || EPUBPaginator.isBlank(text, range: NSRange(location: covered, length: max(line.range.location - covered, 0))))
+                    covered = NSMaxRange(line.range)
+                }
+                guard index < layout.pages.count - 1, let last = page.lines.last, page.lines.count > 1 else { continue }
+                // 孤行
+                #expect(!(last.range.location == paragraphStart(last.range.location) && !endsParagraph(last)), "高 \(height) 第 \(index) 页页底是孤行")
+                // 寡行
+                if let first = layout.pages[index + 1].lines.first, layout.pages[index + 1].lines.count > 1 {
+                    #expect(!(first.range.location != paragraphStart(first.range.location) && endsParagraph(first)), "高 \(height) 第 \(index + 1) 页页首是寡行")
+                }
+            }
+            #expect(covered >= content.length - 1)
+        }
+    }
+
+    /// 替换净化 / 繁简转换逐个文字节点作用；阅读设置的对齐方式用于书里没写对齐的段落。
+    @Test func textTransformAndPreferredAlignmentApply() {
+        let transform = EPUBTextTransformer(key: "test") { $0.replacingOccurrences(of: "广告", with: "") }
+        let typesetting = EPUBTypesetting(fontSize: 18, pageWidth: 320, pageHeight: 520, textAlignment: 0, textTransform: transform)
+        let content = EPUBContentBuilder.build(html: "<h1>第一章广告</h1><p>正文<b>广告</b>继续。</p>", path: "t.xhtml", typesetting: typesetting)
+        #expect(!content.text.contains("广告"))
+        #expect(content.text.contains("正文继续。"))
+        #expect(content.title == "第一章")
+        let paragraph = content.attributedString.attribute(NSAttributedString.Key(kCTParagraphStyleAttributeName as String),
+                                                           at: (content.text as NSString).range(of: "正文").location, effectiveRange: nil)
+        var alignment = CTTextAlignment.natural
+        _ = CTParagraphStyleGetValueForSpecifier(paragraph as! CTParagraphStyle, .alignment, MemoryLayout<CTTextAlignment>.size, &alignment)
+        #expect(alignment == .left)
+        let same = EPUBTypesetting(fontSize: 18, pageWidth: 320, pageHeight: 520, textAlignment: 0,
+                                   textTransform: EPUBTextTransformer(key: "test") { $0 })
+        #expect(same == typesetting, "处理器按 key 比较：同样的规则复用排版缓存")
+    }
+
+    /// 多看式弹出注释：章末的注释列表不排进正文，正文里的注释链接按注释处理（点了弹窗）。
+    @Test func duokanFootnotesArePopupNotes() {
+        let html = """
+        <html><body><p>正文<sup><a class="duokan-footnote" href="#note1" id="ref1">[1]</a></sup>继续。</p>
+        <ol class="duokan-footnote-content"><li class="duokan-footnote-item" id="note1"><p>注释内容在这里。</p></li></ol></body></html>
+        """
+        let content = EPUBContentBuilder.build(html: html, path: "Text/d.xhtml", typesetting: EPUBTypesetting(pageWidth: 320, pageHeight: 520))
+        #expect(!content.text.contains("注释内容"))
+        let location = (content.text as NSString).range(of: "[1]").location
+        let link = content.attributedString.attribute(EPUBAttribute.link, at: location, effectiveRange: nil) as? EPUBLinkTarget
+        #expect(link?.isNoteRef == true)
+        #expect(link?.fragment == "note1")
+    }
+
+    /// 书里的删除线、行内底色。
+    @Test func lineThroughAndInlineBackgroundAreKept() {
+        let html = "<html><head><style>.del { text-decoration: line-through; } .mark { background-color: #ffe066; }</style></head><body><p>甲<span class='del'>乙</span><span class='mark'>丙</span></p></body></html>"
+        let content = EPUBContentBuilder.build(html: html, path: "s.xhtml", typesetting: EPUBTypesetting(pageWidth: 320, pageHeight: 520))
+        let text = content.text as NSString
+        #expect(content.attributedString.attribute(EPUBAttribute.strike, at: text.range(of: "乙").location, effectiveRange: nil) != nil)
+        #expect(content.attributedString.attribute(EPUBAttribute.background, at: text.range(of: "丙").location, effectiveRange: nil) != nil)
+        #expect(content.attributedString.attribute(EPUBAttribute.strike, at: text.range(of: "甲").location, effectiveRange: nil) == nil)
+    }
+
     // MARK: - 测试书
 
     private func longChapter() -> String {

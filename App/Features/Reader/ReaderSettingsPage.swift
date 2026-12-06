@@ -29,6 +29,8 @@ struct ReaderSettingsPage: View {
         var displayExtras: AnyView
         var speechExtras: AnyView
         var close: () -> Void
+        /// 正在读本地 EPUB（原书排版）：只作用于文字阅读的项目（章节标题样式、段评气泡、按页朗读）不显示或注明。
+        var isEPUB = false
     }
 
     let context: ReaderContext?
@@ -55,9 +57,13 @@ struct ReaderSettingsPage: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 switch tab {
-                case .theme: ReaderThemeSettingsTab(pageAnimation: context?.pageAnimation, only: focus)
+                case .theme: ReaderThemeSettingsTab(pageAnimation: context?.pageAnimation, only: focus, isEPUB: context?.isEPUB ?? false)
                 case .display: ReaderDisplaySettingsTab(extras: context?.displayExtras)
-                case .speech: ReaderSpeechSettingsTab(extras: context?.speechExtras)
+                case .speech:
+                    if context?.isEPUB == true {
+                        ReaderSettingsFootnote(text: "EPUB 原书排版按段落朗读，读到哪一页就翻到哪一页，「按页朗读」对 EPUB 不生效。")
+                    }
+                    ReaderSpeechSettingsTab(extras: context?.speechExtras)
                 }
             }
             .padding(.horizontal, 16)
@@ -214,6 +220,16 @@ enum ReaderTipFont {
         return font
     }
 
+    /// 与 `font(path:enabled:)` 同一个字体的 UIFont（页眉页脚量宽度、EPUB 引擎画页眉页脚用）。
+    static func uiFont(path: String, enabled: Bool) -> UIFont {
+        guard enabled, !path.isEmpty else { return .systemFont(ofSize: 12) }
+        if cachedPath != path {
+            cachedPath = path
+            cachedFont = ReaderFontStore.font(at: path, size: 12, weight: 0)
+        }
+        return cachedFont ?? .systemFont(ofSize: 12)
+    }
+
     static func font(path: String, enabled: Bool) -> Font {
         guard enabled, !path.isEmpty else { return .system(size: 12) }
         if cachedPath != path {
@@ -230,6 +246,7 @@ enum ReaderTipFont {
 private struct ReaderThemeSettingsTab: View {
     let pageAnimation: Binding<Int>?
     var only: ReaderThemeSettingsSection? = nil
+    var isEPUB = false
     @ThemePalette private var palette
     @ObservedObject private var highlights = ReaderHighlightStore.shared
     @ObservedObject private var bubbleStyles = BubbleStyleStore.shared
@@ -341,7 +358,11 @@ private struct ReaderThemeSettingsTab: View {
     var body: some View {
         if let only {
             switch only {
-            case .titleStyle: titleSection
+            case .titleStyle:
+                if isEPUB {
+                    ReaderSettingsFootnote(text: "EPUB 原书排版的章节标题按书里的样式（字号、颜色、对齐）显示，章节标题样式只作用于文字阅读（书源书籍、TXT）。")
+                }
+                titleSection
             case .headerFooter: tipSection
             case .spacing: spacingSection
             case .layout: layoutSection
@@ -383,7 +404,7 @@ private struct ReaderThemeSettingsTab: View {
         // 现在收成一组入口，每项点进去是单独一页（和阅读页「大小」面板直接打开的是同一页），右边显示当前值。
         sectionLinks
         Group {
-        bubbleSection
+        if !isEPUB { bubbleSection }
         themeFileSection
         }
     }
@@ -881,7 +902,7 @@ private struct ReaderThemeSettingsTab: View {
                         value: "行距 \(Int(lineSpacing)) · 段距 \(String(format: "%.1f", paragraphSpacing))")
             sectionLink(.layout, icon: "text.alignleft",
                         value: "缩进 \(indentBinding.wrappedValue) 字 · " + (centerText ? "居中" : (fullJustify ? "两端对齐" : "左对齐")))
-            sectionLink(.titleStyle, icon: "textformat.size", value: nil)
+            sectionLink(.titleStyle, icon: "textformat.size", value: isEPUB ? "EPUB 按原书" : nil)
             sectionLink(.headerFooter, icon: "rectangle.topthird.inset.filled",
                         value: tipLayoutRevision >= 0 && ReaderTipLayoutStore.load().enabled ? "组件布局" : "经典")
         }
@@ -2048,6 +2069,8 @@ enum ReaderQuickStyleAction: String, Identifiable {
 struct ReaderQuickStylePanel: View {
     @Binding var pageAnimation: Int
     let tint: Color
+    /// 本地 EPUB（原书排版）：段评气泡、章节标题样式对它不生效，不显示这两个入口。
+    var isEPUB = false
     let onAction: (ReaderQuickStyleAction) -> Void
 
     @AppStorage("textSize") private var fontSize = 20.0
@@ -2231,8 +2254,10 @@ struct ReaderQuickStylePanel: View {
             tile(.spacing, title: "间距设置") { Image(systemName: "text.alignleft") }
             tile(.speech, title: "朗读设置") { Image(systemName: "speaker.wave.2") }
             tile(.highlight, title: "高亮设置") { Image(systemName: "highlighter") }
-            tile(.bubble, title: "气泡设置") { Image(systemName: "text.bubble") }
-            tile(.titleStyle, title: "标题样式") { Text("格式").font(.system(size: 14, weight: .semibold)) }
+            if !isEPUB {
+                tile(.bubble, title: "气泡设置") { Image(systemName: "text.bubble") }
+                tile(.titleStyle, title: "标题样式") { Text("格式").font(.system(size: 14, weight: .semibold)) }
+            }
             tile(.headerFooter, title: "页眉页脚") { Image(systemName: "doc.text") }
             tile(.more, title: "更多设置") { Image(systemName: "ellipsis.circle") }
         }

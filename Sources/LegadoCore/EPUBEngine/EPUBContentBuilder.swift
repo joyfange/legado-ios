@@ -26,10 +26,17 @@ public struct EPUBTypesetting: Sendable, Hashable {
     /// 正文区（不含页眉页脚和边距）的大小。
     public var pageWidth: Double
     public var pageHeight: Double
+    /// 书里没写对齐方式的正文段落用的对齐：0 左对齐、1 两端对齐、2 居中（阅读设置「排版 › 对齐方式」）。
+    public var textAlignment: Int = 1
+    /// 细体（阅读设置「字重 › 细体」）。
+    public var lightText: Bool = false
+    /// 替换净化 + 繁简转换：逐个文字节点处理（换了规则才会改变文字，所以作为排版设置的一部分参与缓存比较）。
+    public var textTransform: EPUBTextTransformer?
 
     public init(fontSize: Double = 18, fontName: String? = nil, boldText: Bool = false, lineSpacing: Double = 10,
                 paragraphSpacing: Double = 4, letterSpacing: Double = 0, indentEm: Double = 2,
-                publisherStyles: Bool = true, vertical: Bool = false, pageWidth: Double = 360, pageHeight: Double = 640) {
+                publisherStyles: Bool = true, vertical: Bool = false, pageWidth: Double = 360, pageHeight: Double = 640,
+                textAlignment: Int = 1, lightText: Bool = false, textTransform: EPUBTextTransformer? = nil) {
         self.fontSize = fontSize
         self.fontName = fontName
         self.boldText = boldText
@@ -41,7 +48,30 @@ public struct EPUBTypesetting: Sendable, Hashable {
         self.vertical = vertical
         self.pageWidth = pageWidth
         self.pageHeight = pageHeight
+        self.textAlignment = textAlignment
+        self.lightText = lightText
+        self.textTransform = textTransform
     }
+}
+
+/// 作用在 EPUB 文字上的文本处理（替换净化规则、繁简转换）。
+/// 引擎在把 XHTML 的每个文字节点放进排版前调用；`key` 描述规则内容，用来判断排版缓存是否还能用。
+public final class EPUBTextTransformer: @unchecked Sendable, Hashable {
+    public let key: String
+    private let transform: @Sendable (String) -> String
+
+    public init(key: String, transform: @escaping @Sendable (String) -> String) {
+        self.key = key
+        self.transform = transform
+    }
+
+    public func apply(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        return transform(text)
+    }
+
+    public static func == (lhs: EPUBTextTransformer, rhs: EPUBTextTransformer) -> Bool { lhs.key == rhs.key }
+    public func hash(into hasher: inout Hasher) { hasher.combine(key) }
 }
 
 /// 正文里的图片（占位字符 U+FFFC 上的属性）。
@@ -85,6 +115,10 @@ public enum EPUBAttribute {
     public static var link: NSAttributedString.Key { NSAttributedString.Key("LegadoEPUBLink") }
     /// 标题段落（分页时不让标题单独留在页底）。
     public static var heading: NSAttributedString.Key { NSAttributedString.Key("LegadoEPUBHeading") }
+    /// 书里 CSS 的 text-decoration: line-through（CGColor 为 nil 时用文字颜色）。
+    public static var strike: NSAttributedString.Key { NSAttributedString.Key("LegadoEPUBStrike") }
+    /// 书里 CSS 给行内文字的 background-color（CGColor）。
+    public static var background: NSAttributedString.Key { NSAttributedString.Key("LegadoEPUBBackground") }
     static var font: NSAttributedString.Key { NSAttributedString.Key(kCTFontAttributeName as String) }
     static var foregroundFromContext: NSAttributedString.Key { NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String) }
     static var foreground: NSAttributedString.Key { NSAttributedString.Key(kCTForegroundColorAttributeName as String) }
@@ -160,6 +194,8 @@ public enum EPUBContentBuilder {
         var indentEm: Double?
         var color: CGColor?
         var underline = false
+        var strike = false
+        var background: CGColor?
         var superscript = 0
         var preformatted = false
         var leftPt: Double = 0
@@ -244,6 +280,7 @@ public enum EPUBContentBuilder {
             }
             title = ((try? doc.select("h1, h2, h3").first()?.text()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if title.isEmpty { title = ((try? doc.title()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+            if let transform = typesetting.textTransform { title = transform.apply(title) }
             guard let body = doc.body() else { return }
             // 只有一张图、没有文字的页面（封面、插图页）按整页显示。
             let text = ((try? body.text()) ?? "").trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{00A0}\u{3000}")))
@@ -319,6 +356,9 @@ public enum EPUBContentBuilder {
             let type = ((try? element.attr("epub:type")) ?? "").lowercased()
             // 脚注 / 尾注块：阅读器里点注释链接时弹出，不放在正文里。
             if tag == "aside", type.contains("note") || type.contains("footnote") { return }
+            // 多看式弹出注释（<ol class="duokan-footnote-content"><li class="duokan-footnote-item" id="note1">…）：
+            // 注释内容在章末，点正文里的注释链接时弹窗显示，不在正文里重复排一遍（参考 Yuedu-reader 的 FootnoteStore）。
+            if Self.isFootnoteContainer(element) { return }
 
             let declarations = declarations(for: element, tag: tag)
             let display = displayKind(tag: tag, declarations: declarations)
@@ -417,6 +457,14 @@ public enum EPUBContentBuilder {
                     visitChildren(of: element, style: child, depth: depth)
                 }
             }
+        }
+
+        /// 多看 / 掌阅式弹出注释的内容块。
+        static func isFootnoteContainer(_ element: Element) -> Bool {
+            let className = ((try? element.className()) ?? "").lowercased()
+            guard !className.isEmpty else { return false }
+            return className.contains("duokan-footnote-content") || className.contains("duokan-footnote-item")
+                || className.contains("footnote-content") || className.contains("reader-footnote-content")
         }
 
         private var currentBlockIsHeading = false
@@ -552,6 +600,12 @@ public enum EPUBContentBuilder {
             }
             if let decoration = declarations["text-decoration"]?.lowercased() ?? declarations["text-decoration-line"]?.lowercased() {
                 style.underline = decoration.contains("underline")
+                style.strike = decoration.contains("line-through")
+            }
+            if typesetting.publisherStyles, !Self.blockTags.contains(tag),
+               let value = declarations["background-color"] ?? declarations["background"].flatMap({ $0.contains("url(") ? nil : $0 }) {
+                // 行内文字的底色（着重、批注）：接近黑白的底色交给主题，不画。
+                style.background = Self.color(value.split(separator: " ").first.map(String.init) ?? value)
             }
             if let vertical = declarations["vertical-align"]?.lowercased() {
                 style.superscript = vertical == "super" || vertical == "top" ? 1 : (vertical == "sub" || vertical == "bottom" ? -1 : 0)
@@ -617,7 +671,8 @@ public enum EPUBContentBuilder {
         func font(_ style: Style) -> CTFont {
             let size = CGFloat(base * style.scale * (style.superscript != 0 ? 0.8 : 1))
             let bold = style.bold || typesetting.boldText
-            let key = "\(size)|\(bold)|\(style.italic)|\(style.fontPath ?? "")"
+            let light = typesetting.lightText && !bold
+            let key = "\(size)|\(bold)|\(light)|\(style.italic)|\(style.fontPath ?? "")"
             if let cached = fontCache[key] { return cached }
             var font: CTFont
             if let fontPath = style.fontPath, let descriptor = publication?.fontDescriptor(at: fontPath) {
@@ -635,6 +690,12 @@ public enum EPUBContentBuilder {
             }
             if bold, let boldFont = CTFontCreateCopyWithSymbolicTraits(font, size, nil, .traitBold, .traitBold) {
                 font = boldFont
+            } else if light, style.fontPath == nil, (typesetting.fontName ?? "").isEmpty {
+                // 细体：系统字体的 Light 字重（导入的字体文件多为单字重，保持原样）。
+                let traits = [kCTFontWeightTrait: NSNumber(value: -0.4)] as CFDictionary
+                let attributes = [kCTFontTraitsAttribute: traits] as CFDictionary
+                let descriptor = CTFontDescriptorCreateCopyWithAttributes(CTFontCopyFontDescriptor(font), attributes)
+                font = CTFontCreateWithFontDescriptor(descriptor, size, nil)
             }
             if style.italic {
                 if let italic = CTFontCreateCopyWithSymbolicTraits(font, size, nil, .traitItalic, .traitItalic) {
@@ -660,6 +721,8 @@ public enum EPUBContentBuilder {
                 attributes[EPUBAttribute.kern] = NSNumber(value: typesetting.letterSpacing * base * style.scale)
             }
             if style.underline { attributes[EPUBAttribute.underline] = NSNumber(value: CTUnderlineStyle.single.rawValue) }
+            if style.strike { attributes[EPUBAttribute.strike] = true }
+            if let background = style.background { attributes[EPUBAttribute.background] = background }
             if style.superscript != 0 { attributes[EPUBAttribute.superscript] = NSNumber(value: style.superscript) }
             if typesetting.vertical { attributes[EPUBAttribute.verticalForms] = true }
             return attributes
@@ -719,7 +782,9 @@ public enum EPUBContentBuilder {
                 alignment = style.alignment ?? .left
                 indent = (style.indentEm ?? 0) * fontSize
             case .text:
-                alignment = typesetting.publisherStyles ? (style.alignment ?? .justified) : (style.alignment == .center || style.alignment == .right ? style.alignment! : .justified)
+                // 书里没写对齐方式时用阅读设置的对齐方式（左对齐 / 两端对齐 / 居中）。
+                let preferred: CTTextAlignment = typesetting.textAlignment == 0 ? .left : (typesetting.textAlignment == 2 ? .center : .justified)
+                alignment = typesetting.publisherStyles ? (style.alignment ?? preferred) : (style.alignment == .center || style.alignment == .right ? style.alignment! : preferred)
                 if alignment == .center || alignment == .right {
                     indent = 0
                 } else if typesetting.publisherStyles, let css = style.indentEm {
@@ -740,7 +805,8 @@ public enum EPUBContentBuilder {
 
         // MARK: 文字
 
-        private func appendText(_ raw: String, style: Style) {
+        private func appendText(_ source: String, style: Style) {
+            let raw = typesetting.textTransform?.apply(source) ?? source
             var text: String
             if style.preformatted {
                 text = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: "\u{2028}")
@@ -919,7 +985,9 @@ public enum EPUBContentBuilder {
 
         private func linkTarget(href: String, type: String, element: Element) -> EPUBLinkTarget {
             if let ref = EPUBPublication.resolve(href, relativeTo: path) {
+                let className = ((try? element.className()) ?? "").lowercased()
                 let note = type.contains("noteref") || ((try? element.attr("role")) ?? "") == "doc-noteref"
+                    || className.contains("duokan-footnote") || className.contains("footnote-ref") || className.contains("noteref")
                 return EPUBLinkTarget(path: ref.path, fragment: ref.fragment, external: nil, isNoteRef: note)
             }
             return EPUBLinkTarget(path: nil, fragment: nil, external: href, isNoteRef: false)

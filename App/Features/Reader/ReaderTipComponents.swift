@@ -137,10 +137,18 @@ enum ReaderTipLayoutStore {
             case 11: [.chapterIndex]
             default: []
             }
-            // 一个位置原来显示两项时，两项并排（向中间错开一点）。
+            // 一个位置原来显示两项时，两项按原来的先后顺序从左到右并排（右侧位置往左展开，中间位置向两边展开）；
+            // 真正的间距由 ReaderTipBandLayout 按组件宽度推开，不会叠在一起。
             for (offset, kind) in kinds.enumerated() {
-                let shift = Double(offset) * (x > 0.5 ? -0.16 : 0.16)
-                let position = kinds.count > 1 && x > 0.5 ? x + shift - 0.0 : x + shift
+                let step = 0.16
+                let position: Double
+                if x > 0.5 + 0.01 {
+                    position = x - Double(kinds.count - 1 - offset) * step
+                } else if x < 0.5 - 0.01 {
+                    position = x + Double(offset) * step
+                } else {
+                    position = x + (Double(offset) - Double(kinds.count - 1) / 2) * step
+                }
                 result.append(ReaderTipComponent(kind: kind, band: band, x: min(max(position, 0), 1)))
             }
         }
@@ -287,13 +295,122 @@ struct ReaderTipComponentView: View {
     }
 }
 
-/// 页眉或页脚这一行（只显示）：按组件的横向位置摆放；自由摆放的组件不在这里画。
+/// 页眉 / 页脚一行里组件的摆放（文字阅读页和 EPUB 引擎共用）。
+///
+/// 以前每个组件各自按「中心在一行里的横向比例」独立摆放、互不避让：同一个位置原来显示两项（如「页数及进度」）
+/// 或章节名很长时，右侧的「第1页/共8页」和「0.4%」会画到一起。现在先量出每个组件的宽度，
+/// 按横向比例排好顺序后从左到右、再从右到左推开，保证组件之间至少隔 `spacing`；
+/// 一行放不下时先截短书名 / 章节名这类可截短的文字，仍放不下再按比例压缩。
+@MainActor
+enum ReaderTipBandLayout {
+    struct Item {
+        var x: Double
+        var width: CGFloat
+        var shrinkable: Bool
+    }
+
+    static let minimumShrunkWidth: CGFloat = 28
+
+    /// 返回每个组件（与输入顺序一致）的起点和宽度，都在 0…total 之内且互不重叠。
+    static func resolve(_ items: [Item], total: CGFloat, spacing: CGFloat = 10) -> [(leading: CGFloat, width: CGFloat)] {
+        guard !items.isEmpty, total > 0 else { return items.map { _ in (0, 0) } }
+        var widths = items.map { min(max($0.width, 0), total) }
+        let gaps = spacing * CGFloat(max(items.count - 1, 0))
+        let available = max(total - gaps, 0)
+        var sum = widths.reduce(0, +)
+        if sum > available {
+            // 先截短可截短的文字（从最宽的开始，压到同一个上限）。
+            let fixed = items.indices.filter { !items[$0].shrinkable }.reduce(CGFloat(0)) { $0 + widths[$1] }
+            let flexible = items.indices.filter { items[$0].shrinkable }
+            if !flexible.isEmpty {
+                let budget = max(available - fixed, minimumShrunkWidth * CGFloat(flexible.count))
+                var cap = flexible.map { widths[$0] }.max() ?? 0
+                var low: CGFloat = minimumShrunkWidth
+                var high = cap
+                for _ in 0..<24 {
+                    cap = (low + high) / 2
+                    let used = flexible.reduce(CGFloat(0)) { $0 + min(widths[$1], cap) }
+                    if used > budget { high = cap } else { low = cap }
+                }
+                cap = low
+                for index in flexible { widths[index] = min(widths[index], cap) }
+            }
+            sum = widths.reduce(0, +)
+            if sum > available, sum > 0 {
+                let factor = available / sum
+                widths = widths.map { $0 * factor }
+            }
+        }
+        let order = items.indices.sorted { items[$0].x == items[$1].x ? $0 < $1 : items[$0].x < items[$1].x }
+        var leading = [CGFloat](repeating: 0, count: items.count)
+        var end: CGFloat = -spacing
+        for index in order {
+            let w = widths[index]
+            let desired = min(max(CGFloat(items[index].x) * total - w / 2, 0), max(total - w, 0))
+            leading[index] = max(desired, end + spacing)
+            end = leading[index] + w
+        }
+        var limit = total
+        for index in order.reversed() {
+            leading[index] = min(leading[index], limit - widths[index])
+            limit = leading[index] - spacing
+        }
+        end = -spacing
+        for index in order {
+            leading[index] = max(leading[index], end + spacing, 0)
+            end = leading[index] + widths[index]
+        }
+        return items.indices.map { (leading[$0], widths[$0]) }
+    }
+
+    /// 组件自身的宽度（文字按页眉页脚字体量；图标是固定大小）。
+    static func naturalWidth(_ component: ReaderTipComponent, values: ReaderTipValues, font: UIFont) -> CGFloat {
+        switch component.kind {
+        case .progressBar: return 64
+        case .batteryBar: return 36
+        case .batteryIcon, .batteryIconNumber: return 25
+        default:
+            let text = values.text(component) as NSString
+            return ceil(text.size(withAttributes: [.font: font]).width) + 2
+        }
+    }
+
+    static func isShrinkable(_ kind: ReaderTipKind) -> Bool {
+        switch kind {
+        case .bookName, .chapterTitle, .chapterShort, .customText, .customDate, .weekday, .readingTime, .remainingTime, .chapterIndex:
+            return true
+        default:
+            return false
+        }
+    }
+
+    struct Placement: Identifiable {
+        var component: ReaderTipComponent
+        var leading: CGFloat
+        var width: CGFloat
+        var id: String { component.id }
+    }
+
+    /// 一行里组件的摆放结果。
+    static func place(_ components: [ReaderTipComponent], values: ReaderTipValues, font: UIFont,
+                      total: CGFloat) -> [Placement] {
+        let items = components.map {
+            Item(x: $0.x, width: naturalWidth($0, values: values, font: font), shrinkable: isShrinkable($0.kind))
+        }
+        let frames = resolve(items, total: total)
+        return components.indices.map { Placement(component: components[$0], leading: frames[$0].leading, width: frames[$0].width) }
+    }
+}
+
+/// 页眉或页脚这一行（只显示）：按组件的横向位置摆放、互不重叠；自由摆放的组件不在这里画。
 struct ReaderTipBandView: View {
     let components: [ReaderTipComponent]
     let values: ReaderTipValues
     let color: Color
     var editing = false
     let band: Int
+    /// 量宽度用的字体，和 `.font(...)` 里给的页眉页脚字体一致。
+    var measureFont: UIFont = .systemFont(ofSize: 12)
 
     var body: some View {
         // 行高和原来的页眉页脚文字一样（用一行隐藏的文字撑出高度），开关组件布局时正文区域不变。
@@ -313,20 +430,20 @@ struct ReaderTipBandView: View {
     private var bandContent: some View {
         GeometryReader { proxy in
             let width = max(proxy.size.width, 1)
-            ZStack(alignment: .leading) {
+            let placed: [ReaderTipBandLayout.Placement] = editing ? [] : ReaderTipBandLayout.place(components.filter { $0.band == band && $0.y == nil },
+                                                                  values: values, font: measureFont, total: width)
+            ZStack(alignment: .topLeading) {
                 Color.clear.frame(width: width, height: max(proxy.size.height, 1))
-                if !editing {
-                    ForEach(components.filter { $0.band == band && $0.y == nil }) { component in
-                        ReaderTipComponentView(component: component, values: values, color: color)
-                            .fixedSize()
-                            .alignmentGuide(.leading) { dimensions in
-                                let center = CGFloat(component.x) * width
-                                return -min(max(center - dimensions.width / 2, 0), max(width - dimensions.width, 0))
-                            }
-                    }
+                ForEach(placed) { item in
+                    ReaderTipComponentView(component: item.component, values: values, color: color)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(width: max(item.width, 1), height: max(proxy.size.height, 1), alignment: .leading)
+                        .clipped()
+                        .offset(x: item.leading)
                 }
             }
-            .frame(width: width, height: proxy.size.height, alignment: .leading)
+            .frame(width: width, height: proxy.size.height, alignment: .topLeading)
         }
         .allowsHitTesting(false)
     }

@@ -194,17 +194,21 @@ public enum EPUBPaginator {
         }
 
         var paragraphStart = segment.location
-        while paragraphStart < segmentEnd {
+        /// 从段落中间续排（孤行 / 寡行控制把上一页的末行挪下来时）：第一行不再用首行缩进，也不加段前距。
+        var continuesParagraph = false
+        paragraphLoop: while paragraphStart < segmentEnd {
             // 段落范围（含段尾换行）
             var paragraphEnd = paragraphStart
             while paragraphEnd < segmentEnd, text.character(at: paragraphEnd) != 0x0A { paragraphEnd += 1 }
             if paragraphEnd < segmentEnd { paragraphEnd += 1 }
             let style = string.attribute(EPUBAttribute.paragraph, at: paragraphStart, effectiveRange: nil)
             let metrics = ParagraphMetrics(style.map { $0 as! CTParagraphStyle })
-            pendingSpacing += metrics.spacingBefore
+            if !continuesParagraph { pendingSpacing += metrics.spacingBefore }
 
             var lineStart = paragraphStart
-            var firstLine = true
+            let iterationIsContinuation = continuesParagraph
+            var firstLine = !continuesParagraph
+            continuesParagraph = false
             var paragraphLines: [(range: NSRange, line: CTLine, x: CGFloat, ascent: CGFloat, descent: CGFloat, width: CGFloat)] = []
             while lineStart < paragraphEnd {
                 let indent = firstLine ? metrics.firstIndent : metrics.headIndent
@@ -248,17 +252,36 @@ public enum EPUBPaginator {
                 let spacingAbove = index == 0 ? (lines.isEmpty ? 0 : pendingSpacing) : metrics.lineSpacing
                 var top = y + spacingAbove
                 if top + item.ascent + item.descent > size.height + 0.5, !lines.isEmpty {
-                    // 标题不单独留在页底：标题是本页最后几行时整个标题挪到下一页。
                     var carryFrom = item.range.location
+                    var carriesMidParagraph = index > 0
                     if index == 0, let previousHeadingStart = trailingHeadingStart(lines: lines, string: string) {
+                        // 标题不单独留在页底：标题是本页最后几行时整个标题挪到下一页。
                         carryFrom = previousHeadingStart
-                        lines.removeAll { $0.range.location >= previousHeadingStart }
+                        carriesMidParagraph = false
+                    } else if index == 1, paragraphLines.count > 1, isHeading(string, at: paragraphStart) == false,
+                              let first = lines.first, first.range.location < paragraphLines[0].range.location {
+                        // 孤行：段落只有第一行留在页底 → 整段从下一页开始（参考 Yuedu-reader 的孤行 / 寡行控制）。
+                        carryFrom = paragraphLines[0].range.location
+                        carriesMidParagraph = iterationIsContinuation
+                    } else if index >= 2, index == paragraphLines.count - 1, isHeading(string, at: paragraphStart) == false {
+                        // 寡行：段落最后一行单独到了下一页 → 再带一行下去，下一页至少两行；
+                        // 带走后本页只剩这段的第一行（三行的段落）时整段挪下去，免得又在页底留下孤行。
+                        let carryLine = index == 2 && !iterationIsContinuation ? 0 : index - 1
+                        if let first = lines.first, first.range.location < paragraphLines[carryLine].range.location {
+                            carryFrom = paragraphLines[carryLine].range.location
+                            carriesMidParagraph = carryLine > 0 || iterationIsContinuation
+                        }
+                    }
+                    if carryFrom < item.range.location {
+                        lines.removeAll { $0.range.location >= carryFrom }
                     }
                     flush(endingAt: carryFrom)
                     if carryFrom < item.range.location {
-                        // 重新排挪下来的标题行：回到标题段落开头重来
-                        return pages + layoutLines(string: string, text: text, typesetter: typesetter,
-                                                   segment: NSRange(location: carryFrom, length: segmentEnd - carryFrom), size: size)
+                        // 回到挪下来的那一行重新排（迭代而不是递归，长章节也不会加深调用栈）。
+                        paragraphStart = carryFrom
+                        continuesParagraph = carriesMidParagraph
+                        pendingSpacing = 0
+                        continue paragraphLoop
                     }
                     top = 0
                 }
@@ -272,6 +295,11 @@ public enum EPUBPaginator {
         }
         flush(endingAt: segmentEnd)
         return pages
+    }
+
+    private static func isHeading(_ string: NSAttributedString, at location: Int) -> Bool {
+        guard location < string.length else { return false }
+        return string.attribute(EPUBAttribute.heading, at: location, effectiveRange: nil) != nil
     }
 
     /// 本页末尾连续的标题行从哪个偏移开始（本页只有标题时不挪，避免死循环）。

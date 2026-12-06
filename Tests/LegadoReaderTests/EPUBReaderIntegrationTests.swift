@@ -126,6 +126,54 @@ final class EPUBReaderIntegrationTests: XCTestCase {
                              "整页图片应当画满大部分页面")
     }
 
+    /// 回归：页脚右侧「页数及进度」两项（第1页/共8页、0.4%）不能叠在一起；左侧长章节名截短，不压到右侧。
+    func testTipBandItemsNeverOverlap() {
+        let values = ReaderTipValues(bookName: "测试书", chapterTitle: "第8章 吓不死你，这是一个特别特别长的章节名字", page: 1, totalPages: 8,
+                                     chapterNumber: 8, chapterCount: 200, chapterFraction: 0, totalFraction: 0.004,
+                                     date: Date(), battery: 80, readingSeconds: 0)
+        UserDefaults.standard.removeObject(forKey: "tipFooterLeft")
+        UserDefaults.standard.removeObject(forKey: "tipFooterRight")
+        UserDefaults.standard.removeObject(forKey: "tipFooterMiddle")
+        let footer = ReaderTipLayoutStore.migratedFromSlots().filter { $0.band == 1 }
+        XCTAssertEqual(footer.map(\.kind), [.chapterTitle, .chapterProgressText, .totalProgress])
+        let font = UIFont.systemFont(ofSize: 12)
+        for width in [200.0, 280.0, 343.0, 700.0] {
+            let placed = ReaderTipBandLayout.place(footer, values: values, font: font, total: CGFloat(width))
+                .sorted { $0.leading < $1.leading }
+            for (a, b) in zip(placed, placed.dropFirst()) {
+                XCTAssertLessThanOrEqual(a.leading + a.width, b.leading - 1, "宽 \(width)：\(a.component.kind) 与 \(b.component.kind) 重叠")
+            }
+            XCTAssertGreaterThanOrEqual(placed.first?.leading ?? -1, 0)
+            XCTAssertLessThanOrEqual((placed.last?.leading ?? 0) + (placed.last?.width ?? 0), CGFloat(width) + 0.5)
+            // 原来的先后顺序：页数在前、进度在后。
+            let pages = placed.first { $0.component.kind == .chapterProgressText }!
+            let total = placed.first { $0.component.kind == .totalProgress }!
+            XCTAssertLessThan(pages.leading, total.leading)
+        }
+    }
+
+    /// EPUB 页面按页眉页脚组件画页眉页脚（不崩、画出东西），页码组件在上下滚动（page = 0）时不画。
+    func testEPUBPageDrawsTipComponents() throws {
+        let components = [
+            ReaderTipComponent(kind: .chapterTitle, band: 1, x: 0.04),
+            ReaderTipComponent(kind: .chapterProgressText, band: 1, x: 0.8),
+            ReaderTipComponent(kind: .totalProgress, band: 1, x: 0.96),
+            ReaderTipComponent(kind: .batteryIcon, band: 0, x: 0.96),
+            ReaderTipComponent(kind: .time, band: 0, x: 0.04)
+        ]
+        let geometry = EPUBPageGeometry(size: CGSize(width: 390, height: 780), contentRect: CGRect(x: 30, y: 60, width: 330, height: 640),
+                                        headerRect: CGRect(x: 16, y: 20, width: 358, height: 16),
+                                        footerRect: CGRect(x: 16, y: 740, width: 358, height: 16))
+        var appearance = EPUBPageAppearance(background: .white, text: .black, backgroundImage: nil, showsHeader: true, showsFooter: true)
+        appearance.tips = EPUBTipConfiguration(firstPage: components, body: components)
+        let chrome = EPUBPageChrome(title: "第8章 吓不死你", pageText: "1/8", percent: "0.4%", bookName: "书", page: 1, totalPages: 8,
+                                    chapterNumber: 8, chapterCount: 20, chapterFraction: 0, totalFraction: 0.004, isFirstPage: true)
+        let view = EPUBPageView(publication: nil, geometry: geometry, appearance: appearance, chrome: chrome)
+        let pixels = try render(view)
+        XCTAssertGreaterThan(pixels.count(in: 736..<760, where: Self.isDark), 20, "页脚画出了文字")
+        XCTAssertGreaterThan(pixels.count(in: 16..<40, where: Self.isDark), 10, "页眉画出了时间和电量")
+    }
+
     private struct Pixels {
         let data: [UInt8]
         let width: Int
