@@ -447,3 +447,60 @@ final class ReaderLegacySettingsDecodingTests: XCTestCase {
         XCTAssertTrue(ReaderStylePreset.resolve("dark").isDark)
     }
 }
+
+/// 朗读：长段落拆片、等下一章时暂停、锁屏封面（占位封面 / 内嵌封面）、关掉阅读页的会话状态。
+@MainActor
+final class ReadAloudTests: XCTestCase {
+    func testLongParagraphIsChunkedAtSentenceEnds() {
+        let sentence = "这是一个用来测试朗读拆分的句子，里面有逗号。"
+        let paragraph = String(repeating: sentence, count: 30)
+        let pieces = ReaderSpeechTextCleaner.chunks(paragraph, limit: 120)
+        XCTAssertGreaterThan(pieces.count, 1)
+        XCTAssertTrue(pieces.allSatisfy { $0.count <= 120 })
+        XCTAssertTrue(pieces.dropLast().allSatisfy { $0.hasSuffix("。") }, "优先在句号处断开")
+        XCTAssertEqual(pieces.joined(), paragraph)
+        XCTAssertEqual(ReaderSpeechTextCleaner.chunks("短句。", limit: 120), ["短句。"])
+    }
+
+    func testEmptyChapterContinuesAndPauseIsHeldWhileWaitingForNextChapter() {
+        let controller = ReaderSpeechController()
+        var finished = 0
+        controller.onFinished = { finished += 1 }
+        // 只有空白的一章：直接当作读完，交给 onFinished 接着读下一章（不会卡住）。
+        controller.speak("   \n ", continuesAcrossChapters: true)
+        XCTAssertEqual(finished, 1)
+        XCTAssertTrue(controller.isWaitingForChapter)
+        XCTAssertTrue(controller.isActive)
+        // 等下一章时暂停：下一章到了先不读，保持暂停。
+        controller.togglePause()
+        XCTAssertTrue(controller.isPaused)
+        controller.speak("下一章的第一段。", continuesAcrossChapters: true)
+        XCTAssertTrue(controller.isPaused)
+        XCTAssertFalse(controller.isSpeaking)
+        XCTAssertFalse(controller.isWaitingForChapter)
+        controller.stop()
+        XCTAssertFalse(controller.isActive)
+    }
+
+    func testArtworkPlaceholderAndInlineCover() async {
+        let placeholder = ReadAloudArtwork.placeholder(title: "测试书名", author: "作者")
+        XCTAssertEqual(placeholder.size, CGSize(width: 600, height: 800))
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 4, height: 6)).image { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 4, height: 6))
+        }
+        let dataURL = "data:image/png;base64," + (image.pngData()?.base64EncodedString() ?? "")
+        let loaded = await ReadAloudArtwork.load(cover: dataURL, bookUrl: "https://example.invalid/book")
+        XCTAssertNotNil(loaded, "内嵌封面（本地书）用作锁屏封面")
+    }
+
+    func testReaderAppearanceIsCountedAndInactiveSpeechIsNotDetached() {
+        let session = ReadAloudSession.shared
+        let before = session.visibleReaders
+        session.readerAppeared(bookUrl: "test://book", model: nil, bridge: nil)
+        XCTAssertEqual(session.visibleReaders, before + 1)
+        session.readerDisappeared(bookUrl: "test://book")
+        XCTAssertEqual(session.visibleReaders, before)
+        XCTAssertFalse(session.isDetached, "没在朗读时关掉阅读页不进入后台朗读")
+    }
+}

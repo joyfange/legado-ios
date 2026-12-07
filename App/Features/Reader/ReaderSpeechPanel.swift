@@ -196,14 +196,14 @@ struct ReaderSpeechPanel: View {
             Button {
                 if speech.isActive { speech.togglePause() } else { onStart() }
             } label: {
-                Image(systemName: speech.isSpeaking ? "pause.fill" : "play.fill")
+                Image(systemName: speech.isSpeaking || (speech.isWaitingForChapter && !speech.isPaused) ? "pause.fill" : "play.fill")
                     .font(.system(size: 24, weight: .semibold))
                     .foregroundStyle(Color.white)
                     .frame(width: 56, height: 56)
                     .background(Circle().fill(Self.accent))
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(speech.isSpeaking ? "暂停" : "继续朗读")
+            .accessibilityLabel(speech.isSpeaking || (speech.isWaitingForChapter && !speech.isPaused) ? "暂停" : "继续朗读")
             .accessibilityIdentifier("reader.speechPanel.playPause")
             Spacer()
             Button { speech.nextSegment() } label: {
@@ -566,13 +566,13 @@ struct ReaderSpeechPlayerView: View {
             Button {
                 if speech.isActive { speech.togglePause() } else { onStart() }
             } label: {
-                Image(systemName: speech.isSpeaking ? "pause.fill" : "play.fill")
+                Image(systemName: speech.isSpeaking || (speech.isWaitingForChapter && !speech.isPaused) ? "pause.fill" : "play.fill")
                     .font(.system(size: 30, weight: .bold))
                     .foregroundStyle(immersive ? Color.black : Color.white)
                     .frame(width: 76, height: 76)
                     .background(Circle().fill(immersive ? Color.white : Color(white: 0.08)))
             }
-            .accessibilityLabel(speech.isSpeaking ? "暂停" : "播放")
+            .accessibilityLabel(speech.isSpeaking || (speech.isWaitingForChapter && !speech.isPaused) ? "暂停" : "播放")
             Spacer()
             Button { speech.nextSegment() } label: {
                 Image(systemName: "forward.fill").font(.system(size: 34)).frame(width: 64, height: 64)

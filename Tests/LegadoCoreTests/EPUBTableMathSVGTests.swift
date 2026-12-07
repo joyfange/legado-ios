@@ -7,7 +7,7 @@ import Testing
 /// EPUB 引擎第三轮：表格跨行 / 单元格搜索 / 竖排表格、编辑正文按净化前的文字记位置、MathML、SVG 渐变 / 文字 / use / 滤镜。
 struct EPUBTableMathSVGTests {
     private func rows(_ content: EPUBChapterContent) -> [EPUBTableRow] {
-        content.tableRows.map(\.row)
+        content.tableRows.map { $0.row }
     }
 
     // MARK: - 表格
@@ -37,7 +37,7 @@ struct EPUBTableMathSVGTests {
         let filler = String(repeating: "<p>填充的一段文字，占掉页面的大部分高度。</p>", count: 9)
         let tight = EPUBContentBuilder.build(html: filler + html, path: "r.xhtml", typesetting: typesetting)
         let layout = EPUBPaginator.layout(content: tight, typesetting: typesetting)
-        let offsets = tight.tableRows.map(\.offset)
+        let offsets = tight.tableRows.map { $0.offset }
         #expect(offsets.count == 3)
         #expect(layout.pageIndex(forOffset: offsets[0]) == layout.pageIndex(forOffset: offsets[1]), "合并的两行在同一页")
     }

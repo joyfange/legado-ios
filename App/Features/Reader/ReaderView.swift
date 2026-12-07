@@ -20,7 +20,9 @@ struct ReaderView: View {
     @StateObject private var model: ReaderViewModel
     private var book: Book { model.book }
     @State private var sourceSwitchBook: Book?
-    @StateObject private var speech = ReaderSpeechController()
+    /// 朗读是应用级的：关掉阅读页、锁屏后继续读（ReadAloudSession 接着取下一章、保存进度）。
+    @ObservedObject private var speech = ReaderSpeechController.shared
+    @ObservedObject private var readAloud = ReadAloudSession.shared
     @State private var showsTableOfContents = false
     @State private var showsBookmarks = false
     @State private var illustrationChapter: BookChapter?
@@ -38,7 +40,7 @@ struct ReaderView: View {
     /// 原书排版正文区的当前位置（不触发界面刷新，翻页时阅读页不用整页重算）。
     @State private var epubBridge = EPUBPaneBridge()
     /// 原书排版的朗读：正在读的 spine 和各段在引擎文字里的范围（引用类型，跟读时不触发整页刷新）。
-    @State private var epubSpeech = EPUBSpeechSession()
+    private var epubSpeech: EPUBSpeechSession { ReadAloudSession.shared.epub }
     @State private var showsAutoReadControls = false
     @State private var showsStyleControls = false
     @State private var isAutoReading = false
@@ -98,11 +100,11 @@ struct ReaderView: View {
     @State private var isWaitingForPreviousChapter = false
     @State private var httpTTSEngines: [HttpTTS] = []
     @State private var resumesSpeechAfterChapterLoad = false
-    @State private var speechTimerTask: Task<Void, Never>?
     @State private var progressSaveTask: Task<Void, Never>?
     @State private var progressSaveGeneration = 0
     @State private var speechStartGeneration = 0
-    @State private var speechTimerRemaining = 0
+    /// 定时关闭剩余分钟（计时在应用级会话里，关掉阅读页后照样生效）。
+    private var speechTimerRemaining: Int { readAloud.sleepMinutesRemaining }
     /// 朗读面板 / 播放器 / 角色配音的显示状态（合成一个状态，阅读页少存几个属性）。
     @State private var speechUI = ReaderSpeechUIState()
     @AppStorage(ReaderTitleStyleStore.revisionKey) private var titleStyleRevision = 0
@@ -379,14 +381,11 @@ struct ReaderView: View {
         .onAppear {
             LegadoCrashLog.mark("阅读页出现 翻页 \(pageAnimation) 主题 \(theme) 方向 \(screenOrientation) 亮度 \(storedReaderBrightness) 简繁 \(chineseConverterType)")
             activity.beginReading(book)
-            speech.onNextChapter = { moveSpeechToChapter(direction: 1) }
-            speech.onPreviousChapter = { moveSpeechToChapter(direction: -1) }
-            speech.onSpokenRange = { index, range, spoken in followEPUBSpokenRange(index: index, range: range, spoken: spoken) }
-            speech.onRemoteStop = {
-                speechTimerTask?.cancel()
-                speechTimerRemaining = 0
-                resumesSpeechAfterChapterLoad = false
-            }
+            // 正在后台朗读这本书（之前关掉了阅读页）：接过朗读，不重新开始。
+            readAloud.readerAppeared(bookUrl: book.bookUrl, model: usesOriginalEPUB ? nil : model,
+                                     bridge: usesOriginalEPUB ? epubBridge : nil)
+            // 别的书正在后台朗读：不接管它的锁屏切章（这本书开始朗读时再接管）。
+            if !speech.isActive || readAloud.book?.bookUrl == book.bookUrl { installSpeechCallbacks() }
             UIDevice.current.isBatteryMonitoringEnabled = true
             brightnessBeforeReading = Double(UIScreen.main.brightness)
             if storedReaderBrightness > 0.05 {
@@ -430,7 +429,6 @@ struct ReaderView: View {
             model.cancelPreload()
             isAutoReading = false
             UIApplication.shared.isIdleTimerDisabled = false
-            if speech.isSpeaking || speech.isPaused { speech.toggle(text: "") }
             saveProgress(immediate: true)
             ReaderScreenOrientation.restoreApplicationDefault()
             activity.cancelReading(book)
@@ -438,12 +436,14 @@ struct ReaderView: View {
             if !followsSystemBrightness {
                 UIScreen.main.brightness = CGFloat(brightnessBeforeReading)
             }
-            speechTimerTask?.cancel()
-            speechTimerRemaining = 0
-            speech.onNextChapter = nil
-            speech.onPreviousChapter = nil
-            speech.onSpokenRange = nil
-            speech.onRemoteStop = nil
+            if !speech.isActive || readAloud.book?.bookUrl == book.bookUrl {
+                speech.onNextChapter = nil
+                speech.onPreviousChapter = nil
+                speech.onSpokenRange = nil
+                speech.onRemoteStop = nil
+            }
+            // 正在朗读：不停，交给应用级会话在后台接着读（锁屏、全局播放条可以控制、回到书里）。
+            readAloud.readerDisappeared(bookUrl: book.bookUrl)
         }
     }
 
@@ -567,6 +567,8 @@ struct ReaderView: View {
         .task(id: model.chapterLoadGeneration) {
             isWaitingForNextChapter = false
             isWaitingForPreviousChapter = false
+            // 换了章（朗读会话接着读下一章也会换）：上一章「第一段只读本页部分」的记录作废。
+            if speechUI.firstSegmentStart != nil, !resumesSpeechAfterChapterLoad { speechUI.firstSegmentStart = nil }
             let needsInitialPosition = !model.hasLoadedCurrentChapter
             if let pending = progressSaveTask {
                 let pendingGeneration = progressSaveGeneration
@@ -602,7 +604,7 @@ struct ReaderView: View {
                model.currentMediaURL == nil, !model.content.isEmpty {
                 audioModeStarted = true
                 // 播放页已经直接盖在正文上（audioPlayerInline），这里只开始朗读。
-                if !(speech.isSpeaking || speech.isPaused) { startConfiguredSpeech() }
+                if !speech.isActive { startConfiguredSpeech() }
             }
         }
         .task(id: "\(model.chapterLoadGeneration):\(pageAnimation == 3):\(model.hasLoadedCurrentChapter):\(model.scrollRevision)") {
@@ -637,15 +639,6 @@ struct ReaderView: View {
             updateIdleTimer()
             if usesOriginalEPUB, !speech.isActive, !epubSpeech.pendingRestart {
                 epubBridge.reader?.setSpeechHighlight(spine: epubSpeech.spine, range: nil)
-            }
-        }
-        .onChange(of: speech.completionCount) { _ in
-            if usesOriginalEPUB {
-                continueEPUBSpeechToNextSpine()
-            } else if readAloudByPage {
-                continueSpeechToNextPage()
-            } else {
-                continueSpeechToNextChapter()
             }
         }
         .onChange(of: speech.currentSegmentIndex) { index in
@@ -2227,16 +2220,16 @@ struct ReaderView: View {
             multiplier: ReaderSpeechRate.multiplier(rate: ttsSpeechRate, followsSystem: ttsFollowSystem),
             timerMinutes: speechTimerRemaining,
             timerRemaining: speechTimerRemaining,
-            stopsAtChapterEnd: speechUI.stopsAtChapterEnd,
+            stopsAtChapterEnd: readAloud.stopsAtChapterEnd,
             voices: speechVoiceOptions,
             selectedVoiceID: selectedSpeechVoiceID,
             onClose: { withAnimation(.easeOut(duration: 0.2)) { speechUI.showsPanel = false } },
             onRateChange: { changeSpeechRate($0) },
             onTimerStep: { direction in
-                let current = speechUI.stopsAtChapterEnd ? 0 : speechTimerRemaining
+                let current = readAloud.stopsAtChapterEnd ? 0 : speechTimerRemaining
                 setSpeechTimer(ReaderSpeechTimer.next(after: current, direction: direction))
             },
-            onToggleChapterEnd: { setSpeechTimer(speechUI.stopsAtChapterEnd ? 0 : -1) },
+            onToggleChapterEnd: { setSpeechTimer(readAloud.stopsAtChapterEnd ? 0 : -1) },
             onSelectVoice: { selectSpeechVoice($0) },
             onOpenPlayer: { speechUI.showsPlayer = true },
             onOpenRoles: { speechUI.showsRoles = true },
@@ -2273,7 +2266,7 @@ struct ReaderView: View {
             currentChapterIndex: model.currentIndex,
             multiplier: ReaderSpeechRate.multiplier(rate: ttsSpeechRate, followsSystem: ttsFollowSystem),
             timerMinutes: speechTimerRemaining,
-            stopsAtChapterEnd: speechUI.stopsAtChapterEnd,
+            stopsAtChapterEnd: readAloud.stopsAtChapterEnd,
             onRateChange: { changeSpeechRate($0) },
             onSelectTimer: { setSpeechTimer($0) },
             onSeekParagraph: { index in
@@ -3325,12 +3318,12 @@ struct ReaderView: View {
 
     private func stopSpeechIfNeeded() {
         speechStartGeneration &+= 1
-        if speech.isSpeaking || speech.isPaused { speech.toggle(text: "") }
+        if speech.isActive { speech.stop() }
     }
 
     private func restartSpeechAfterReaderLayoutChange() {
         readerPageRanges = []
-        guard speech.isSpeaking || speech.isPaused else { return }
+        guard speech.isActive else { return }
         speechStartGeneration &+= 1
         speech.stop()
         configureSpeech()
@@ -3340,11 +3333,10 @@ struct ReaderView: View {
     private func toggleSpeech() {
         isAutoReading = false
         configureSpeech()
-        if speech.isSpeaking || speech.isPaused {
+        if speech.isActive {
             speechStartGeneration &+= 1
             speech.stop()
-            speechTimerTask?.cancel()
-            speechTimerRemaining = 0
+            readAloud.cancelSleepTimer()
             return
         }
         scheduleSpeechTimer()
@@ -3373,9 +3365,8 @@ struct ReaderView: View {
     private func stopSpeechFromPanel() {
         speechStartGeneration &+= 1
         speech.stop()
-        speechTimerTask?.cancel()
-        speechTimerRemaining = 0
-        speechUI.stopsAtChapterEnd = false
+        readAloud.cancelSleepTimer()
+        readAloud.stopsAtChapterEnd = false
         speechUI.showsPanel = false
     }
 
@@ -3387,9 +3378,8 @@ struct ReaderView: View {
 
     /// 定时关闭：分钟数；-1 表示本章读完停止；0 关闭定时。
     private func setSpeechTimer(_ minutes: Int) {
-        speechTimerTask?.cancel()
-        speechTimerRemaining = 0
-        speechUI.stopsAtChapterEnd = minutes < 0
+        readAloud.cancelSleepTimer()
+        readAloud.stopsAtChapterEnd = minutes < 0
         guard minutes > 0 else { return }
         scheduleSpeechTimer(minutes: minutes)
     }
@@ -3484,6 +3474,8 @@ struct ReaderView: View {
 
     private func startConfiguredSpeech(from explicitPosition: Int? = nil) {
         // 原书排版：按引擎自己的文字，从当前页第一个字开始逐段读，读到哪翻到哪，读完接着读下一个文件。
+        // 每次开始都登记到应用级会话（章节读完由它接着读，音频模式、换章后自动开始的朗读也一样）。
+        configureSpeech()
         if usesOriginalEPUB {
             startEPUBSpeech(from: nil)
             return
@@ -3592,19 +3584,20 @@ struct ReaderView: View {
     }
 
     private func continueSpeechToNextChapter() {
-        if speechUI.stopsAtChapterEnd {
+        if readAloud.stopsAtChapterEnd {
             // 定时「本章结束」：读完这一章就停。
-            speechUI.stopsAtChapterEnd = false
+            readAloud.stopsAtChapterEnd = false
             speechStartGeneration &+= 1
             speech.stop()
             return
         }
         guard model.canGoNext else {
-            speechTimerTask?.cancel()
-            speechTimerRemaining = 0
+            readAloud.cancelSleepTimer()
+            speech.stop()
             return
         }
         saveProgress(immediate: true)
+        speech.beginWaitingForNextChapter()
         resumesSpeechAfterChapterLoad = true
         readerJumpPosition = nil
         model.goNext()
@@ -3625,11 +3618,17 @@ struct ReaderView: View {
         }
         let canMove = direction < 0 ? model.canGoPrevious : model.canGoNext
         guard canMove else { return }
-        speech.stop()
         saveProgress(immediate: true)
-        resumesSpeechAfterChapterLoad = true
         readerJumpPosition = nil
-        if direction < 0 { model.goPrevious() } else { model.goNext() }
+        if readAloudByPage {
+            speech.stop()
+            resumesSpeechAfterChapterLoad = true
+            if direction < 0 { model.goPrevious() } else { model.goNext() }
+            readerPosition = model.requestedPosition
+            return
+        }
+        // 按段朗读：应用级会话换章并接着读（和后台朗读同一条路）。
+        readAloud.moveChapter(direction)
         readerPosition = model.requestedPosition
     }
 
@@ -3650,9 +3649,11 @@ struct ReaderView: View {
         epubSpeech.paragraphs = paragraphs.map { EPUBSpeechSession.Paragraph(text: $0.text, range: $0.range) }
         epubSpeech.currentIndex = 0
         reader.speechHighlightColor = (speechHighlightColor ?? UIColor.systemYellow).withAlphaComponent(0.22)
+        readAloud.updateChapterTitle(reader.speechProgress(spine: start.spine, offset: start.offset).title)
         let text = paragraphs.map { $0.text }.joined(separator: "\n")
         if let engine = selectedHTTPEngine {
             speech.speakHTTP(engine: engine, text: text, continuesAcrossChapters: true, segmentIndexOffset: 0)
+            readAloud.prefetchNextEPUB(reader: reader, after: start.spine, engine: engine)
         } else {
             speech.speak(text, continuesAcrossChapters: true, segmentIndexOffset: 0)
         }
@@ -3684,8 +3685,8 @@ struct ReaderView: View {
 
     private func continueEPUBSpeechToNextSpine() {
         guard let reader = epubBridge.reader else { return }
-        if speechUI.stopsAtChapterEnd {
-            speechUI.stopsAtChapterEnd = false
+        if readAloud.stopsAtChapterEnd {
+            readAloud.stopsAtChapterEnd = false
             speechStartGeneration &+= 1
             speech.stop()
             reader.setSpeechHighlight(spine: epubSpeech.spine, range: nil)
@@ -3693,8 +3694,8 @@ struct ReaderView: View {
         }
         guard let next = reader.nextReadableSpine(after: epubSpeech.spine) else {
             reader.setSpeechHighlight(spine: epubSpeech.spine, range: nil)
-            speechTimerTask?.cancel()
-            speechTimerRemaining = 0
+            readAloud.cancelSleepTimer()
+            speech.stop()
             return
         }
         let position = EPUBReadingPosition(spine: next, offset: 0)
@@ -3703,31 +3704,42 @@ struct ReaderView: View {
     }
 
     private func scheduleSpeechTimer(minutes: Int? = nil) {
-        speechTimerTask?.cancel()
-        speechTimerRemaining = minutes ?? ttsTimer
-        guard speechTimerRemaining > 0 else { return }
-        speechTimerTask = Task { @MainActor in
-            do {
-                while speechTimerRemaining > 0 {
-                    try await Task.sleep(nanoseconds: 60 * 1_000_000_000)
-                    if !speech.isSpeaking && !speech.isPaused && !resumesSpeechAfterChapterLoad {
-                        speechTimerRemaining = 0
-                        break
-                    }
-                    if !speech.isPaused { speechTimerRemaining -= 1 }
-                    if speechTimerRemaining == 0 {
-                        speech.stop()
-                        resumesSpeechAfterChapterLoad = false
-                    }
-                }
-            } catch { }
+        readAloud.startSleepTimer(minutes: minutes ?? ttsTimer)
+    }
+
+    /// 阅读页在屏幕上时的朗读回调：上一章 / 下一章、逐词跟读翻页、锁屏停止；读完一章 / 一页时原书排版和按页朗读由阅读页接着读。
+    private func installSpeechCallbacks() {
+        speech.onNextChapter = { moveSpeechToChapter(direction: 1) }
+        speech.onPreviousChapter = { moveSpeechToChapter(direction: -1) }
+        speech.onSpokenRange = { index, range, spoken in followEPUBSpokenRange(index: index, range: range, spoken: spoken) }
+        speech.onRemoteStop = {
+            readAloud.cancelSleepTimer()
+            resumesSpeechAfterChapterLoad = false
         }
+        readAloud.readerFinishHandler = { handleSpeechFinishedInReader() }
+    }
+
+    /// 读完一章 / 一页：原书排版（翻页跟读）和按页朗读由阅读页接着读；按段朗读交给应用级会话取下一章（后台也能接着读）。
+    private func handleSpeechFinishedInReader() -> Bool {
+        if usesOriginalEPUB {
+            guard epubBridge.reader != nil else { return false }
+            continueEPUBSpeechToNextSpine()
+            return true
+        }
+        if readAloudByPage {
+            continueSpeechToNextPage()
+            return true
+        }
+        return false
     }
 
     private func configureSpeech() {
-        if speech.artwork == nil, let cover = book.displayCoverUrl, let url = URL(string: cover) {
-            speech.artwork = CoverImageCache.shared.cachedImage(for: url)
-        }
+        // 登记到应用级会话：读完一章由它接着读（关掉阅读页后也是），锁屏封面也由它加载。
+        readAloud.begin(book: book, source: model.source, model: usesOriginalEPUB ? nil : model,
+                        bridge: usesOriginalEPUB ? epubBridge : nil, epubMode: usesOriginalEPUB, library: library,
+                        rules: replaceRules.rules, engine: selectedHTTPEngine,
+                        chapterTitle: usesOriginalEPUB ? (epubBridge.chapter?.title ?? model.title) : model.title)
+        installSpeechCallbacks()
         speech.allowsRoleAnalysis = true
         speech.availableHTTPEngines = httpTTSEngines
         speech.configure(

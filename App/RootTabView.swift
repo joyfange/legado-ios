@@ -51,6 +51,8 @@ struct RootTabView: View {
         }
         .onChange(of: selection) { Self.lastSelection = $0 }
         .overlay { BookshelfFolderOverlay() }
+        // 关掉阅读页后还在朗读：底栏上方的全局播放条（暂停、下一段、停止，轻点回到书里）。
+        .overlay { ReadAloudMiniPlayer() }
         .background(CoverRegistrySync())
         .preferredColorScheme(themeMode == "2" ? .dark : (themeMode == "1" || themeMode == "3" ? .light : nil))
         .transaction { transaction in
