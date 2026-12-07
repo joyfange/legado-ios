@@ -24,6 +24,8 @@ struct EPUBOriginalPane: UIViewControllerRepresentable {
     var decorations: ((String) -> [EPUBDecorationSpan])? = nil
     /// 长按正文：按住的词、所在段落（弹出「替换文字」）。
     var onLongPressText: ((String, String) -> Void)? = nil
+    /// 引擎的轻提示（编辑正文的修改找不到原位置等）。
+    var onNotice: ((String) -> Void)? = nil
 
     final class Coordinator {
         var lastRequested = -1
@@ -71,6 +73,7 @@ struct EPUBOriginalPane: UIViewControllerRepresentable {
         controller.onSwipeUp = onSwipeUp
         controller.decorationProvider = decorations
         controller.onLongPressText = onLongPressText
+        controller.onNotice = onNotice
         let bridge = bridge
         let onSave = onSave
         let onChapter = onChapter

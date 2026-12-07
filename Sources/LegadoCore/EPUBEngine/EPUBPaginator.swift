@@ -97,10 +97,17 @@ public enum EPUBPaginator {
         var segmentStart = 0
         let typesetter = typesetting.vertical ? nil : CTTypesetterCreateWithAttributedString(string as CFAttributedString)
         let framesetter = typesetting.vertical ? CTFramesetterCreateWithAttributedString(string as CFAttributedString) : nil
+        /// 竖排里单独成页的表格：按横排逐行排（网格）。
+        var tableTypesetter: CTTypesetter?
         for segmentEnd in Array(Set(cuts)).sorted() where segmentEnd > segmentStart {
             let segment = NSRange(location: segmentStart, length: segmentEnd - segmentStart)
             if let image = fullPageImage(in: string, range: segment) {
                 pages.append(EPUBPage(index: pages.count, range: segment, frame: nil, fullPageImage: image, usedHeight: size.height))
+            } else if typesetting.vertical, isTableOnly(string, text: text, range: segment) {
+                if tableTypesetter == nil { tableTypesetter = CTTypesetterCreateWithAttributedString(string as CFAttributedString) }
+                if let tableTypesetter {
+                    pages += layoutLines(string: string, text: text, typesetter: tableTypesetter, segment: segment, size: size)
+                }
             } else if let typesetter {
                 pages += layoutLines(string: string, text: text, typesetter: typesetter, segment: segment, size: size)
             } else if let framesetter {
@@ -248,10 +255,13 @@ public enum EPUBPaginator {
                 firstLine = false
             }
 
+            // 表格里跨行合并的几行：整组放不下本页（而一页放得下）时整组挪到下一页。
+            let keepHeight = (string.attribute(EPUBAttribute.tableRow, at: paragraphStart, effectiveRange: nil) as? EPUBTableRow)?.groupHeight ?? 0
             for (index, item) in paragraphLines.enumerated() {
                 let spacingAbove = index == 0 ? (lines.isEmpty ? 0 : pendingSpacing) : metrics.lineSpacing
                 var top = y + spacingAbove
-                if top + item.ascent + item.descent > size.height + 0.5, !lines.isEmpty {
+                let needed = index == 0 && keepHeight <= size.height ? max(item.ascent + item.descent, keepHeight) : item.ascent + item.descent
+                if top + needed > size.height + 0.5, !lines.isEmpty {
                     var carryFrom = item.range.location
                     var carriesMidParagraph = index > 0
                     if index == 0, let previousHeadingStart = trailingHeadingStart(lines: lines, string: string) {
@@ -338,6 +348,23 @@ public enum EPUBPaginator {
             pages.append(EPUBPage(index: pages.count, range: range, frame: frame, fullPageImage: nil, usedHeight: size.height))
         }
         return pages
+    }
+
+    /// 这一段只有表格行（占位字符和换行）。
+    static func isTableOnly(_ string: NSAttributedString, text: NSString, range: NSRange) -> Bool {
+        guard range.length > 0, NSMaxRange(range) <= string.length else { return false }
+        var hasRow = false
+        for index in range.location..<NSMaxRange(range) {
+            switch text.character(at: index) {
+            case 0x0A, 0x20, 0x2028, 0x3000: continue
+            case 0xFFFC:
+                guard string.attribute(EPUBAttribute.tableRow, at: index, effectiveRange: nil) != nil else { return false }
+                hasRow = true
+            default:
+                return false
+            }
+        }
+        return hasRow
     }
 
     private static func fullPageImage(in string: NSAttributedString, range: NSRange) -> EPUBImageRun? {

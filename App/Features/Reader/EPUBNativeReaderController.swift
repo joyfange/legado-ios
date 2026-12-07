@@ -31,6 +31,10 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     var decorationProvider: ((String) -> [EPUBDecorationSpan])?
     /// 长按正文：按住的词和它所在的段落（阅读页弹出「替换文字」）。
     var onLongPressText: ((String, String) -> Void)?
+    /// 阅读页顶部的轻提示（编辑正文有改动找不到原位置时）。
+    var onNotice: ((String) -> Void)?
+    /// 已经提示过「编辑找不到位置」的 spine（同一章只提示一次）。
+    private var noticedEditSpines: Set<String> = []
     /// 停在新的一页：位置、所在章节（书的目录章节）、本章第几页（从 1 开始）、本章共几页、本章读到的比例。
     var onLocation: (EPUBReadingPosition, BookChapter?, Int, Int, Double) -> Void = { _, _, _, _, _ in }
 
@@ -305,6 +309,15 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
 
     private func store(_ layout: EPUBChapterLayout, spine: Int) {
         layouts[spine] = layout
+        if layout.content.unappliedEdits > 0 {
+            let key = "\(layout.content.path)|\(layout.content.unappliedEdits)|\(layout.typesetting.textTransform?.key ?? "")"
+            if !noticedEditSpines.contains(key) {
+                noticedEditSpines.insert(key)
+                let count = layout.content.unappliedEdits
+                let notice = onNotice
+                Task { @MainActor in notice?("本章有 \(count) 处编辑正文的修改找不到原来的位置（原文已变化），已跳过") }
+            }
+        }
         layoutOrder.removeAll { $0 == spine }
         layoutOrder.append(spine)
         // 只留最近排过的几章，长书不占太多内存。
@@ -832,7 +845,13 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
               let index = pageView.characterIndex(at: view.convert(point, to: pageView)),
               let layout = pageView.layout else { return }
         let text = layout.content.text
-        guard let pick = Self.pick(in: text, at: index) else { return }
+        var picked = Self.pick(in: text, at: index)
+        if picked == nil, layout.content.attributedString.attribute(EPUBAttribute.tableRow, at: index, effectiveRange: nil) != nil,
+           let hit = pageView.tableCellIndex(at: view.convert(point, to: pageView)) {
+            // 表格：单元格的文字画在网格里，按单元格自己的文字取词，段落就是这个单元格。
+            picked = Self.pick(in: hit.row.cells[hit.cell].text.string, at: hit.index)
+        }
+        guard let pick = picked else { return }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         onLongPressText(pick.word, pick.paragraph)
     }
@@ -888,6 +907,9 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
         guard let publication, let layout = layouts[current.spine], publication.spine.indices.contains(current.spine) else { return nil }
         return (publication.spine[current.spine].path, layout.content.text)
     }
+
+    /// 编辑正文保存时用：当前 spine 的内容（带替换净化之前的基准文字，改动按基准文字记位置）。
+    var editableChapter: EPUBChapterContent? { layouts[current.spine]?.content }
 
     private func hitTest(at point: CGPoint) -> EPUBPageView.Hit {
         if style.pageAnimation == 3, let tableView {
@@ -989,30 +1011,16 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     /// 第一段从位置所在处开始（本页从段落中间开始时只读本页这部分）。
     func speechParagraphs(from position: EPUBReadingPosition) -> [(text: String, range: NSRange)] {
         guard let layout = layout(for: position.spine) else { return [] }
-        let text = layout.content.text as NSString
-        var result: [(text: String, range: NSRange)] = []
-        var start = 0
-        let begin = min(max(position.offset, 0), text.length)
-        while start < text.length {
-            var end = start
-            while end < text.length, text.character(at: end) != 0x0A { end += 1 }
-            if end > begin {
-                let from = max(start, begin)
-                let range = NSRange(location: from, length: end - from)
-                var raw = text.substring(with: range)
-                // 表格的一行是一个占位字符：读出各个单元格的文字。
-                if range.length == 1, let row = layout.content.attributedString.attribute(EPUBAttribute.tableRow, at: from, effectiveRange: nil) as? EPUBTableRow {
-                    raw = row.plainText
-                }
-                raw = raw
-                    .replacingOccurrences(of: "\u{FFFC}", with: "")
-                    .replacingOccurrences(of: "\u{2028}", with: " ")
-                    .replacingOccurrences(of: "\r", with: " ")
-                if !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { result.append((text: raw, range: range)) }
-            }
-            start = end + 1
-        }
-        return result
+        return layout.content.speechParagraphs(from: position.offset)
+    }
+
+    /// 朗读离开阅读页后继续（后台朗读接管）：这个位置属于目录的哪一章、要存的位置（JSON）、本 spine 的标题。
+    func speechProgress(spine: Int, offset: Int) -> (chapter: BookChapter?, json: String?, title: String) {
+        guard let layout = layout(for: spine) else { return (nil, nil, book.name) }
+        let chapter = bookChapter(spine: spine, offset: offset, layout: layout)
+        let json = stamped(EPUBReadingPosition(spine: spine, offset: offset)).json
+        let title = chapter?.title ?? (layout.content.title.isEmpty ? book.name : layout.content.title)
+        return (chapter, json, title)
     }
 
     /// 当前页第一个字的位置（朗读从这里开始）。
@@ -1083,6 +1091,11 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
                 jump(to: EPUBReadingPosition(spine: spine, offset: best))
                 return
             }
+            // 表格单元格里的文字（不在正文文字里）：跳到那一行。
+            if let match = layout.content.matches(of: needle, limit: 1).first(where: \.inTable) {
+                jump(to: EPUBReadingPosition(spine: spine, offset: match.offset))
+                return
+            }
         }
         go(toChapterProgression: fraction)
     }
@@ -1115,23 +1128,12 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
                 }.value
             }
             guard let content else { continue }
-            let text = content.text as NSString
-            var range = NSRange(location: 0, length: text.length)
-            while hits.count < limit {
-                let found = text.range(of: needle, options: [.caseInsensitive], range: range)
-                guard found.location != NSNotFound else { break }
-                let start = max(found.location - 18, 0)
-                let end = min(NSMaxRange(found) + 40, text.length)
-                let raw = text.substring(with: NSRange(location: start, length: end - start))
-                let snippet = raw.replacingOccurrences(of: "\u{FFFC}", with: " ").replacingOccurrences(of: "\n", with: " ")
-                    .replacingOccurrences(of: "\u{2028}", with: " ")
-                let chapter = bookChapter(spine: spine, offset: found.location, anchors: content.anchors)
-                hits.append(SearchHit(id: hits.count, position: EPUBReadingPosition(spine: spine, offset: found.location),
+            // 正文文字和表格单元格里的文字都查（单元格文字画在网格里，不在正文文字里）。
+            for match in content.matches(of: needle, limit: limit - hits.count) {
+                let chapter = bookChapter(spine: spine, offset: match.offset, anchors: content.anchors)
+                hits.append(SearchHit(id: hits.count, position: EPUBReadingPosition(spine: spine, offset: match.offset),
                                       chapterTitle: chapter?.title ?? content.title,
-                                      snippet: snippet, match: NSRange(location: found.location - start, length: found.length)))
-                let next = NSMaxRange(found)
-                guard next < text.length else { break }
-                range = NSRange(location: next, length: text.length - next)
+                                      snippet: match.snippet, match: match.match))
             }
         }
         return hits

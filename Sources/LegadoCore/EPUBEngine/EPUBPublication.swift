@@ -1,4 +1,7 @@
 import CoreGraphics
+#if canImport(CoreImage)
+import CoreImage
+#endif
 import CoreText
 import Foundation
 import ImageIO
@@ -486,8 +489,11 @@ final class EPUBEngineXML: NSObject, XMLParserDelegate {
 
 // MARK: - SVG
 
-/// 简单的 SVG 绘制（CoreGraphics）：path、rect、circle、ellipse、line、polyline、polygon、g，
-/// 填充 / 描边 / 透明度 / transform / viewBox（xMidYMid meet）。不支持渐变、滤镜、文字、<use>，这些部分不画。
+/// 自研 SVG 绘制（CoreGraphics）：path、rect、circle、ellipse、line、polyline、polygon、g，
+/// 填充 / 描边 / 透明度 / transform / viewBox（xMidYMid meet）；线性 / 径向渐变（stop、gradientUnits、gradientTransform、
+/// href 继承）、<text> / <tspan>（字号、字体、粗细、text-anchor、dx / dy）、<use> / <defs> / <symbol>、
+/// 简单的 clip-path、<style> 里的类选择器，以及常用滤镜：高斯模糊（feGaussianBlur）和投影（feDropShadow，
+/// 或 feOffset + feGaussianBlur + feMerge 写法）。不支持图案填充、蒙版、其它滤镜、文字路径、内嵌位图，这些部分不画。
 /// 用于书里直接写在正文里的花饰、分隔线、简单插图，以及 .svg 图片文件（ImageIO 不能解码 SVG）。
 public enum EPUBSVGRenderer {
     struct Paint {
@@ -498,6 +504,80 @@ public enum EPUBSVGRenderer {
         var fillOpacity: CGFloat = 1
         var strokeOpacity: CGFloat = 1
         var evenOdd = false
+        /// fill / stroke 引用的渐变（id）。
+        var fillRef: String?
+        var strokeRef: String?
+        var fontSize: CGFloat = 16
+        var fontFamily: String?
+        var fontBold = false
+        var fontItalic = false
+        /// start / middle / end
+        var textAnchor = "start"
+    }
+
+    /// 一次绘制的上下文：id → 元素（渐变、<use>、<symbol>、滤镜、裁剪），<style> 里的规则，视口和位图大小。
+    final class Document {
+        var ids: [String: Element] = [:]
+        var classRules: [String: [String: String]] = [:]
+        var tagRules: [String: [String: String]] = [:]
+        var idRules: [String: [String: String]] = [:]
+        let viewport: CGSize
+        let pixelSize: CGSize
+
+        init(root: Element, viewport: CGSize, pixelSize: CGSize) {
+            self.viewport = viewport
+            self.pixelSize = pixelSize
+            for element in ((try? root.select("[id]").array()) ?? []) {
+                let id = element.id()
+                if !id.isEmpty, ids[id] == nil { ids[id] = element }
+            }
+            for style in ((try? root.select("style").array()) ?? []) {
+                parseStyle(style.data().isEmpty ? ((try? style.text()) ?? "") : style.data())
+            }
+        }
+
+        private func parseStyle(_ css: String) {
+            guard let expression = try? NSRegularExpression(pattern: #"([^{}]+)\{([^}]*)\}"#) else { return }
+            let text = css as NSString
+            for match in expression.matches(in: css, range: NSRange(location: 0, length: text.length)) {
+                let selectors = text.substring(with: match.range(at: 1))
+                var declarations: [String: String] = [:]
+                for item in text.substring(with: match.range(at: 2)).split(separator: ";") {
+                    let parts = item.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    if parts.count == 2 { declarations[parts[0].lowercased()] = parts[1] }
+                }
+                for selector in selectors.split(separator: ",") {
+                    let name = selector.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !name.isEmpty, !name.contains(" "), !name.contains(">") else { continue }
+                    if name.hasPrefix(".") {
+                        classRules[String(name.dropFirst()), default: [:]].merge(declarations) { $1 }
+                    } else if name.hasPrefix("#") {
+                        idRules[String(name.dropFirst()), default: [:]].merge(declarations) { $1 }
+                    } else {
+                        tagRules[name.lowercased(), default: [:]].merge(declarations) { $1 }
+                    }
+                }
+            }
+        }
+
+        /// url(#id) / #id → 元素。
+        func element(_ reference: String?) -> Element? {
+            guard let id = EPUBSVGRenderer.referenceID(reference) else { return nil }
+            return ids[id]
+        }
+
+        /// 元素的属性：表现属性 < <style> 里的规则（标签、类、id）< style="…"。
+        func attributes(_ element: Element) -> [String: String] {
+            var result = EPUBSVGRenderer.lowercasedAttributes(element, includesStyle: false)
+            let inline = result["style"]
+            if let rules = tagRules[EPUBSVGRenderer.localTag(element)] { result.merge(rules) { $1 } }
+            for name in (result["class"] ?? "").split(separator: " ") {
+                if let rules = classRules[String(name)] { result.merge(rules) { $1 } }
+            }
+            if let rules = idRules[element.id()] { result.merge(rules) { $1 } }
+            if let inline { result.merge(EPUBSVGRenderer.styleDeclarations(inline)) { $1 } }
+            return result
+        }
     }
 
     /// width / height（px、pt，不含百分比），没有时用 viewBox 的宽高。
@@ -525,24 +605,31 @@ public enum EPUBSVGRenderer {
         let pixelWidth = max(Int((size.width * scale).rounded()), 1)
         let pixelHeight = max(Int((size.height * scale).rounded()), 1)
         guard pixelWidth * pixelHeight <= 4096 * 4096,
-              let context = CGContext(data: nil, width: pixelWidth, height: pixelHeight, bitsPerComponent: 8, bytesPerRow: 0,
-                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+              let context = makeContext(width: pixelWidth, height: pixelHeight) else { return nil }
         context.clear(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
         // SVG 坐标 y 向下：翻转。
         context.translateBy(x: 0, y: CGFloat(pixelHeight))
         context.scaleBy(x: scale, y: -scale)
-        if let box = viewBox(attributes["viewbox"]), box.width > 0, box.height > 0 {
+        let box = viewBox(attributes["viewbox"])
+        if let box, box.width > 0, box.height > 0 {
             let factor = min(size.width / box.width, size.height / box.height)
             context.translateBy(x: (size.width - box.width * factor) / 2, y: (size.height - box.height * factor) / 2)
             context.scaleBy(x: factor, y: factor)
             context.translateBy(x: -box.minX, y: -box.minY)
         }
         context.setLineJoin(.round)
+        let document = Document(root: root, viewport: box?.size ?? size,
+                                pixelSize: CGSize(width: pixelWidth, height: pixelHeight))
         var paint = Paint()
-        apply(attributes, to: &paint)
+        apply(document.attributes(root), to: &paint)
         var count = 0
-        draw(children: root, paint: paint, context: context, depth: 0, count: &count)
+        draw(children: root, paint: paint, context: context, document: document, depth: 0, count: &count)
         return context.makeImage()
+    }
+
+    static func makeContext(width: Int, height: Int) -> CGContext? {
+        CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
     }
 
     // MARK: 解析
@@ -553,7 +640,35 @@ public enum EPUBSVGRenderer {
             ?? document.children().array().first { $0.tagName().lowercased().hasSuffix("svg") }
     }
 
-    static func lowercasedAttributes(_ element: Element) -> [String: String] {
+    static func localTag(_ element: Element) -> String {
+        var tag = element.tagName().lowercased()
+        if let colon = tag.lastIndex(of: ":") { tag = String(tag[tag.index(after: colon)...]) }
+        return tag
+    }
+
+    /// url(#id)、url('#id')、#id → id。
+    static func referenceID(_ value: String?) -> String? {
+        guard var text = value?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        if text.lowercased().hasPrefix("url(") {
+            text = String(text.dropFirst(4))
+            if let close = text.firstIndex(of: ")") { text = String(text[..<close]) }
+            text = text.trimmingCharacters(in: CharacterSet(charactersIn: "'\" "))
+        }
+        guard let hash = text.firstIndex(of: "#") else { return nil }
+        let id = String(text[text.index(after: hash)...]).trimmingCharacters(in: .whitespaces)
+        return id.isEmpty ? nil : id
+    }
+
+    static func styleDeclarations(_ style: String) -> [String: String] {
+        var result: [String: String] = [:]
+        for item in style.split(separator: ";") {
+            let parts = item.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if parts.count == 2 { result[parts[0].lowercased()] = parts[1] }
+        }
+        return result
+    }
+
+    static func lowercasedAttributes(_ element: Element, includesStyle: Bool = true) -> [String: String] {
         var result: [String: String] = [:]
         if let attributes = element.getAttributes() {
             for attribute in attributes.asList() {
@@ -563,11 +678,8 @@ public enum EPUBSVGRenderer {
             }
         }
         // style="fill:red;stroke:#000"
-        if let style = result["style"] {
-            for item in style.split(separator: ";") {
-                let parts = item.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-                if parts.count == 2 { result[parts[0].lowercased()] = parts[1] }
-            }
+        if includesStyle, let style = result["style"] {
+            result.merge(styleDeclarations(style)) { $1 }
         }
         return result
     }
@@ -600,14 +712,25 @@ public enum EPUBSVGRenderer {
     static func color(_ value: String?, current: CGColor?) -> CGColor?? {
         guard let raw = value?.trimmingCharacters(in: .whitespaces).lowercased(), !raw.isEmpty else { return nil }
         if raw == "none" || raw == "transparent" { return .some(nil) }
-        if raw.hasPrefix("url(") { return .some(current ?? CGColor(colorSpace: CGColorSpaceCreateDeviceRGB(), components: [0.5, 0.5, 0.5, 1])) }
+        if raw.hasPrefix("url(") {
+            // url(#渐变) 后面可以跟一个备用颜色。
+            if let close = raw.firstIndex(of: ")"), case .some(.some(let fallback)) = color(String(raw[raw.index(after: close)...]), current: nil) {
+                return .some(fallback)
+            }
+            return .some(current ?? CGColor(colorSpace: CGColorSpaceCreateDeviceRGB(), components: [0.5, 0.5, 0.5, 1]))
+        }
         if raw == "currentcolor" || raw == "inherit" { return nil }
         let named: [String: (CGFloat, CGFloat, CGFloat)] = [
             "black": (0, 0, 0), "white": (1, 1, 1), "red": (1, 0, 0), "green": (0, 0.5, 0), "blue": (0, 0, 1),
             "gray": (0.5, 0.5, 0.5), "grey": (0.5, 0.5, 0.5), "silver": (0.75, 0.75, 0.75), "yellow": (1, 1, 0),
             "orange": (1, 0.65, 0), "purple": (0.5, 0, 0.5), "brown": (0.65, 0.16, 0.16), "navy": (0, 0, 0.5),
             "maroon": (0.5, 0, 0), "olive": (0.5, 0.5, 0), "teal": (0, 0.5, 0.5), "darkred": (0.55, 0, 0),
-            "darkgray": (0.66, 0.66, 0.66), "lightgray": (0.83, 0.83, 0.83), "gold": (1, 0.84, 0)
+            "darkgray": (0.66, 0.66, 0.66), "lightgray": (0.83, 0.83, 0.83), "gold": (1, 0.84, 0),
+            "pink": (1, 0.75, 0.8), "cyan": (0, 1, 1), "magenta": (1, 0, 1), "lime": (0, 1, 0), "aqua": (0, 1, 1),
+            "fuchsia": (1, 0, 1), "skyblue": (0.53, 0.81, 0.92), "crimson": (0.86, 0.08, 0.24), "ivory": (1, 1, 0.94),
+            "beige": (0.96, 0.96, 0.86), "tan": (0.82, 0.71, 0.55), "khaki": (0.94, 0.9, 0.55), "indigo": (0.29, 0, 0.51),
+            "violet": (0.93, 0.51, 0.93), "coral": (1, 0.5, 0.31), "salmon": (0.98, 0.5, 0.45), "darkblue": (0, 0, 0.55),
+            "darkgreen": (0, 0.39, 0), "lightblue": (0.68, 0.85, 0.9), "lightgreen": (0.56, 0.93, 0.56), "dimgray": (0.41, 0.41, 0.41)
         ]
         var rgb: (CGFloat, CGFloat, CGFloat)?
         var alpha: CGFloat = 1
@@ -634,6 +757,20 @@ public enum EPUBSVGRenderer {
     }
 
     static func apply(_ attributes: [String: String], to paint: inout Paint) {
+        if let raw = attributes["fill"] {
+            if raw.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("url(") {
+                paint.fillRef = referenceID(raw)
+            } else if color(raw, current: paint.fill) != nil {
+                paint.fillRef = nil
+            }
+        }
+        if let raw = attributes["stroke"] {
+            if raw.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("url(") {
+                paint.strokeRef = referenceID(raw)
+            } else if color(raw, current: paint.stroke) != nil {
+                paint.strokeRef = nil
+            }
+        }
         if let fill = color(attributes["fill"], current: paint.fill) { paint.fill = fill }
         if let stroke = color(attributes["stroke"], current: paint.stroke) { paint.stroke = stroke }
         if let width = length(attributes["stroke-width"]) { paint.strokeWidth = width }
@@ -641,6 +778,16 @@ public enum EPUBSVGRenderer {
         if let value = attributes["fill-opacity"].flatMap({ Double($0) }) { paint.fillOpacity = CGFloat(value) }
         if let value = attributes["stroke-opacity"].flatMap({ Double($0) }) { paint.strokeOpacity = CGFloat(value) }
         if let rule = attributes["fill-rule"]?.lowercased() { paint.evenOdd = rule == "evenodd" }
+        if let size = length(attributes["font-size"]), size > 0 { paint.fontSize = size }
+        if let family = attributes["font-family"]?.split(separator: ",").first {
+            let name = family.trimmingCharacters(in: CharacterSet(charactersIn: "'\" "))
+            if !name.isEmpty { paint.fontFamily = name }
+        }
+        if let weight = attributes["font-weight"]?.lowercased() {
+            paint.fontBold = weight.contains("bold") || (Int(weight) ?? 400) >= 600
+        }
+        if let style = attributes["font-style"]?.lowercased() { paint.fontItalic = style == "italic" || style == "oblique" }
+        if let anchor = attributes["text-anchor"]?.lowercased() { paint.textAnchor = anchor }
     }
 
     static func transform(_ value: String?) -> CGAffineTransform {
@@ -681,43 +828,401 @@ public enum EPUBSVGRenderer {
 
     // MARK: 绘制
 
-    static func draw(children parent: Element, paint: Paint, context: CGContext, depth: Int, count: inout Int) {
+    /// 不直接画的元素（只在被引用时用到）。
+    static let referencedOnly: Set<String> = ["defs", "style", "title", "desc", "metadata", "clippath", "mask", "pattern", "symbol",
+                                              "lineargradient", "radialgradient", "filter", "image", "foreignobject", "script", "marker"]
+
+    static func draw(children parent: Element, paint: Paint, context: CGContext, document: Document, depth: Int, count: inout Int) {
         guard depth < 32 else { return }
         for element in parent.children().array() {
             count += 1
             guard count < 20_000 else { return }
-            var tag = element.tagName().lowercased()
-            if let colon = tag.lastIndex(of: ":") { tag = String(tag[tag.index(after: colon)...]) }
-            if ["defs", "style", "title", "desc", "metadata", "clippath", "mask", "pattern", "symbol", "lineargradient",
-                "radialgradient", "filter", "text", "image", "use", "foreignobject", "script"].contains(tag) { continue }
-            let attributes = lowercasedAttributes(element)
-            if attributes["display"]?.lowercased() == "none" || attributes["visibility"]?.lowercased() == "hidden" { continue }
-            var own = paint
-            apply(attributes, to: &own)
-            context.saveGState()
-            context.concatenate(transform(attributes["transform"]))
-            if tag == "g" || tag == "svg" || tag == "a" || tag == "switch" {
-                draw(children: element, paint: own, context: context, depth: depth + 1, count: &count)
-            } else if let path = shape(tag, attributes) {
-                fillAndStroke(path, paint: own, context: context)
-            }
-            context.restoreGState()
+            let tag = localTag(element)
+            if referencedOnly.contains(tag) { continue }
+            drawElement(element, tag: tag, paint: paint, context: context, document: document, depth: depth, count: &count)
         }
     }
 
-    static func fillAndStroke(_ path: CGPath, paint: Paint, context: CGContext) {
+    static func drawElement(_ element: Element, tag: String, paint: Paint, context: CGContext, document: Document, depth: Int, count: inout Int) {
+        let attributes = document.attributes(element)
+        if attributes["display"]?.lowercased() == "none" || attributes["visibility"]?.lowercased() == "hidden" { return }
+        var own = paint
+        apply(attributes, to: &own)
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.concatenate(transform(attributes["transform"]))
+        if let clip = document.element(attributes["clip-path"]), localTag(clip) == "clippath" {
+            let path = CGMutablePath()
+            for child in clip.children().array() {
+                let childAttributes = document.attributes(child)
+                if let shape = shape(localTag(child), childAttributes) { path.addPath(shape, transform: transform(childAttributes["transform"])) }
+            }
+            if !path.isEmpty {
+                context.addPath(path)
+                context.clip()
+            }
+        }
+        func body(_ target: CGContext, _ count: inout Int) {
+            switch tag {
+            case "g", "svg", "a", "switch":
+                draw(children: element, paint: own, context: target, document: document, depth: depth + 1, count: &count)
+            case "use":
+                drawUse(element, attributes: attributes, paint: own, context: target, document: document, depth: depth, count: &count)
+            case "text":
+                drawText(element, attributes: attributes, paint: own, context: target, document: document)
+            default:
+                if let path = shape(tag, attributes) { fillAndStroke(path, paint: own, context: target, document: document) }
+            }
+        }
+        if let filter = document.element(attributes["filter"]), let effect = filterEffect(filter, document: document) {
+            switch effect {
+            case .shadow(let offset, let deviation, let color):
+                let ctm = context.ctm
+                let scale = sqrt(abs(ctm.a * ctm.d - ctm.b * ctm.c))
+                let deviceOffset = CGSize(width: offset.width * ctm.a + offset.height * ctm.c,
+                                          height: offset.width * ctm.b + offset.height * ctm.d)
+                context.setShadow(offset: deviceOffset, blur: deviation * 2 * scale, color: color)
+                context.beginTransparencyLayer(auxiliaryInfo: nil)
+                body(context, &count)
+                context.endTransparencyLayer()
+            case .blur(let deviation):
+                if !drawBlurred(deviation: deviation, context: context, document: document, draw: { target in body(target, &count) }) {
+                    body(context, &count)
+                }
+            }
+        } else {
+            body(context, &count)
+        }
+    }
+
+    // MARK: 渐变
+
+    static func fillAndStroke(_ path: CGPath, paint: Paint, context: CGContext, document: Document? = nil) {
         if let fill = paint.fill {
-            context.addPath(path)
-            context.setFillColor(fill.copy(alpha: fill.alpha * paint.fillOpacity * paint.opacity) ?? fill)
-            context.fillPath(using: paint.evenOdd ? .evenOdd : .winding)
+            if let document, let gradient = document.element(paint.fillRef.map { "#" + $0 }),
+               drawGradient(gradient, clip: path, evenOdd: paint.evenOdd, stroked: false, opacity: paint.fillOpacity * paint.opacity,
+                            context: context, document: document) {
+                // 渐变已画。
+            } else {
+                context.addPath(path)
+                context.setFillColor(fill.copy(alpha: fill.alpha * paint.fillOpacity * paint.opacity) ?? fill)
+                context.fillPath(using: paint.evenOdd ? .evenOdd : .winding)
+            }
         }
         if let stroke = paint.stroke, paint.strokeWidth > 0 {
+            if let document, let gradient = document.element(paint.strokeRef.map { "#" + $0 }) {
+                context.saveGState()
+                context.setLineWidth(paint.strokeWidth)
+                context.addPath(path)
+                context.replacePathWithStrokedPath()
+                let outline = context.path
+                context.restoreGState()
+                if let outline, drawGradient(gradient, clip: outline, evenOdd: false, stroked: true,
+                                             opacity: paint.strokeOpacity * paint.opacity, context: context, document: document,
+                                             box: path.boundingBoxOfPath) {
+                    return
+                }
+            }
             context.addPath(path)
             context.setStrokeColor(stroke.copy(alpha: stroke.alpha * paint.strokeOpacity * paint.opacity) ?? stroke)
             context.setLineWidth(paint.strokeWidth)
             context.strokePath()
         }
     }
+
+    /// 渐变的属性和色标：沿 href 链合并（引用的渐变提供缺省值和色标）。
+    static func gradientDefinition(_ element: Element, document: Document) -> (tag: String, attributes: [String: String], stops: [Element]) {
+        var chain: [Element] = [element]
+        var current = element
+        while chain.count < 8, let next = document.element(lowercasedAttributes(current)["href"] ?? lowercasedAttributes(current)["xlink:href"]),
+              !chain.contains(where: { $0 === next }) {
+            chain.append(next)
+            current = next
+        }
+        var attributes: [String: String] = [:]
+        for item in chain.reversed() { attributes.merge(lowercasedAttributes(item)) { $1 } }
+        let stops = chain.lazy.map { $0.children().array().filter { localTag($0) == "stop" } }.first { !$0.isEmpty } ?? []
+        return (localTag(element), attributes, stops)
+    }
+
+    /// 在 clip 路径里画渐变；box 是渐变 objectBoundingBox 的参考框（默认 clip 的外框）。没画（不是渐变、没有色标）返回 false。
+    @discardableResult
+    static func drawGradient(_ element: Element, clip: CGPath, evenOdd: Bool, stroked: Bool, opacity: CGFloat,
+                             context: CGContext, document: Document, box: CGRect? = nil) -> Bool {
+        let definition = gradientDefinition(element, document: document)
+        guard definition.tag == "lineargradient" || definition.tag == "radialgradient" else { return false }
+        var colors: [CGColor] = []
+        var locations: [CGFloat] = []
+        for stop in definition.stops {
+            let a = document.attributes(stop)
+            var offset: CGFloat = 0
+            if let raw = a["offset"]?.trimmingCharacters(in: .whitespaces) {
+                offset = raw.hasSuffix("%") ? CGFloat(Double(raw.dropLast()) ?? 0) / 100 : CGFloat(Double(raw) ?? 0)
+            }
+            offset = min(max(offset, locations.last ?? 0), 1)
+            var stopColor = CGColor(colorSpace: CGColorSpaceCreateDeviceRGB(), components: [0, 0, 0, 1])!
+            if case .some(.some(let value)) = color(a["stop-color"], current: nil) { stopColor = value }
+            let stopOpacity = CGFloat(Double(a["stop-opacity"] ?? "") ?? 1)
+            colors.append(stopColor.copy(alpha: stopColor.alpha * stopOpacity * opacity) ?? stopColor)
+            locations.append(offset)
+        }
+        guard !colors.isEmpty else { return false }
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.addPath(clip)
+        if evenOdd { context.clip(using: .evenOdd) } else { context.clip() }
+        if colors.count == 1 {
+            context.setFillColor(colors[0])
+            context.fill(clip.boundingBoxOfPath)
+            return true
+        }
+        guard let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors as CFArray, locations: locations) else { return false }
+        let bounds = box ?? clip.boundingBoxOfPath
+        let attributes = definition.attributes
+        let objectBox = (attributes["gradientunits"] ?? "").lowercased() != "userspaceonuse"
+        if objectBox {
+            guard bounds.width > 0.0001, bounds.height > 0.0001 else {
+                context.setFillColor(colors[colors.count / 2])
+                context.fill(clip.boundingBoxOfPath)
+                return true
+            }
+            context.concatenate(CGAffineTransform(a: bounds.width, b: 0, c: 0, d: bounds.height, tx: bounds.minX, ty: bounds.minY))
+        }
+        context.concatenate(transform(attributes["gradienttransform"]))
+        func coordinate(_ key: String, _ fallback: CGFloat, horizontal: Bool) -> CGFloat {
+            guard let raw = attributes[key]?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return fallback }
+            if raw.hasSuffix("%"), let number = Double(raw.dropLast()) {
+                let base: CGFloat = objectBox ? 1 : (horizontal ? document.viewport.width : document.viewport.height)
+                return CGFloat(number) / 100 * base
+            }
+            return length(raw) ?? fallback
+        }
+        let options: CGGradientDrawingOptions = [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+        let width: CGFloat = objectBox ? 1 : document.viewport.width
+        let height: CGFloat = objectBox ? 1 : document.viewport.height
+        if definition.tag == "lineargradient" {
+            let start = CGPoint(x: coordinate("x1", 0, horizontal: true), y: coordinate("y1", 0, horizontal: false))
+            let end = CGPoint(x: coordinate("x2", width, horizontal: true), y: coordinate("y2", 0, horizontal: false))
+            context.drawLinearGradient(gradient, start: start, end: end, options: options)
+        } else {
+            let center = CGPoint(x: coordinate("cx", width / 2, horizontal: true), y: coordinate("cy", height / 2, horizontal: false))
+            let radius = coordinate("r", objectBox ? 0.5 : hypot(width, height) / sqrt(2) / 2, horizontal: true)
+            let focus = CGPoint(x: coordinate("fx", center.x, horizontal: true), y: coordinate("fy", center.y, horizontal: false))
+            context.drawRadialGradient(gradient, startCenter: focus, startRadius: 0, endCenter: center, endRadius: max(radius, 0.0001),
+                                       options: options)
+        }
+        return true
+    }
+
+    // MARK: <use> / <symbol>
+
+    static func drawUse(_ element: Element, attributes: [String: String], paint: Paint, context: CGContext, document: Document,
+                        depth: Int, count: inout Int) {
+        guard depth < 24, let target = document.element(attributes["href"] ?? attributes["xlink:href"]),
+              !target.parents().array().contains(where: { $0 === element }), target !== element else { return }
+        context.translateBy(x: length(attributes["x"]) ?? 0, y: length(attributes["y"]) ?? 0)
+        let tag = localTag(target)
+        if tag == "symbol" || tag == "svg" {
+            let targetAttributes = document.attributes(target)
+            if let box = viewBox(targetAttributes["viewbox"]), box.width > 0, box.height > 0 {
+                let width = length(attributes["width"]) ?? length(targetAttributes["width"]) ?? box.width
+                let height = length(attributes["height"]) ?? length(targetAttributes["height"]) ?? box.height
+                let factor = min(width / box.width, height / box.height)
+                context.translateBy(x: (width - box.width * factor) / 2, y: (height - box.height * factor) / 2)
+                context.scaleBy(x: factor, y: factor)
+                context.translateBy(x: -box.minX, y: -box.minY)
+            }
+            var own = paint
+            var inherited = targetAttributes
+            inherited["transform"] = nil
+            apply(inherited, to: &own)
+            draw(children: target, paint: own, context: context, document: document, depth: depth + 1, count: &count)
+        } else if !referencedOnly.contains(tag) {
+            count += 1
+            drawElement(target, tag: tag, paint: paint, context: context, document: document, depth: depth + 1, count: &count)
+        }
+    }
+
+    // MARK: 文字
+
+    static func font(for paint: Paint) -> CTFont {
+        let size = max(paint.fontSize, 1)
+        var font: CTFont
+        let generic = ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui"]
+        if let family = paint.fontFamily, !generic.contains(family.lowercased()) {
+            font = CTFontCreateWithName(family as CFString, size, nil)
+        } else if paint.fontFamily?.lowercased() == "serif" {
+            font = CTFontCreateWithName("Songti SC" as CFString, size, nil)
+        } else {
+            font = CTFontCreateUIFontForLanguage(.system, size, nil) ?? CTFontCreateWithName("Helvetica" as CFString, size, nil)
+        }
+        var traits: CTFontSymbolicTraits = []
+        if paint.fontBold { traits.insert(.traitBold) }
+        if paint.fontItalic { traits.insert(.traitItalic) }
+        if !traits.isEmpty, let styled = CTFontCreateCopyWithSymbolicTraits(font, size, nil, traits, traits) { font = styled }
+        return font
+    }
+
+    static func textLine(_ text: String, paint: Paint) -> CTLine {
+        var attributes: [NSAttributedString.Key: Any] = [NSAttributedString.Key(kCTFontAttributeName as String): font(for: paint)]
+        let color = paint.fill ?? CGColor(colorSpace: CGColorSpaceCreateDeviceRGB(), components: [0, 0, 0, 0])!
+        attributes[NSAttributedString.Key(kCTForegroundColorAttributeName as String)] = color.copy(alpha: color.alpha * paint.fillOpacity * paint.opacity) ?? color
+        if let stroke = paint.stroke, paint.strokeWidth > 0, paint.fill == nil {
+            attributes[NSAttributedString.Key(kCTStrokeColorAttributeName as String)] = stroke
+            attributes[NSAttributedString.Key(kCTStrokeWidthAttributeName as String)] = NSNumber(value: Double(paint.strokeWidth / max(paint.fontSize, 1) * 100))
+        }
+        return CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))
+    }
+
+    /// <text> / <tspan>：一段段文字依次往后排（x / y 绝对位置，dx / dy 相对移动），text-anchor 按整段宽度对齐。
+    static func drawText(_ element: Element, attributes: [String: String], paint: Paint, context: CGContext, document: Document) {
+        struct Piece { var text: String; var paint: Paint; var x: CGFloat?; var y: CGFloat?; var dx: CGFloat; var dy: CGFloat }
+        var pieces: [Piece] = []
+        func collect(_ node: Element, paint: Paint, first: Bool, depth: Int) {
+            guard depth < 8 else { return }
+            let a = first ? attributes : document.attributes(node)
+            var own = paint
+            if !first { apply(a, to: &own) }
+            var x = numbers(in: a["x"] ?? "").first
+            var y = numbers(in: a["y"] ?? "").first
+            var dx = numbers(in: a["dx"] ?? "").first ?? 0
+            var dy = numbers(in: a["dy"] ?? "").first ?? 0
+            for child in node.getChildNodes() {
+                if let textNode = child as? TextNode {
+                    let value = textNode.getWholeText().replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\t", with: " ")
+                    let collapsed = value.split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
+                    guard !collapsed.isEmpty else { continue }
+                    pieces.append(Piece(text: collapsed, paint: own, x: x, y: y, dx: dx, dy: dy))
+                    x = nil; y = nil; dx = 0; dy = 0
+                } else if let childElement = child as? Element, ["tspan", "a", "textpath"].contains(localTag(childElement)) {
+                    if x != nil || y != nil || dx != 0 || dy != 0 {
+                        pieces.append(Piece(text: "", paint: own, x: x, y: y, dx: dx, dy: dy))
+                        x = nil; y = nil; dx = 0; dy = 0
+                    }
+                    collect(childElement, paint: own, first: false, depth: depth + 1)
+                }
+            }
+        }
+        collect(element, paint: paint, first: true, depth: 0)
+        guard !pieces.isEmpty else { return }
+        // 先算出每段的位置（第一段没写 x / y 时从 0 开始）。
+        var pen = CGPoint.zero
+        var placed: [(line: CTLine, origin: CGPoint, width: CGFloat)] = []
+        var lineStart = 0
+        func alignLine(upTo end: Int) {
+            guard lineStart < end else { return }
+            let anchor = pieces[lineStart].paint.textAnchor
+            guard anchor == "middle" || anchor == "end" else { return }
+            let left = placed[lineStart..<end].map { $0.origin.x }.min() ?? 0
+            let right = placed[lineStart..<end].map { $0.origin.x + $0.width }.max() ?? 0
+            let shift = anchor == "middle" ? (right - left) / 2 : right - left
+            for index in lineStart..<end { placed[index].origin.x -= shift }
+        }
+        for (index, piece) in pieces.enumerated() {
+            if piece.x != nil, index > 0 {
+                alignLine(upTo: index)
+                lineStart = index
+            }
+            if let x = piece.x { pen.x = x }
+            if let y = piece.y { pen.y = y }
+            pen.x += piece.dx
+            pen.y += piece.dy
+            let line = textLine(piece.text, paint: piece.paint)
+            let width = piece.text.isEmpty ? 0 : CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            placed.append((line, pen, width))
+            pen.x += width
+        }
+        alignLine(upTo: placed.count)
+        for (index, item) in placed.enumerated() where !pieces[index].text.isEmpty {
+            context.saveGState()
+            context.textMatrix = .identity
+            context.translateBy(x: item.origin.x, y: item.origin.y)
+            // SVG 坐标 y 向下：文字要再翻回来，基线在 y。
+            context.scaleBy(x: 1, y: -1)
+            context.textPosition = .zero
+            CTLineDraw(item.line, context)
+            context.restoreGState()
+        }
+    }
+
+    // MARK: 滤镜
+
+    enum FilterEffect {
+        case blur(CGFloat)
+        case shadow(CGSize, CGFloat, CGColor)
+    }
+
+    /// 认得的滤镜：feDropShadow；feGaussianBlur（只模糊自己）；feOffset + feGaussianBlur（+ feFlood）+ feMerge 的投影写法。
+    static func filterEffect(_ filter: Element, document: Document) -> FilterEffect? {
+        guard localTag(filter) == "filter" else { return nil }
+        let primitives = filter.children().array()
+        var deviation: CGFloat?
+        var blurInput = ""
+        var offset = CGSize.zero
+        var hasOffset = false
+        var merges = false
+        var shadowColor = CGColor(colorSpace: CGColorSpaceCreateDeviceRGB(), components: [0, 0, 0, 0.5])!
+        for primitive in primitives {
+            let a = document.attributes(primitive)
+            switch localTag(primitive) {
+            case "fedropshadow":
+                var color = CGColor(colorSpace: CGColorSpaceCreateDeviceRGB(), components: [0, 0, 0, 1])!
+                if case .some(.some(let value)) = self.color(a["flood-color"], current: nil) { color = value }
+                let opacity = CGFloat(Double(a["flood-opacity"] ?? "") ?? 1)
+                return .shadow(CGSize(width: length(a["dx"]) ?? 2, height: length(a["dy"]) ?? 2),
+                               numbers(in: a["stddeviation"] ?? "2").first ?? 2,
+                               color.copy(alpha: color.alpha * opacity) ?? color)
+            case "fegaussianblur":
+                deviation = numbers(in: a["stddeviation"] ?? "").first ?? 0
+                blurInput = (a["in"] ?? "").lowercased()
+            case "feoffset":
+                offset = CGSize(width: length(a["dx"]) ?? 0, height: length(a["dy"]) ?? 0)
+                hasOffset = true
+            case "feflood":
+                if case .some(.some(let value)) = self.color(a["flood-color"], current: nil) {
+                    let opacity = CGFloat(Double(a["flood-opacity"] ?? "") ?? 1)
+                    shadowColor = value.copy(alpha: value.alpha * opacity) ?? value
+                }
+            case "femerge":
+                merges = primitive.children().array().contains { (document.attributes($0)["in"] ?? "").lowercased() == "sourcegraphic" }
+            default:
+                break
+            }
+        }
+        guard let deviation, deviation >= 0 else { return nil }
+        if merges || hasOffset || blurInput == "sourcealpha" {
+            return .shadow(offset, deviation, shadowColor)
+        }
+        return deviation > 0 ? .blur(deviation) : nil
+    }
+
+    /// 高斯模糊：把元素画到同样大小的一层位图上，用 Core Image 模糊后贴回来。
+    static func drawBlurred(deviation: CGFloat, context: CGContext, document: Document, draw: (CGContext) -> Void) -> Bool {
+        #if canImport(CoreImage)
+        let width = Int(document.pixelSize.width), height = Int(document.pixelSize.height)
+        guard width > 0, height > 0, let layer = makeContext(width: width, height: height) else { return false }
+        let ctm = context.ctm
+        layer.concatenate(ctm)
+        layer.setLineJoin(.round)
+        draw(layer)
+        guard let image = layer.makeImage() else { return false }
+        let scale = sqrt(abs(ctm.a * ctm.d - ctm.b * ctm.c))
+        let input = CIImage(cgImage: image)
+        let output = input.clampedToExtent().applyingGaussianBlur(sigma: Double(deviation * scale)).cropped(to: input.extent)
+        guard let blurred = blurContext.createCGImage(output, from: input.extent) else { return false }
+        context.saveGState()
+        context.concatenate(ctm.inverted())
+        context.draw(blurred, in: CGRect(x: 0, y: 0, width: width, height: height))
+        context.restoreGState()
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    #if canImport(CoreImage)
+    nonisolated(unsafe) static let blurContext = CIContext(options: [.useSoftwareRenderer: false])
+    #endif
 
     static func shape(_ tag: String, _ a: [String: String]) -> CGPath? {
         func value(_ key: String) -> CGFloat { length(a[key]) ?? 0 }

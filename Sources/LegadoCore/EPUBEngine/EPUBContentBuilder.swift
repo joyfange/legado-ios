@@ -187,6 +187,10 @@ public final class EPUBTableRow: NSObject, @unchecked Sendable {
         public let width: CGFloat
         public let background: CGColor?
         public let header: Bool
+        /// 单元格的高度（pt）：跨行（rowspan）的单元格从本行顶部一直画到它跨的最后一行底部，其余等于行高。
+        public var height: CGFloat = 0
+        /// 跨几行（rowspan）。
+        public var rowSpan: Int = 1
     }
 
     public let cells: [Cell]
@@ -199,10 +203,18 @@ public final class EPUBTableRow: NSObject, @unchecked Sendable {
     public let borderColor: CGColor?
     public let isFirst: Bool
     public let isLast: Bool
+    /// 跨行单元格把几行连成一组：组里第一行记下整组的高度，分页时整组放不下就一起挪到下一页（不把合并的单元格切开）。
+    public let groupHeight: CGFloat
+    /// 本行底边上被跨行单元格盖住、不画横线的区间（x, 宽度）。
+    public let bottomGaps: [CGRect]
 
     init(cells: [Cell], width: CGFloat, height: CGFloat, padding: CGFloat, bordered: Bool, borderColor: CGColor?,
-         isFirst: Bool, isLast: Bool) {
-        self.cells = cells
+         isFirst: Bool, isLast: Bool, groupHeight: CGFloat = 0, bottomGaps: [CGRect] = []) {
+        self.cells = cells.map { cell in
+            var value = cell
+            if value.height <= 0 { value.height = height }
+            return value
+        }
         self.width = width
         self.height = height
         self.padding = padding
@@ -210,6 +222,17 @@ public final class EPUBTableRow: NSObject, @unchecked Sendable {
         self.borderColor = borderColor
         self.isFirst = isFirst
         self.isLast = isLast
+        self.groupHeight = groupHeight
+        self.bottomGaps = bottomGaps
+    }
+
+    /// 本行（含往下跨行的单元格）画出来的总高度。
+    public var drawnHeight: CGFloat { cells.reduce(height) { max($0, $1.height) } }
+
+    /// 单元格文字在单元格里的排版框（CoreText 坐标，rowTop 是本行顶边的 y，y 向上）。
+    public func textRect(of cell: Cell, originX: CGFloat, rowTop: CGFloat) -> CGRect {
+        CGRect(x: originX + cell.x + padding, y: rowTop - cell.height + padding,
+               width: max(cell.width - padding * 2, 4), height: max(cell.height - padding * 2, 4))
     }
 
     /// 全部单元格的文字（朗读、复制用）。
@@ -259,6 +282,8 @@ public enum EPUBAttribute {
     static var superscript: NSAttributedString.Key { NSAttributedString.Key(kCTSuperscriptAttributeName as String) }
     static var runDelegate: NSAttributedString.Key { NSAttributedString.Key(kCTRunDelegateAttributeName as String) }
     static var verticalForms: NSAttributedString.Key { NSAttributedString.Key(kCTVerticalFormsAttributeName as String) }
+    /// 描边宽度（字号的百分比，负数表示填充 + 描边）：竖排的伪粗体（CTFrameDraw 整页绘制，不能错开重画）。
+    static var strokeWidth: NSAttributedString.Key { NSAttributedString.Key(kCTStrokeWidthAttributeName as String) }
     static var ruby: NSAttributedString.Key { NSAttributedString.Key(kCTRubyAnnotationAttributeName as String) }
 }
 
@@ -275,9 +300,17 @@ public final class EPUBChapterContent: @unchecked Sendable {
     /// 替换净化、编辑正文造成的偏移变化：书的原文偏移（base）↔ 显示文字的偏移。
     /// 阅读位置同时记 base，换了规则后仍回到同一个字。
     public let offsetMap: EPUBOffsetMap
+    /// 「编辑正文」的基准文字：书的原文套用已保存的编辑之后、替换净化之前的文字（nil 表示和显示的文字相同）。
+    /// 新的编辑按这份文字记位置，之后净化规则怎么改都找得到。
+    public let editBaseText: String?
+    /// 基准文字 ↔ 显示文字（替换净化等）的偏移变化。
+    public let editBaseMap: EPUBOffsetMap
+    /// 编辑正文里找不到原位置、这次没有套用的改动数（原文或旧版本的规则变了）。
+    public let unappliedEdits: Int
 
     init(spineIndex: Int, path: String, attributedString: NSAttributedString, anchors: [String: Int], breaks: [Int], title: String,
-         offsetMap: EPUBOffsetMap = EPUBOffsetMap()) {
+         offsetMap: EPUBOffsetMap = EPUBOffsetMap(), editBaseText: String? = nil, editBaseMap: EPUBOffsetMap = EPUBOffsetMap(),
+         unappliedEdits: Int = 0) {
         self.spineIndex = spineIndex
         self.path = path
         self.attributedString = attributedString
@@ -285,10 +318,107 @@ public final class EPUBChapterContent: @unchecked Sendable {
         self.breaks = breaks
         self.title = title
         self.offsetMap = offsetMap
+        self.editBaseText = editBaseText
+        self.editBaseMap = editBaseMap
+        self.unappliedEdits = unappliedEdits
+    }
+
+    /// 编辑正文保存：把对显示文字的修改换算成对基准文字（替换净化之前）的修改。
+    public func anchoredEdits(to edited: String) -> [EPUBTextEdit] {
+        EPUBTextDiff.anchoredEdits(displayed: text, edited: edited, base: editBaseText ?? text, map: editBaseMap)
     }
 
     public var text: String { attributedString.string }
     public var length: Int { attributedString.length }
+}
+
+/// 章节里搜索到的一处：正文文字里的位置，或者表格某一行（单元格文字在占位字符里，按这一行的位置跳转）。
+public struct EPUBTextMatch: Sendable, Equatable {
+    /// 本 spine 文字里的偏移（表格里的命中是这一行占位字符的位置）。
+    public let offset: Int
+    public let snippet: String
+    /// 关键字在 snippet 里的范围（UTF-16）。
+    public let match: NSRange
+    public let inTable: Bool
+}
+
+extension EPUBChapterContent {
+    /// 本章的表格行（占位字符的位置 → 行）。
+    public var tableRows: [(offset: Int, row: EPUBTableRow)] {
+        var rows: [(offset: Int, row: EPUBTableRow)] = []
+        attributedString.enumerateAttribute(EPUBAttribute.tableRow, in: NSRange(location: 0, length: attributedString.length), options: []) { value, range, _ in
+            if let row = value as? EPUBTableRow { rows.append((range.location, row)) }
+        }
+        return rows
+    }
+
+    /// 在本章里找关键字：正文文字 + 表格单元格里的文字（单元格文字不在正文里，单独查），按位置排好。
+    public func matches(of query: String, limit: Int = 300, before: Int = 18, after: Int = 40) -> [EPUBTextMatch] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty, limit > 0 else { return [] }
+        func clean(_ value: String) -> String {
+            value.replacingOccurrences(of: "\u{FFFC}", with: " ").replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\u{2028}", with: " ")
+        }
+        func scan(_ text: NSString, limit: Int, found: (NSRange, NSString) -> Void) {
+            var range = NSRange(location: 0, length: text.length)
+            var count = 0
+            while count < limit, range.length > 0 {
+                let hit = text.range(of: needle, options: [.caseInsensitive], range: range)
+                guard hit.location != NSNotFound, hit.length > 0 else { break }
+                found(hit, text)
+                count += 1
+                let next = NSMaxRange(hit)
+                range = NSRange(location: next, length: text.length - next)
+            }
+        }
+        var result: [EPUBTextMatch] = []
+        scan(text as NSString, limit: limit) { hit, text in
+            let start = max(hit.location - before, 0)
+            let end = min(NSMaxRange(hit) + after, text.length)
+            result.append(EPUBTextMatch(offset: hit.location, snippet: clean(text.substring(with: NSRange(location: start, length: end - start))),
+                                        match: NSRange(location: hit.location - start, length: hit.length), inTable: false))
+        }
+        for (offset, row) in tableRows {
+            let rowText = row.plainText as NSString
+            scan(rowText, limit: limit) { hit, text in
+                let start = max(hit.location - before, 0)
+                let end = min(NSMaxRange(hit) + after, text.length)
+                result.append(EPUBTextMatch(offset: offset, snippet: clean(text.substring(with: NSRange(location: start, length: end - start))),
+                                            match: NSRange(location: hit.location - start, length: hit.length), inTable: true))
+            }
+        }
+        result.sort { $0.offset < $1.offset }
+        return Array(result.prefix(limit))
+    }
+
+    /// 朗读的段落：从 `offset` 读到本 spine 结尾，每段一行文字和它的范围（第一段从 `offset` 所在处开始）。
+    /// 表格的一行读出各单元格的文字；只有图片、空白的段落跳过。
+    public func speechParagraphs(from offset: Int) -> [(text: String, range: NSRange)] {
+        let text = self.text as NSString
+        var result: [(text: String, range: NSRange)] = []
+        var start = 0
+        let begin = min(max(offset, 0), text.length)
+        while start < text.length {
+            var end = start
+            while end < text.length, text.character(at: end) != 0x0A { end += 1 }
+            if end > begin {
+                let from = max(start, begin)
+                let range = NSRange(location: from, length: end - from)
+                var raw = text.substring(with: range)
+                if range.length == 1, let row = attributedString.attribute(EPUBAttribute.tableRow, at: from, effectiveRange: nil) as? EPUBTableRow {
+                    raw = row.plainText
+                }
+                raw = raw
+                    .replacingOccurrences(of: "\u{FFFC}", with: "")
+                    .replacingOccurrences(of: "\u{2028}", with: " ")
+                    .replacingOccurrences(of: "\r", with: " ")
+                if !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { result.append((text: raw, range: range)) }
+            }
+            start = end + 1
+        }
+        return result
+    }
 }
 
 /// 自研 EPUB 引擎（第 2 层）：XHTML + CSS 子集 → NSAttributedString（CoreText 属性）。
@@ -306,7 +436,8 @@ public enum EPUBContentBuilder {
         builder.run(html: html)
         return EPUBChapterContent(spineIndex: spineIndex, path: path, attributedString: builder.result(),
                                   anchors: builder.anchors, breaks: builder.breaks.sorted(), title: builder.title,
-                                  offsetMap: builder.offsetMap)
+                                  offsetMap: builder.offsetMap, editBaseText: builder.editBaseText,
+                                  editBaseMap: builder.editBaseMap, unappliedEdits: builder.unappliedEdits)
     }
 
     /// 注释链接指向的文字（弹窗显示用）。
@@ -362,6 +493,10 @@ public enum EPUBContentBuilder {
         var title = ""
         /// 替换净化、编辑正文造成的偏移变化。
         var offsetMap = EPUBOffsetMap()
+        /// 编辑正文的基准文字（替换净化之前）和它到显示文字的偏移变化、没套用上的编辑数。
+        var editBaseText: String?
+        var editBaseMap = EPUBOffsetMap()
+        var unappliedEdits = 0
         /// 正文里直接写的 <svg> 的序号（生成唯一的图片键）。
         private var inlineSVGCount = 0
         /// 着重号用的注音对象（每种着重号两个，相邻的字轮流用，免得合成一个注音）。
@@ -438,7 +573,7 @@ public enum EPUBContentBuilder {
             // 图片数：<img> / <image>，加上没有内嵌图片、自己画图形的 <svg>。
             let drawnSVGs = ((try? body.select("svg").array()) ?? []).filter { svg in
                 ((try? svg.select("image, img").array().count) ?? 0) == 0
-                    && ((try? svg.select("path, rect, circle, ellipse, line, polyline, polygon").array().count) ?? 0) > 0
+                    && ((try? svg.select("path, rect, circle, ellipse, line, polyline, polygon, text, use").array().count) ?? 0) > 0
             }
             let imageCount = ((try? body.select("img, image").array()) ?? []).count + drawnSVGs.count
             fullPageImage = text.isEmpty && imageCount == 1
@@ -481,15 +616,43 @@ public enum EPUBContentBuilder {
         }
 
         /// 替换净化 + 编辑正文：在整章文字上改，记下偏移变化，锚点和强制分页点换算到新文字。
+        /// 编辑正文按「替换净化之前」的文字记位置（新版本保存的改动），先套用；之后再跑替换净化，
+        /// 所以净化规则改了、编辑处前后的文字变了，编辑也不会失效。旧版本按显示文字记的改动仍在净化之后套用。
         private func applyTextChanges() {
             guard let transform = typesetting.textTransform, output.length > 0 else { return }
             var passes: [[EPUBOffsetMap.Edit]] = []
-            if let replacer = transform.replacer {
-                passes += replacer.apply(to: output, title: title, path: path, spineIndex: spineIndex)
-            }
+            var lateGroups: [[EPUBTextEdit]] = []
+            // 编辑过的文字是用户改定的：之后的替换净化不再改动它（规则匹配到这些位置时跳过）。
+            var protected: [NSRange] = []
             for group in transform.edits[path] ?? [] {
-                let pass = EPUBTextDiff.apply(group, to: output)
-                if !pass.isEmpty { passes.append(pass) }
+                let anchored = group.filter(\.anchoredToSource)
+                let legacy = group.filter { !$0.anchoredToSource }
+                if !anchored.isEmpty {
+                    let result = EPUBTextDiff.applyCounting(anchored, to: output)
+                    if !result.pass.isEmpty {
+                        let map = EPUBOffsetMap(passes: [result.pass])
+                        protected = protected.map { map.forwardRange($0) } + result.ranges
+                        passes.append(result.pass)
+                    }
+                    unappliedEdits += result.missed
+                }
+                if !legacy.isEmpty { lateGroups.append(legacy) }
+            }
+            let baseText = output.string
+            let editPassCount = passes.count
+            if let replacer = transform.replacer {
+                passes += replacer.apply(to: output, title: title, path: path, spineIndex: spineIndex, protected: protected)
+            }
+            for group in lateGroups {
+                let result = EPUBTextDiff.applyCounting(group, to: output)
+                _ = result.ranges
+                if !result.pass.isEmpty { passes.append(result.pass) }
+                unappliedEdits += result.missed
+            }
+            let laterPasses = Array(passes[editPassCount...])
+            if !laterPasses.isEmpty {
+                editBaseText = baseText
+                editBaseMap = EPUBOffsetMap(passes: laterPasses)
             }
             offsetMap = EPUBOffsetMap(passes: passes)
             guard !offsetMap.isIdentity else { return }
@@ -573,6 +736,10 @@ public enum EPUBContentBuilder {
                 return ["always", "page", "left", "right", "recto", "verso"].contains(value)
             }
 
+            if tag == "math" || tag.hasSuffix(":math") {
+                handleMath(element, style: child)
+                return
+            }
             switch tag {
             case "br":
                 ensureParagraph(style: style)
@@ -590,7 +757,7 @@ public enum EPUBContentBuilder {
                     handleInlineSVG(element, style: child, declarations: declarations, displayBlock: display == .block)
                 }
                 return
-            case "table" where !typesetting.vertical:
+            case "table":
                 handleTable(element, style: child, declarations: declarations, depth: depth)
                 return
             case "ruby":
@@ -997,8 +1164,13 @@ public enum EPUBContentBuilder {
             }
             if style.bold || typesetting.boldText, let ctFont = attributes[EPUBAttribute.font],
                !CTFontGetSymbolicTraits(ctFont as! CTFont).contains(.traitBold) {
-                // 字体没有粗体字形（导入的单字重字体、书里的子集字体）：画两遍模拟粗体。
-                attributes[EPUBAttribute.syntheticBold] = NSNumber(value: Double(CTFontGetSize(ctFont as! CTFont)) * 0.045)
+                if typesetting.vertical {
+                    // 竖排整页用 CTFrameDraw 画：用「填充 + 描边」加粗字形（描边宽度是字号的百分比，不改变排版）。
+                    attributes[EPUBAttribute.strokeWidth] = NSNumber(value: -3.2)
+                } else {
+                    // 字体没有粗体字形（导入的单字重字体、书里的子集字体）：画两遍模拟粗体。
+                    attributes[EPUBAttribute.syntheticBold] = NSNumber(value: Double(CTFontGetSize(ctFont as! CTFont)) * 0.045)
+                }
             }
             if let background = style.background { attributes[EPUBAttribute.background] = background }
             if style.superscript != 0 { attributes[EPUBAttribute.superscript] = NSNumber(value: style.superscript) }
@@ -1170,6 +1342,216 @@ public enum EPUBContentBuilder {
             }
         }
 
+        // MARK: 数学公式（MathML）
+
+        /// MathML 公式排成带格式的文字：变量斜体、上下标用上标 / 下标字形，分数写成 a/b（复杂的加括号），
+        /// 根号 √(…)、上方的重音符（向量箭头、横线、帽子）用组合字符，矩阵写成 [a b; c d]。
+        /// display="block" 的公式单独居中成段。没有 MathML 结构、只有 alttext 时显示 alttext。
+        private func handleMath(_ element: Element, style: Style) {
+            let display = ((try? element.attr("display")) ?? "").lowercased()
+            let block = display == "block" || ((try? element.attr("mode")) ?? "").lowercased() == "display"
+            var mathStyle = style
+            mathStyle.emphasis = nil
+            if block {
+                endParagraph()
+                mathStyle.alignment = .center
+                mathStyle.indentEm = 0
+                beginParagraph(style: mathStyle, kind: .text)
+            } else {
+                ensureParagraph(style: style)
+                if !lastWasSpace, output.length > paragraphStart { appendRaw(" ", style: style) }
+            }
+            let start = output.length
+            emitMath(element, style: mathStyle, depth: 0)
+            if output.length == start {
+                let alt = ((try? element.attr("alttext")) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !alt.isEmpty { appendRaw(alt, style: mathStyle) }
+            }
+            if block {
+                endParagraph()
+            } else {
+                appendRaw(" ", style: style)
+                lastWasSpace = true
+            }
+        }
+
+        static func mathTag(_ element: Element) -> String {
+            var tag = element.tagName().lowercased()
+            if let colon = tag.lastIndex(of: ":") { tag = String(tag[tag.index(after: colon)...]) }
+            return tag
+        }
+
+        static func mathText(_ element: Element) -> String {
+            ((try? element.text()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        /// 分子、分母、根号里是多个字的式子时要加括号。
+        static func mathNeedsParens(_ element: Element) -> Bool {
+            let tag = mathTag(element)
+            let text = mathText(element)
+            if text.count <= 1 || Double(text) != nil { return false }
+            if ["mi", "mn", "mtext", "msqrt", "mfenced"].contains(tag) { return false }
+            let children = element.children().array()
+            if ["mrow", "mstyle"].contains(tag), children.count == 1 { return mathNeedsParens(children[0]) }
+            if ["msup", "msub", "msubsup"].contains(tag), let first = children.first { return mathNeedsParens(first) }
+            return true
+        }
+
+        /// 上方 / 下方的重音符对应的组合字符。
+        static func combiningAccent(_ mark: String) -> String? {
+            switch mark {
+            case "¯", "‾", "_", "\u{0305}", "―", "–": return "\u{0305}"
+            case "^", "ˆ", "\u{0302}": return "\u{0302}"
+            case "~", "˜", "\u{0303}": return "\u{0303}"
+            case "→", "⃗", "\u{20D7}", "⟶": return "\u{20D7}"
+            case "˙", ".", "\u{0307}": return "\u{0307}"
+            case "¨", "\u{0308}", "..": return "\u{0308}"
+            case "ˇ", "\u{030C}": return "\u{030C}"
+            default: return nil
+            }
+        }
+
+        private func emitMath(_ node: Node, style: Style, depth: Int) {
+            guard depth < 48 else { return }
+            if let text = node as? TextNode {
+                let value = text.getWholeText().trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty { appendRaw(value, style: style) }
+                return
+            }
+            guard let element = node as? Element else { return }
+            let tag = Self.mathTag(element)
+            let kids = element.children().array()
+            var raised = style
+            raised.superscript = 1
+            var lowered = style
+            lowered.superscript = -1
+            func group(_ child: Element, _ childStyle: Style) {
+                if Self.mathNeedsParens(child) {
+                    appendRaw("(", style: childStyle)
+                    emitMath(child, style: childStyle, depth: depth + 1)
+                    appendRaw(")", style: childStyle)
+                } else {
+                    emitMath(child, style: childStyle, depth: depth + 1)
+                }
+            }
+            switch tag {
+            case "mi":
+                let value = Self.mathText(element)
+                let variant = ((try? element.attr("mathvariant")) ?? "").lowercased()
+                var own = style
+                if variant.contains("bold") { own.bold = true }
+                own.italic = variant.isEmpty ? value.count == 1 : variant.contains("italic")
+                if !value.isEmpty { appendRaw(value, style: own) }
+            case "mn", "mtext", "ms":
+                let value = Self.mathText(element)
+                if !value.isEmpty { appendRaw(value, style: style) }
+            case "mo":
+                var op = Self.mathText(element)
+                if op == "-" { op = "−" }
+                let spaced = ["=", "+", "−", "×", "÷", "<", ">", "≤", "≥", "≠", "≈", "≡", "→", "⇒", "⇔", "∈", "∉", "±", "∓", "∝", "≅", "⊂", "⊆", "∪", "∩"]
+                if spaced.contains(op), style.superscript == 0 {
+                    appendRaw(" \(op) ", style: style)
+                } else if op == "," || op == ";" {
+                    appendRaw(op + " ", style: style)
+                } else if !op.isEmpty {
+                    appendRaw(op, style: style)
+                }
+            case "mspace":
+                appendRaw(" ", style: style)
+            case "msup" where kids.count >= 2:
+                group(kids[0], style)
+                emitMath(kids[1], style: raised, depth: depth + 1)
+            case "msub" where kids.count >= 2:
+                group(kids[0], style)
+                emitMath(kids[1], style: lowered, depth: depth + 1)
+            case "msubsup" where kids.count >= 3:
+                group(kids[0], style)
+                emitMath(kids[1], style: lowered, depth: depth + 1)
+                emitMath(kids[2], style: raised, depth: depth + 1)
+            case "mover", "munder", "munderover":
+                guard let base = kids.first else { return }
+                if tag == "mover", kids.count >= 2, let accent = Self.combiningAccent(Self.mathText(kids[1])) {
+                    let text = Self.mathText(base)
+                    if text.count <= 2, !text.isEmpty {
+                        var own = style
+                        own.italic = Self.mathTag(base) == "mi" && text.count == 1
+                        appendRaw(text + accent, style: own)
+                        return
+                    }
+                }
+                if tag == "munder", kids.count >= 2, let accent = Self.combiningAccent(Self.mathText(kids[1])), accent == "\u{0305}" {
+                    let text = Self.mathText(base)
+                    if text.count <= 2, !text.isEmpty {
+                        appendRaw(text + "\u{0332}", style: style)
+                        return
+                    }
+                }
+                group(base, style)
+                if tag == "munder" || tag == "munderover", kids.count >= 2 { emitMath(kids[1], style: lowered, depth: depth + 1) }
+                if tag == "mover", kids.count >= 2 { emitMath(kids[1], style: raised, depth: depth + 1) }
+                if tag == "munderover", kids.count >= 3 { emitMath(kids[2], style: raised, depth: depth + 1) }
+            case "mfrac" where kids.count >= 2:
+                group(kids[0], style)
+                appendRaw("/", style: style)
+                group(kids[1], style)
+            case "msqrt":
+                appendRaw("√", style: style)
+                let inner = kids.count == 1 ? kids[0] : element
+                if kids.count == 1 {
+                    group(inner, style)
+                } else {
+                    appendRaw("(", style: style)
+                    for child in kids { emitMath(child, style: style, depth: depth + 1) }
+                    appendRaw(")", style: style)
+                }
+            case "mroot" where kids.count >= 2:
+                emitMath(kids[1], style: raised, depth: depth + 1)
+                appendRaw("√", style: style)
+                group(kids[0], style)
+            case "mfenced":
+                let open = (try? element.attr("open")) ?? ""
+                let close = (try? element.attr("close")) ?? ""
+                let separators = Array(((try? element.attr("separators")) ?? ",").filter { !$0.isWhitespace })
+                appendRaw(element.hasAttr("open") ? open : "(", style: style)
+                for (index, child) in kids.enumerated() {
+                    if index > 0 {
+                        let separator = separators.isEmpty ? "" : String(separators[min(index - 1, separators.count - 1)])
+                        if !separator.isEmpty { appendRaw(separator + " ", style: style) }
+                    }
+                    emitMath(child, style: style, depth: depth + 1)
+                }
+                appendRaw(element.hasAttr("close") ? close : ")", style: style)
+            case "mtable":
+                appendRaw("[", style: style)
+                let rows = kids.filter { ["mtr", "mlabeledtr"].contains(Self.mathTag($0)) }
+                for (rowIndex, row) in rows.enumerated() {
+                    if rowIndex > 0 { appendRaw("; ", style: style) }
+                    let cells = row.children().array().filter { Self.mathTag($0) == "mtd" }
+                    for (cellIndex, cell) in cells.enumerated() {
+                        if cellIndex > 0 { appendRaw("  ", style: style) }
+                        emitMath(cell, style: style, depth: depth + 1)
+                    }
+                }
+                appendRaw("]", style: style)
+            case "mmultiscripts":
+                guard let base = kids.first else { return }
+                group(base, style)
+                var index = 1
+                while index + 1 < kids.count, Self.mathTag(kids[index]) != "mprescripts" {
+                    if Self.mathTag(kids[index]) != "none" { emitMath(kids[index], style: lowered, depth: depth + 1) }
+                    if Self.mathTag(kids[index + 1]) != "none" { emitMath(kids[index + 1], style: raised, depth: depth + 1) }
+                    index += 2
+                }
+            case "semantics":
+                if let first = kids.first(where: { !Self.mathTag($0).hasPrefix("annotation") }) { emitMath(first, style: style, depth: depth + 1) }
+            case "annotation", "annotation-xml", "none", "mprescripts", "mphantom", "malignmark", "maligngroup":
+                return
+            default:
+                // math、mrow、mstyle、mpadded、menclose、merror、maction 等：按顺序排子节点。
+                for child in element.getChildNodes() { emitMath(child, style: style, depth: depth + 1) }
+            }
+        }
+
         // MARK: 注音（ruby）
 
         private func handleRuby(_ element: Element, style: Style) {
@@ -1222,7 +1604,7 @@ public enum EPUBContentBuilder {
 
         /// 正文里的 <svg>：没有图形元素时跳过；有就记下源码，按 width / height / viewBox 的大小当图片排。
         private func handleInlineSVG(_ element: Element, style: Style, declarations: [String: String], displayBlock: Bool) {
-            let drawable = (try? element.select("path, rect, circle, ellipse, line, polyline, polygon").array().count) ?? 0
+            let drawable = (try? element.select("path, rect, circle, ellipse, line, polyline, polygon, text, use").array().count) ?? 0
             guard drawable > 0, let source = try? element.outerHtml(), source.utf8.count < 400_000 else { return }
             recordAnchor(element)
             let natural = EPUBSVGRenderer.intrinsicSize(source) ?? CGSize(width: 300, height: 150)
@@ -1239,7 +1621,8 @@ public enum EPUBContentBuilder {
 
         /// 表格：每行排成一个占位字符（EPUBTableRow），单元格各自按书里的样式排好文字，按列宽画成网格；
         /// 列宽按单元格内容的自然宽度分配，放不下时按比例压缩、单元格内自动换行。
-        /// 竖排时仍按原来的方式（单元格依次排成文字）。
+        /// 跨行（rowspan）的单元格占住下面几行的列、画满它跨的几行，连在一起的几行分页时不分开。
+        /// 竖排时表格单独成页，按横排的网格排。
         private func handleTable(_ table: Element, style: Style, declarations: [String: String], depth: Int) {
             endParagraph()
             pendingMargin = max(pendingMargin, margin(declarations["margin-top"], scale: style.scale))
@@ -1258,6 +1641,9 @@ public enum EPUBContentBuilder {
             for element in ((try? table.select("[id], [name]").array()) ?? []) { recordAnchor(element) }
             if let caption { visit(caption, style: style, depth: depth + 1) }
             endParagraph()
+            // 竖排：表格单独成页（前后分页），这几页按横排的网格排。
+            if typesetting.vertical, output.length > 0 { breaks.insert(output.length) }
+            defer { if typesetting.vertical { breaks.insert(output.length) } }
             let available = CGFloat(max(min(style.containerWidth > 0 ? style.containerWidth : typesetting.pageWidth, typesetting.pageWidth)
                                         - style.leftPt - style.rightPt, 40))
             let padding = CGFloat(max(base * 0.3, 3))
@@ -1266,6 +1652,7 @@ public enum EPUBContentBuilder {
             struct RawCell {
                 var text: NSAttributedString
                 var span: Int
+                var rowSpan: Int
                 var header: Bool
                 var background: CGColor?
                 var natural: CGFloat
@@ -1276,7 +1663,10 @@ public enum EPUBContentBuilder {
             cellTypesetting.paragraphSpacing = 0
             cellTypesetting.lineSpacing = typesetting.lineSpacing * 0.4
             cellTypesetting.headingStyle = nil
-            for row in rows.prefix(400) {
+            // 竖排时表格单独成页、按横排的网格画（单元格文字横排）。
+            cellTypesetting.vertical = false
+            let limitedRows = Array(rows.prefix(400))
+            for row in limitedRows {
                 let rowDeclarations = self.declarations(for: row, tag: "tr")
                 var rowStyle = style
                 apply(rowDeclarations, tag: "tr", to: &rowStyle)
@@ -1296,42 +1686,65 @@ public enum EPUBContentBuilder {
                     sub.sheetBasePath = sheetBasePath
                     let text = sub.renderCell(cell, style: cellStyle, depth: depth + 1)
                     let span = min(max(Int((try? cell.attr("colspan")) ?? "") ?? 1, 1), 20)
+                    // rowspan="0"：跨到表格结尾。
+                    let rawRowSpan = Int(((try? cell.attr("rowspan")) ?? "").trimmingCharacters(in: .whitespaces)) ?? 1
+                    let rowSpan = rawRowSpan == 0 ? 400 : min(max(rawRowSpan, 1), 400)
                     let background = typesetting.publisherStyles
                         ? (cellDeclarations["background-color"] ?? cellDeclarations["background"]).flatMap { Self.color($0) } ?? rowBackground
                         : nil
-                    cells.append(RawCell(text: text, span: span, header: tag == "th", background: background,
+                    cells.append(RawCell(text: text, span: span, rowSpan: rowSpan, header: tag == "th", background: background,
                                          natural: Self.naturalWidth(text) + padding * 2))
                 }
-                if !cells.isEmpty { grid.append(cells) }
+                grid.append(cells)
             }
-            guard !grid.isEmpty else {
+            // 去掉结尾全空的行；中间的空行若被上面的跨行单元格盖住要保留（它占着一行的高度）。
+            while let last = grid.last, last.isEmpty { grid.removeLast() }
+            guard grid.contains(where: { !$0.isEmpty }) else {
                 // 没有单元格的表格：按普通块排。
                 visitChildren(of: table, style: style, depth: depth)
                 endParagraph()
                 return
             }
-            let columns = grid.map { $0.reduce(0) { $0 + $1.span } }.max() ?? 1
-            var widths = [CGFloat](repeating: padding * 2 + CGFloat(base), count: columns)
-            for cells in grid {
+            // 摆位置：跨行单元格占住下面几行的列，下面的行跳过这些列（HTML 表格的占位规则）。
+            struct Placed { var cell: RawCell; var column: Int; var rowSpan: Int }
+            var placements: [[Placed]] = []
+            var occupied: [Int: Int] = [:]   // 列 → 还要往下占几行（不含当前行）
+            var columns = 1
+            for (rowIndex, cells) in grid.enumerated() {
+                var placed: [Placed] = []
                 var column = 0
+                var pending: [Int: Int] = [:]
                 for cell in cells {
-                    if cell.span == 1, column < columns { widths[column] = max(widths[column], cell.natural) }
+                    while (occupied[column] ?? 0) > 0 { column += 1 }
+                    let rowSpan = min(cell.rowSpan, grid.count - rowIndex)
+                    placed.append(Placed(cell: cell, column: column, rowSpan: rowSpan))
+                    if rowSpan > 1 { for index in column..<(column + cell.span) { pending[index] = rowSpan - 1 } }
                     column += cell.span
+                }
+                columns = max(columns, column, (occupied.keys.max() ?? -1) + 1)
+                for key in Array(occupied.keys) {
+                    let left = (occupied[key] ?? 0) - 1
+                    occupied[key] = left > 0 ? left : nil
+                }
+                for (key, value) in pending { occupied[key] = max(occupied[key] ?? 0, value) }
+                placements.append(placed)
+            }
+            columns = min(columns, 40)
+            var widths = [CGFloat](repeating: padding * 2 + CGFloat(base), count: columns)
+            for row in placements {
+                for item in row where item.cell.span == 1 && item.column < columns {
+                    widths[item.column] = max(widths[item.column], item.cell.natural)
                 }
             }
             // 跨列单元格放不下时，把差额平均加到它跨的列上。
-            for cells in grid {
-                var column = 0
-                for cell in cells {
-                    let end = min(column + cell.span, columns)
-                    if cell.span > 1, end > column {
-                        let current = widths[column..<end].reduce(0, +)
-                        if cell.natural > current {
-                            let extra = (cell.natural - current) / CGFloat(end - column)
-                            for index in column..<end { widths[index] += extra }
-                        }
+            for row in placements {
+                for item in row where item.cell.span > 1 && item.column < columns {
+                    let end = min(item.column + item.cell.span, columns)
+                    let current = widths[item.column..<end].reduce(0, +)
+                    if item.cell.natural > current {
+                        let extra = (item.cell.natural - current) / CGFloat(end - item.column)
+                        for index in item.column..<end { widths[index] += extra }
                     }
-                    column += cell.span
                 }
             }
             let total = widths.reduce(0, +)
@@ -1345,29 +1758,89 @@ public enum EPUBContentBuilder {
                 let squeezed = widths.reduce(0, +)
                 if squeezed > available { widths = widths.map { $0 * available / squeezed } }
             }
-            let borderColor: CGColor? = border.color
-            for (rowIndex, cells) in grid.enumerated() {
-                var column = 0
-                var placed: [EPUBTableRow.Cell] = []
-                var height: CGFloat = 0
-                for cell in cells where column < columns {
-                    let end = min(column + cell.span, columns)
-                    let x = widths[0..<column].reduce(0, +)
-                    let width = widths[column..<end].reduce(0, +)
-                    let textHeight = Self.suggestedHeight(cell.text, width: max(width - padding * 2, 8))
-                    height = max(height, textHeight + padding * 2)
-                    placed.append(EPUBTableRow.Cell(text: cell.text, x: x, width: width, background: cell.background, header: cell.header))
-                    column = end
+            func frame(_ item: Placed) -> (x: CGFloat, width: CGFloat) {
+                let end = min(item.column + item.cell.span, columns)
+                let start = min(item.column, columns)
+                return (widths[0..<start].reduce(0, +), widths[start..<max(end, start)].reduce(0, +))
+            }
+            func textHeight(_ item: Placed) -> CGFloat {
+                Self.suggestedHeight(item.cell.text, width: max(frame(item).width - padding * 2, 8)) + padding * 2
+            }
+            let pageLimit = CGFloat(typesetting.pageHeight) - 4
+            // 行高：先按不跨行的单元格；跨行的单元格比它跨的几行加起来还高时，差额加到最后一行。
+            var heights = placements.map { row -> CGFloat in
+                row.filter { $0.rowSpan == 1 && $0.column < columns }.reduce(CGFloat(base) + padding * 2) { max($0, textHeight($1)) }
+            }
+            for (rowIndex, row) in placements.enumerated() {
+                for item in row where item.rowSpan > 1 && item.column < columns {
+                    let last = rowIndex + item.rowSpan - 1
+                    let have = heights[rowIndex...last].reduce(0, +)
+                    let need = textHeight(item)
+                    if need > have { heights[last] += need - have }
                 }
-                height = min(max(height, CGFloat(base) + padding * 2), CGFloat(typesetting.pageHeight) - 4)
-                let row = EPUBTableRow(cells: placed, width: available, height: height, padding: padding, bordered: border.drawn,
-                                       borderColor: borderColor, isFirst: rowIndex == 0, isLast: rowIndex == grid.count - 1)
-                tableRowIsLast = rowIndex == grid.count - 1
+            }
+            heights = heights.map { min($0, pageLimit) }
+            // 跨行连在一起的几行是一组：整组不超过一页时分页不把它们分开，跨行的单元格画满整组；
+            // 超过一页时跨行单元格只画在第一行里（退回不跨行）。
+            var groupEnd = Array(placements.indices)
+            var groupStart = Array(placements.indices)
+            var cursor = 0
+            while cursor < placements.count {
+                var end = cursor
+                var index = cursor
+                while index <= end {
+                    for item in placements[index] where item.column < columns { end = max(end, index + item.rowSpan - 1) }
+                    index += 1
+                }
+                for member in cursor...end {
+                    groupStart[member] = cursor
+                    groupEnd[member] = end
+                }
+                cursor = end + 1
+            }
+            func groupFits(_ rowIndex: Int) -> Bool {
+                heights[groupStart[rowIndex]...groupEnd[rowIndex]].reduce(0, +) <= pageLimit
+            }
+            // 每行底边被盖住的区间：往下跨行的单元格经过这条边。
+            var gaps = [[CGRect]](repeating: [], count: placements.count)
+            for (rowIndex, row) in placements.enumerated() where groupFits(rowIndex) {
+                for item in row where item.rowSpan > 1 && item.column < columns {
+                    let box = frame(item)
+                    for covered in rowIndex..<(rowIndex + item.rowSpan - 1) {
+                        gaps[covered].append(CGRect(x: box.x, y: 0, width: box.width, height: 0))
+                    }
+                }
+            }
+            let borderColor: CGColor? = border.color
+            for (rowIndex, row) in placements.enumerated() {
+                var placed: [EPUBTableRow.Cell] = []
+                let height = min(max(heights[rowIndex], CGFloat(base) + padding * 2), pageLimit)
+                let fits = groupFits(rowIndex)
+                for item in row where item.column < columns {
+                    let box = frame(item)
+                    var cell = EPUBTableRow.Cell(text: item.cell.text, x: box.x, width: box.width, background: item.cell.background,
+                                                 header: item.cell.header)
+                    if item.rowSpan > 1, fits {
+                        cell.rowSpan = item.rowSpan
+                        cell.height = heights[rowIndex..<(rowIndex + item.rowSpan)].reduce(0, +)
+                    } else {
+                        cell.height = height
+                    }
+                    placed.append(cell)
+                }
+                let isGroupStart = groupStart[rowIndex] == rowIndex && groupEnd[rowIndex] > rowIndex && fits
+                let groupHeight = isGroupStart ? heights[rowIndex...groupEnd[rowIndex]].reduce(0, +) : 0
+                let tableRow = EPUBTableRow(cells: placed, width: available, height: height, padding: padding, bordered: border.drawn,
+                                            borderColor: borderColor, isFirst: rowIndex == 0, isLast: rowIndex == placements.count - 1,
+                                            groupHeight: groupHeight, bottomGaps: gaps[rowIndex])
+                tableRowIsLast = rowIndex == placements.count - 1
                 var rowStyle = style
                 rowStyle.indentEm = 0
                 beginParagraph(style: rowStyle, kind: .table)
                 var attributes = textAttributes(style)
-                attributes[EPUBAttribute.tableRow] = row
+                attributes[EPUBAttribute.tableRow] = tableRow
+                attributes[EPUBAttribute.verticalForms] = nil
+                attributes[EPUBAttribute.strokeWidth] = nil
                 if let delegate = EPUBContentBuilder.runDelegate(ascent: height, descent: 0, width: available) {
                     attributes[EPUBAttribute.runDelegate] = delegate
                 }
@@ -1677,6 +2150,48 @@ public struct EPUBOffsetMap: Sendable, Equatable {
         return max(value, 0)
     }
 
+    /// 一段文字的范围换算到原文：首尾落在被替换的文字里时扩到整处替换（替换前的整段原文）。
+    public func backwardRange(_ range: NSRange) -> NSRange {
+        var start = range.location
+        var end = NSMaxRange(range)
+        for pass in passes.reversed() {
+            start = Self.mapBoundary(start, pass: pass, reverse: true, isEnd: false)
+            end = max(Self.mapBoundary(end, pass: pass, reverse: true, isEnd: true), start)
+        }
+        return NSRange(location: max(start, 0), length: max(end - start, 0))
+    }
+
+    /// 原文的一段范围换算到显示文字（首尾落在被替换处时扩到整处替换后的文字）。
+    public func forwardRange(_ range: NSRange) -> NSRange {
+        var start = range.location
+        var end = NSMaxRange(range)
+        for pass in passes {
+            start = Self.mapBoundary(start, pass: pass, reverse: false, isEnd: false)
+            end = max(Self.mapBoundary(end, pass: pass, reverse: false, isEnd: true), start)
+        }
+        return NSRange(location: max(start, 0), length: max(end - start, 0))
+    }
+
+    /// 范围的起点 / 终点（不含）在一轮改动里的换算：落在某处改动的中间时，起点取这处改动的开头、终点取它的结尾。
+    static func mapBoundary(_ offset: Int, pass: [Edit], reverse: Bool, isEnd: Bool) -> Int {
+        var shift = 0
+        for edit in pass {
+            let fromStart = reverse ? edit.location + shift : edit.location
+            let fromLength = reverse ? edit.newLength : edit.oldLength
+            let toStart = reverse ? edit.location : edit.location + shift
+            let toLength = reverse ? edit.oldLength : edit.newLength
+            if isEnd {
+                if offset <= fromStart { return offset + (toStart - fromStart) }
+                if offset <= fromStart + fromLength { return toStart + toLength }
+            } else {
+                if offset < fromStart { return offset + (toStart - fromStart) }
+                if offset < fromStart + fromLength || (fromLength == 0 && offset == fromStart) { return toStart }
+            }
+            shift += edit.newLength - edit.oldLength
+        }
+        return reverse ? offset - shift : offset + shift
+    }
+
     /// 一轮改动里的换算。落在被替换的文字里的偏移：落到新文字里对应的字（不越过新文字的结尾）；
     /// 插入点上的偏移跟着原来的字往后移。
     static func map(_ offset: Int, pass: [Edit], reverse: Bool) -> Int {
@@ -1708,13 +2223,19 @@ public struct EPUBTextEdit: Codable, Sendable, Hashable {
     public var context: String
     public var original: String
     public var replacement: String
+    /// 1：位置和原文字按「替换净化之前」的文字记（新版本），先于替换净化套用；
+    /// nil：旧版本按显示的文字记，在替换净化之后套用。
+    public var anchor: Int?
 
-    public init(location: Int, context: String, original: String, replacement: String) {
+    public init(location: Int, context: String, original: String, replacement: String, anchor: Int? = nil) {
         self.location = location
         self.context = context
         self.original = original
         self.replacement = replacement
+        self.anchor = anchor
     }
+
+    public var anchoredToSource: Bool { anchor == 1 }
 }
 
 /// 编辑前后两份文字的差异（按行对齐，再在不同的行里去掉相同的头尾），以及把差异套回带格式的文字。
@@ -1785,6 +2306,55 @@ public enum EPUBTextDiff {
         return result
     }
 
+    /// 编辑正文的改动换算到基准文字（替换净化之前）：先比出显示文字的改动，再把每处的范围按偏移变化换回基准文字，
+    /// 落在被替换的文字里时扩到整处替换（连同替换前的原文一起换掉），重叠的几处合成一处；
+    /// 换上的文字取编辑后文字里对应的那一段。这样记下的改动不依赖净化规则，规则改了也能找到。
+    public static func anchoredEdits(displayed: String, edited: String, base: String, map: EPUBOffsetMap) -> [EPUBTextEdit] {
+        let raw = edits(from: displayed, to: edited)
+        guard !raw.isEmpty else { return [] }
+        let shown = displayed as NSString
+        let source = base as NSString
+        let target = edited as NSString
+        struct Group { var source: NSRange; var shown: NSRange; var deltaBefore: Int; var delta: Int }
+        var groups: [Group] = []
+        var deltaBefore = 0
+        for edit in raw {
+            let length = (edit.original as NSString).length
+            let delta = (edit.replacement as NSString).length - length
+            let range = NSRange(location: edit.location, length: length)
+            var sourceRange = map.isIdentity ? range : map.backwardRange(range)
+            if var last = groups.last, sourceRange.location <= NSMaxRange(last.source) {
+                // 和前一处落在同一处替换里：合成一处。
+                let end = max(NSMaxRange(last.source), NSMaxRange(sourceRange))
+                last.source = NSRange(location: last.source.location, length: end - last.source.location)
+                last.shown = map.isIdentity ? last.source : map.forwardRange(last.source)
+                last.delta += delta
+                groups[groups.count - 1] = last
+            } else {
+                sourceRange = NSRange(location: min(sourceRange.location, source.length),
+                                      length: min(sourceRange.length, max(source.length - sourceRange.location, 0)))
+                let shownRange = map.isIdentity ? sourceRange : map.forwardRange(sourceRange)
+                groups.append(Group(source: sourceRange, shown: shownRange, deltaBefore: deltaBefore, delta: delta))
+            }
+            deltaBefore += delta
+        }
+        var result: [EPUBTextEdit] = []
+        for group in groups {
+            let start = group.shown.location + group.deltaBefore
+            let end = NSMaxRange(group.shown) + group.deltaBefore + group.delta
+            guard start >= 0, end >= start, end <= target.length, NSMaxRange(group.shown) <= shown.length,
+                  NSMaxRange(group.source) <= source.length else { continue }
+            let replacement = target.substring(with: NSRange(location: start, length: end - start))
+            let original = source.substring(with: group.source)
+            guard original != replacement else { continue }
+            let contextStart = max(group.source.location - 12, 0)
+            let context = source.substring(with: NSRange(location: contextStart, length: group.source.location - contextStart))
+            result.append(EPUBTextEdit(location: group.source.location, context: context, original: original,
+                                       replacement: replacement, anchor: 1))
+        }
+        return result
+    }
+
     /// 按换行切开，每行保留自己的换行符。
     static func lines(_ text: String) -> [String] {
         var result: [String] = []
@@ -1804,10 +2374,17 @@ public enum EPUBTextDiff {
     /// 原文位置变了时用前文和原文字重新找，找不到的改动跳过。
     @discardableResult
     public static func apply(_ edits: [EPUBTextEdit], to string: NSMutableAttributedString) -> [EPUBOffsetMap.Edit] {
+        applyCounting(edits, to: string).pass
+    }
+
+    /// 同 `apply`，另外返回找不到位置（跳过）的改动数。
+    public static func applyCounting(_ edits: [EPUBTextEdit], to string: NSMutableAttributedString)
+        -> (pass: [EPUBOffsetMap.Edit], missed: Int, ranges: [NSRange]) {
         let text = string.string as NSString
         var located: [(range: NSRange, replacement: String)] = []
+        var missed = 0
         for edit in edits {
-            guard let range = locate(edit, in: text) else { continue }
+            guard let range = locate(edit, in: text) else { missed += 1; continue }
             if located.contains(where: { NSIntersectionRange($0.range, range).length > 0 || ($0.range.location == range.location && range.length == 0) }) { continue }
             located.append((range, edit.replacement))
         }
@@ -1818,7 +2395,15 @@ public enum EPUBTextDiff {
             pass.append(EPUBOffsetMap.Edit(location: item.range.location, oldLength: item.range.length,
                                            newLength: (item.replacement as NSString).length))
         }
-        return pass.reversed()
+        // 改过的文字在改完之后的位置（按位置从前往后累计长度变化）。
+        var ranges: [NSRange] = []
+        var shift = 0
+        for item in located.reversed() {
+            let length = (item.replacement as NSString).length
+            ranges.append(NSRange(location: item.range.location + shift, length: length))
+            shift += length - item.range.length
+        }
+        return (pass.reversed(), missed, ranges)
     }
 
     static func locate(_ edit: EPUBTextEdit, in text: NSString) -> NSRange? {
@@ -1904,8 +2489,18 @@ public final class EPUBContentReplacer: @unchecked Sendable {
     }
 
     /// 整章：每条规则一轮，返回各轮的偏移变化。
-    public func apply(to string: NSMutableAttributedString, title: String, path: String, spineIndex: Int) -> [[EPUBOffsetMap.Edit]] {
+    /// `protected`：不能被规则改动的范围（编辑正文改过的文字）；匹配和它们重叠时跳过。
+    public func apply(to string: NSMutableAttributedString, title: String, path: String, spineIndex: Int,
+                      protected initialProtected: [NSRange] = []) -> [[EPUBOffsetMap.Edit]] {
         var passes: [[EPUBOffsetMap.Edit]] = []
+        var protected = initialProtected
+        func isProtected(_ range: NSRange) -> Bool {
+            protected.contains { guarded in
+                if guarded.length == 0 { return range.location < guarded.location && guarded.location < NSMaxRange(range) }
+                return range.location < NSMaxRange(guarded) && guarded.location < NSMaxRange(range)
+                    || (range.length == 0 && range.location > guarded.location && range.location < NSMaxRange(guarded))
+            }
+        }
         var evaluatorChapter: BookChapter?
         for (index, rule) in rules.enumerated() {
             guard string.length > 0, !rule.pattern.isEmpty else { continue }
@@ -1957,11 +2552,19 @@ public final class EPUBContentReplacer: @unchecked Sendable {
                 if ns.substring(with: item.range) == item.text { continue }
                 // 图片、表格占位字符不替换（替换掉图片就没了）。
                 if ns.range(of: "\u{FFFC}", options: [.literal], range: item.range).location != NSNotFound { continue }
+                if !protected.isEmpty, isProtected(item.range) { continue }
                 Self.replace(in: string, range: item.range, with: item.text)
                 pass.append(EPUBOffsetMap.Edit(location: item.range.location, oldLength: item.range.length,
                                                newLength: (item.text as NSString).length))
             }
-            if !pass.isEmpty { passes.append(pass.reversed()) }
+            if !pass.isEmpty {
+                let ordered = Array(pass.reversed())
+                passes.append(ordered)
+                if !protected.isEmpty {
+                    let map = EPUBOffsetMap(passes: [ordered])
+                    protected = protected.map { map.forwardRange($0) }
+                }
+            }
         }
         return passes
     }

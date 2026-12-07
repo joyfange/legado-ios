@@ -1881,7 +1881,8 @@ struct ReaderView: View {
             onLongPressText: { word, paragraph in
                 // 长按快速替换：和文字阅读页同一个面板，保存后规则立即作用在 EPUB 上（引擎按新规则重新排版、位置不变）。
                 quickReplacePick = ReaderTextPick(word: word, paragraph: paragraph)
-            }
+            },
+            onNotice: { message in showReaderNotice(message) }
         )
     }
 
@@ -3018,7 +3019,9 @@ struct ReaderView: View {
             contentEditError = "当前章节已变化，请重新打开编辑"
             return
         }
-        let edits = EPUBTextDiff.edits(from: current.text, to: editedContent)
+        // 改动按「替换净化之前」的文字记位置：以后净化规则变了、编辑处前后的文字变了也找得到。
+        let edits = reader.editableChapter.map { $0.anchoredEdits(to: editedContent) }
+            ?? EPUBTextDiff.edits(from: current.text, to: editedContent)
         if !edits.isEmpty {
             EPUBEditStore.append(edits, bookUrl: book.bookUrl, path: path)
             epubEditRevision = UserDefaults.standard.integer(forKey: EPUBEditStore.revisionKey)

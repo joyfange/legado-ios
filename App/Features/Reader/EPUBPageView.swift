@@ -448,13 +448,16 @@ final class EPUBPageView: UIView {
         }
     }
 
-    /// 画一行表格（CoreText 坐标，origin 是这一行的左下角）。
+    /// 画一行表格（CoreText 坐标，origin 是这一行的左下角）。跨行（rowspan）的单元格从本行顶部往下画满它跨的几行，
+    /// 网格线按单元格画：被跨行单元格盖住的那段横线不画。
     static func draw(_ row: EPUBTableRow, at origin: CGPoint, themeColor: CGColor, publication: EPUBPublication?, context: CGContext) {
         context.saveGState()
+        let rowTop = origin.y + row.height
         let rowRect = CGRect(x: origin.x, y: origin.y, width: row.width, height: row.height)
-        context.clip(to: rowRect.insetBy(dx: -1, dy: -1))
+        let drawnRect = CGRect(x: origin.x, y: rowTop - row.drawnHeight, width: row.width, height: row.drawnHeight)
+        context.clip(to: drawnRect.insetBy(dx: -1, dy: -1))
         for cell in row.cells {
-            let cellRect = CGRect(x: origin.x + cell.x, y: origin.y, width: cell.width, height: row.height)
+            let cellRect = CGRect(x: origin.x + cell.x, y: rowTop - cell.height, width: cell.width, height: cell.height)
             if let background = cell.background {
                 context.setFillColor(background)
                 context.fill(cellRect)
@@ -465,10 +468,8 @@ final class EPUBPageView: UIView {
         }
         let scale = UIScreen.main.scale
         for cell in row.cells where cell.text.length > 0 {
-            let textRect = CGRect(x: origin.x + cell.x + row.padding, y: origin.y + row.padding,
-                                  width: max(cell.width - row.padding * 2, 4), height: max(row.height - row.padding * 2, 4))
-            let framesetter = CTFramesetterCreateWithAttributedString(cell.text as CFAttributedString)
-            let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), CGPath(rect: textRect, transform: nil), nil)
+            let textRect = row.textRect(of: cell, originX: origin.x, rowTop: rowTop)
+            let frame = cellFrame(cell, textRect: textRect)
             context.textMatrix = .identity
             context.setFillColor(themeColor)
             context.setStrokeColor(themeColor)
@@ -485,15 +486,76 @@ final class EPUBPageView: UIView {
             let color = row.borderColor ?? themeColor.copy(alpha: 0.45) ?? themeColor
             context.setFillColor(color)
             let line: CGFloat = 0.6
-            // 每行画自己的下边和左右竖线；第一行再画上边。
-            context.fill(CGRect(x: rowRect.minX, y: rowRect.minY, width: rowRect.width, height: line))
-            if row.isFirst { context.fill(CGRect(x: rowRect.minX, y: rowRect.maxY - line, width: rowRect.width, height: line)) }
+            // 本行底边：整条横线，去掉被往下跨行的单元格盖住的几段。
+            var segments: [(CGFloat, CGFloat)] = [(rowRect.minX, rowRect.maxX)]
+            for gap in row.bottomGaps {
+                let g0 = origin.x + gap.minX + line, g1 = origin.x + gap.maxX - line
+                segments = segments.flatMap { segment -> [(CGFloat, CGFloat)] in
+                    guard g1 > segment.0, g0 < segment.1 else { return [segment] }
+                    return [(segment.0, max(g0, segment.0)), (min(g1, segment.1), segment.1)].filter { $0.1 - $0.0 > 0.3 }
+                }
+            }
+            for segment in segments { context.fill(CGRect(x: segment.0, y: rowRect.minY, width: segment.1 - segment.0, height: line)) }
+            if row.isFirst { context.fill(CGRect(x: rowRect.minX, y: rowTop - line, width: rowRect.width, height: line)) }
             context.fill(CGRect(x: rowRect.minX, y: rowRect.minY, width: line, height: rowRect.height))
             for cell in row.cells {
-                context.fill(CGRect(x: origin.x + cell.x + cell.width - line, y: rowRect.minY, width: line, height: rowRect.height))
+                let bottom = rowTop - cell.height
+                context.fill(CGRect(x: origin.x + cell.x + cell.width - line, y: bottom, width: line, height: cell.height))
+                if cell.rowSpan > 1 { context.fill(CGRect(x: origin.x + cell.x, y: bottom, width: cell.width, height: line)) }
             }
         }
         context.restoreGState()
+    }
+
+    /// 单元格文字排在单元格里的 CTFrame（画、点按命中共用）。
+    static func cellFrame(_ cell: EPUBTableRow.Cell, textRect: CGRect) -> CTFrame {
+        let framesetter = CTFramesetterCreateWithAttributedString(cell.text as CFAttributedString)
+        return CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), CGPath(rect: textRect, transform: nil), nil)
+    }
+
+    /// 按在表格单元格里的哪个字：本行、第几个单元格、单元格文字里的偏移（长按查词 / 替换用；单元格文字不在正文里）。
+    func tableCellIndex(at point: CGPoint) -> (row: EPUBTableRow, cell: Int, index: Int)? {
+        guard let page, page.frame == nil, page.fullPageImage == nil else { return nil }
+        let rect = part == .contentOnly
+            ? CGRect(x: geometry.contentRect.minX, y: 0, width: geometry.contentRect.width, height: geometry.contentRect.height)
+            : geometry.contentRect
+        let local = CGPoint(x: point.x - rect.minX, y: rect.height - (point.y - rect.minY))
+        let key = EPUBAttribute.tableRow.rawValue
+        for item in page.lines {
+            guard let runs = CTLineGetGlyphRuns(item.line) as? [CTRun] else { continue }
+            for run in runs {
+                guard let row = (CTRunGetAttributes(run) as NSDictionary)[key] as? EPUBTableRow else { continue }
+                let x = item.x + CTLineGetOffsetForStringIndex(item.line, CTRunGetStringRange(run).location, nil)
+                let rowTop = rect.height - item.baseline + row.height
+                for (index, cell) in row.cells.enumerated() {
+                    let cellRect = CGRect(x: x + cell.x, y: rowTop - cell.height, width: cell.width, height: cell.height)
+                    guard cellRect.contains(local), cell.text.length > 0 else { continue }
+                    let textRect = row.textRect(of: cell, originX: x, rowTop: rowTop)
+                    let frame = Self.cellFrame(cell, textRect: textRect)
+                    guard let lines = CTFrameGetLines(frame) as? [CTLine], !lines.isEmpty else { return nil }
+                    var origins = [CGPoint](repeating: .zero, count: lines.count)
+                    CTFrameGetLineOrigins(frame, CFRange(location: 0, length: 0), &origins)
+                    // 找手指所在的那一行（离基线最近），再取行里的字。
+                    let y = local.y - textRect.minY
+                    var best = 0
+                    var distance = CGFloat.greatestFiniteMagnitude
+                    for (lineIndex, line) in lines.enumerated() {
+                        var ascent: CGFloat = 0, descent: CGFloat = 0
+                        _ = CTLineGetTypographicBounds(line, &ascent, &descent, nil)
+                        let middle = origins[lineIndex].y + (ascent - descent) / 2
+                        if abs(middle - y) < distance { distance = abs(middle - y); best = lineIndex }
+                    }
+                    let line = lines[best]
+                    let lineX = local.x - textRect.minX - origins[best].x
+                    var stringIndex = CTLineGetStringIndexForPosition(line, CGPoint(x: lineX, y: 0))
+                    let lineRange = CTLineGetStringRange(line)
+                    if stringIndex > lineRange.location, CTLineGetOffsetForStringIndex(line, stringIndex, nil) > lineX { stringIndex -= 1 }
+                    stringIndex = min(max(stringIndex, lineRange.location), max(lineRange.location + lineRange.length - 1, 0))
+                    return (row, index, min(max(stringIndex, 0), cell.text.length - 1))
+                }
+            }
+        }
+        return nil
     }
 
     /// 一个 CTRun 里落在高亮范围内的字用高亮颜色画，其余用主题色（按字形分段画）。
@@ -1048,7 +1110,7 @@ enum EPUBHighlightFontTransform {
         if key == lastKey { return lastValue }
         lastKey = key
         let compiled = Compiled(rules.compactMap { rule in
-            (try? NSRegularExpression(pattern: rule.pattern)).map { (rule, $0) }
+            (try? NSRegularExpression(pattern: rule.pattern)).map { (rule: rule, expression: $0) }
         })
         guard !compiled.items.isEmpty else {
             lastValue = nil
