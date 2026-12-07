@@ -445,7 +445,10 @@ public struct ContentSanitizer: Sendable {
         var key = "c\(converter)|e\(editsKey)"
         for rule in ordered { key += "|\(rule.id):\(rule.isRegex ? 1 : 0):\(rule.pattern)=>\(rule.replacement)" }
         let toSimplified = converter == 1
-        let node: (@Sendable (String) -> String)? = convert ? { text in ContentSanitizer.convertChinese(text, toSimplified: toSimplified) } : nil
+        var node: (@Sendable (String) -> String)?
+        if convert {
+            node = { @Sendable text in ContentSanitizer.convertChinese(text, toSimplified: toSimplified) }
+        }
         return EPUBTextTransformer(key: key, node: node, replacer: replacer, edits: hasEdits ? edits : [:])
     }
 
