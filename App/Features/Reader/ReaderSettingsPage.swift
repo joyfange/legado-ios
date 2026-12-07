@@ -1296,7 +1296,6 @@ private struct ReaderStepperSliderRow: View {
 
 private struct ReaderSpeechSettingsTab: View {
     let extras: AnyView?
-    @ObservedObject private var status = ReaderSpeechStatus.shared
     @AppStorage("appTtsEngine") private var appTTSEngine = ""
     @AppStorage("systemTtsVoice") private var systemTTSVoice = ""
     @AppStorage("ttsFollowSys") private var ttsFollowSystem = false
@@ -1337,9 +1336,15 @@ private struct ReaderSpeechSettingsTab: View {
         Binding(get: { Double(preloadCount) }, set: { preloadCount = min(max(Int($0.rounded()), 1), 10) })
     }
 
-    private var timerBinding: Binding<Double> {
-        Binding(get: { Double(ttsTimer) }, set: { ttsTimer = Int($0.rounded()) })
+    /// 默认定时：和朗读面板同一组档位；旧版本滑块存下的非档位值（如 25 分钟）就近归到一档显示。
+    private var timerSelection: Binding<Int> {
+        Binding(get: {
+            guard ttsTimer > 0 else { return 0 }
+            return ReaderSpeechTimerOption.minutes.min { abs($0 - ttsTimer) < abs($1 - ttsTimer) } ?? 0
+        }, set: { ttsTimer = $0 })
     }
+
+    private var speechIsActive: Bool { ReaderSpeechController.shared.isActive }
 
     private var engineName: String {
         engines.first { String($0.id) == appTTSEngine }?.name ?? "系统 TTS"
@@ -1360,33 +1365,39 @@ private struct ReaderSpeechSettingsTab: View {
             .accessibilityIdentifier("reader.speech.manageEngines")
         }
         if let extras { extras }
+        AppearanceGroup("语音设置", prominent: true) {
+            AppearancePickerRow(title: "朗读语音",
+                                options: [("", "系统默认中文声音")] + voices.map { ($0.identifier, SpeechVoiceCatalog.label($0)) },
+                                selection: $systemTTSVoice)
+            ReaderStepperSliderRow(title: "朗读速度", value: rateBinding, range: 0.5...5.0, step: 0.1,
+                                   unit: "x", note: "范围：0.5x - 5.0x。系统语音最快 2x（iOS 限制），更快只对在线朗读有效；朗读面板里有常用档位")
+            ReaderStepperSliderRow(title: "音调", value: $pitch, range: 0.5...2.0, step: 0.1,
+                                   note: "范围：0.5 - 2.0（0.5=低沉，1.0=正常，2.0=高亮），作用于系统 TTS")
+            Button {
+                ReaderSpeechAudition.toggle(voiceIdentifier: systemTTSVoice,
+                                            multiplier: ReaderSpeechRate.multiplier(rate: ttsSpeechRate, followsSystem: false),
+                                            pitch: pitch)
+            } label: {
+                AppearanceRowLabel(title: "试听系统语音", icon: "play.circle",
+                                   value: speechIsActive ? "朗读中不能试听"
+                                       : (AVSpeechSynthesisVoice(identifier: systemTTSVoice)?.name ?? "系统默认"))
+            }
+            .buttonStyle(.plain)
+            .disabled(speechIsActive)
+            .accessibilityIdentifier("reader.speech.audition")
+            ReaderStepperSliderRow(title: "预加载段落", value: preloadBinding, range: 1...10, step: 1,
+                                   unit: "段", digits: 0, note: "范围：1 - 10，在线朗读预加载更多段落可减少卡顿")
+        }
         AppearanceGroup("朗读高亮", prominent: true) {
-            AppearanceToggleRow(title: "朗读时高亮当前段落", isOn: $highlightEnabled)
-            AppearanceColorRow(title: "浅色模式高亮色", hex: lightHighlight) { lightHighlight = $0 }
-            AppearanceColorRow(title: "深色模式高亮色", hex: darkHighlight) { darkHighlight = $0 }
-            ReaderSettingsFootnote(text: "正在朗读的段落用这个颜色显示，翻页、滚动模式都会跟读定位。")
+            AppearanceToggleRow(title: "朗读高亮", isOn: $highlightEnabled)
+            AppearanceColorRow(title: "浅色主题高亮色", hex: lightHighlight) { lightHighlight = $0 }
+            AppearanceColorRow(title: "深色主题高亮色", hex: darkHighlight) { darkHighlight = $0 }
+            ReaderSettingsFootnote(text: "正在朗读的句段改用这个颜色的文字显示，书源书、TXT、EPUB（含原书排版）和翻页、滚动模式都是同一种样式，并跟读定位。")
         }
         AppearanceGroup("音频混合", prominent: true) {
             AppearanceToggleRow(title: "与其他应用同时播放", isOn: $ignoreAudioFocus)
             ReaderSettingsFootnote(text: "开启后朗读会与其他应用同时播放，关闭后朗读会独占音频输出，不再只是压低其他音频。")
             AppearanceToggleRow(title: "同时播放时来电仍暂停", isOn: $pauseReadAloudWhilePhoneCalls, disabled: !ignoreAudioFocus)
-        }
-        AppearanceGroup("朗读状态", prominent: true) {
-            AppearanceRowLabel(title: "当前状态", value: status.label)
-        }
-        AppearanceGroup("语音设置", prominent: true) {
-            AppearancePickerRow(title: "朗读语音",
-                                options: [("", "系统默认中文声音")] + voices.map { ($0.identifier, SpeechVoiceCatalog.label($0)) },
-                                selection: $systemTTSVoice)
-            AppearanceToggleRow(title: "语速跟随系统", isOn: $ttsFollowSystem)
-            ReaderStepperSliderRow(title: "朗读速度", value: rateBinding, range: 0.5...5.0, step: 0.1,
-                                   unit: "x", note: ttsFollowSystem
-                                       ? "范围：0.5x - 5.0x。现在跟随系统语速，调整这里会自动改为自定义语速"
-                                       : "范围：0.5x - 5.0x")
-            ReaderStepperSliderRow(title: "音调", value: $pitch, range: 0.5...2.0, step: 0.1,
-                                   note: "范围：0.5 - 2.0（0.5=低沉，1.0=正常，2.0=高亮），作用于系统 TTS")
-            ReaderStepperSliderRow(title: "预加载段落", value: preloadBinding, range: 1...10, step: 1,
-                                   unit: "段", digits: 0, note: "范围：1 - 10，在线朗读预加载更多段落可减少卡顿")
         }
         AppearanceGroup("朗读过滤", prominent: true) {
             AppearanceToggleRow(title: "跳过推广语和网址", isOn: $skipsPromotions)
@@ -1403,11 +1414,13 @@ private struct ReaderSpeechSettingsTab: View {
         AppearanceGroup("朗读方式", prominent: true) {
             AppearanceToggleRow(title: "按页朗读", isOn: $readAloudByPage)
             AppearanceToggleRow(title: "流式播放在线音频", isOn: $streamReadAloudAudio)
-            AppearanceToggleRow(title: "朗读时保持亮屏", isOn: $readAloudWakeLock)
+            AppearanceToggleRow(title: "朗读时保持屏幕常亮", isOn: $readAloudWakeLock)
+            ReaderSettingsFootnote(text: "只防止自动锁屏；按电源键仍可锁屏，朗读在后台继续。")
             AppearanceToggleRow(title: "媒体上一首/下一首切换章节", isOn: $mediaButtonPerNext)
-            AppearanceSliderRow(title: "默认定时", value: timerBinding, range: 0...180, step: 5) {
-                $0 < 1 ? "关闭" : "\(Int($0)) 分钟"
-            }
+            AppearancePickerRow(title: "默认定时停止",
+                                options: [(0, "关闭")] + ReaderSpeechTimerOption.minutes.map { ($0, ReaderSpeechTimerOption.title($0)) },
+                                selection: timerSelection)
+            ReaderSettingsFootnote(text: "每次开始朗读时自动开启的定时；朗读面板的「定时停止」可以临时改。")
         }
         Button {
             confirmsReset = true
@@ -1427,6 +1440,8 @@ private struct ReaderSpeechSettingsTab: View {
             Text("引擎、语音、语速、音调、预加载、高亮色和朗读方式会恢复默认；朗读源本身不受影响。")
         }
         .task { await loadEngines() }
+        .onAppear { ReaderSpeechRate.migrateFollowSystem() }
+        .onDisappear { ReaderSpeechAudition.stop() }
     }
 
     private func resetDefaults() {

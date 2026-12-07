@@ -604,7 +604,22 @@ final class BookLibraryModel: ObservableObject {
             do {
                 let stored = try await localFiles.importFile(from: url)
                 do {
-                    try await addLocalFile(at: stored)
+                    switch try await addLocalFile(at: stored, originalName: url.deletingPathExtension().lastPathComponent) {
+                    case .added:
+                        break
+                    case .alreadyOnShelf(let existing):
+                        // 同一本书重复导入：书架上那条不动，删掉刚复制进来的副本。
+                        if existing != stored.absoluteString, let staged = try? await localFiles.stageRemoval(stored) {
+                            try? await localFiles.finishRemoval(staged)
+                        }
+                    case .replaced(let previous):
+                        // 新版本替换了旧文件：旧文件已经没有书架记录指向它，一起删掉（丢失的旧路径本来就不存在）。
+                        if let old = URL(string: previous), old.isFileURL, FileManager.default.fileExists(atPath: old.path),
+                           !books.contains(where: { $0.bookUrl == previous }),
+                           let staged = try? await localFiles.stageRemoval(old) {
+                            try? await localFiles.finishRemoval(staged)
+                        }
+                    }
                 } catch {
                     if let staged = try? await localFiles.stageRemoval(stored) {
                         try? await localFiles.finishRemoval(staged)
@@ -694,33 +709,67 @@ final class BookLibraryModel: ObservableObject {
         return Dictionary(moved.map { ($0.old, $0.new) }, uniquingKeysWith: { first, _ in first })
     }
 
-    func addLocalFile(at url: URL) async throws {
-        guard !books.contains(where: { $0.bookUrl == url.absoluteString }) else { return }
-        let report = try await Task.detached { [localService] in try localService.openFile(at: url) }.value
-        guard !books.contains(where: { $0.bookUrl == url.absoluteString }) else { return }
-        // 书架上已经有这本书、只是文件丢了：重新导入后接回原来那条记录，进度不丢，也不会多出一本同名书。
+    /// 把一个本地书文件加到书架上的结果。
+    enum LocalFileAddOutcome: Equatable {
+        /// 新加了一本书。
+        case added
+        /// 书架上已有这本书（同一路径，或同名同作者且文件内容完全一样）：什么都没改。
+        case alreadyOnShelf(existing: String)
+        /// 书架上同名同作者的本地书换成了这个文件（原文件丢了，或重新导入了新版本）：进度、分组、书签都保留。
+        case replaced(previous: String)
+    }
+
+    @discardableResult
+    /// - Parameter originalName: 导入时用户选的文件名（不含扩展名）。导入的副本重名时会被改成「书名 (2).txt」，
+    ///   TXT 的书名取自文件名，用原来的名字才认得出是同一本书。
+    func addLocalFile(at url: URL, originalName: String? = nil) async throws -> LocalFileAddOutcome {
+        guard !books.contains(where: { $0.bookUrl == url.absoluteString }) else { return .alreadyOnShelf(existing: url.absoluteString) }
+        var report = try await Task.detached { [localService] in try localService.openFile(at: url) }.value
+        if let originalName, !originalName.isEmpty, url.pathExtension.lowercased() == "txt",
+           report.book.name == url.deletingPathExtension().lastPathComponent {
+            report.book.name = originalName
+        }
+        guard !books.contains(where: { $0.bookUrl == url.absoluteString }) else { return .alreadyOnShelf(existing: url.absoluteString) }
+        // 书名 + 作者在本地书之间唯一（数据库索引 books_name_author_kind）：书架上已有同名同作者的本地书时不能再插一条，
+        // 否则写库失败（以前的「UNIQUE constraint failed: books.name, books.author」）。按情况接回原来那条记录。
+        // 同名同作者的书源书不受影响：本地版和网络版可以同时在书架上。
         if let index = books.firstIndex(where: { book in
             guard book.origin == "local", book.name == report.book.name, book.author == report.book.author,
                   let old = URL(string: book.bookUrl), old.isFileURL else { return false }
-            return !FileManager.default.fileExists(atPath: old.path)
+            return true
         }) {
+            let existing = books[index].bookUrl
+            if let old = URL(string: existing), FileManager.default.fileExists(atPath: old.path) {
+                let identical = await Task.detached(priority: .utility) {
+                    FileManager.default.contentsEqual(atPath: old.path, andPath: url.path)
+                }.value
+                // 同一个文件又导入了一次：书架不变，交给调用方删掉多出来的副本。
+                if identical { return .alreadyOnShelf(existing: existing) }
+            }
+            // 原文件丢了（应用更新后沙盒路径变了），或重新导入了这本书的新版本：
+            // 改成指向新文件，阅读进度、分组、书签都不丢，也不会多出一本同名书。
             var updated = books
-            let old = updated[index].bookUrl
             updated[index].bookUrl = report.book.bookUrl
             updated[index].originName = report.book.originName
             if updated[index].coverUrl?.isEmpty != false { updated[index].coverUrl = report.book.coverUrl }
             updated[index].totalChapterNum = report.book.totalChapterNum
+            updated[index].latestChapterTitle = report.book.latestChapterTitle
+            if report.book.totalChapterNum > 0, updated[index].durChapterIndex >= report.book.totalChapterNum {
+                updated[index].durChapterIndex = report.book.totalChapterNum - 1
+                updated[index].durChapterPos = 0
+            }
             guard await persist(updated) else { throw LocalFileError.saveFailed(errorMessage ?? "无法写入数据库") }
-            if let progress = pendingProgress.removeValue(forKey: old) {
+            if let progress = pendingProgress.removeValue(forKey: existing) {
                 pendingProgress[report.book.bookUrl] = progress
                 persistPendingProgress()
             }
-            try? await chapterRepository.remove(bookURL: old)
-            return
+            try? await chapterRepository.remove(bookURL: existing)
+            return .replaced(previous: existing)
         }
         guard await persist(books + [report.book]) else {
             throw LocalFileError.saveFailed(errorMessage ?? "无法写入数据库")
         }
+        return .added
     }
 
     func renameLocalFile(at url: URL, to name: String) async throws {

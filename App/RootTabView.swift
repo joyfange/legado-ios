@@ -4536,6 +4536,8 @@ struct BookshelfCover: View {
             .overlay(alignment: .bottomLeading) {
                 BookModeBadge(book: book, coverWidth: width)
             }
+            // 阅读页左边缘右滑合上书时缩回到这里。
+            .readerCloseTarget(book.bookUrl)
     }
 
     @ViewBuilder private var coverBody: some View {

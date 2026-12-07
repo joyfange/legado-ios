@@ -185,7 +185,66 @@ struct ReaderScrollView: UIViewRepresentable {
                     seek(chapter: parent.activeIndex, position: position, includeHeading: position == 0)
                 }
             } else { jumpKey = nil }
+            updateSpeechHighlight(in: view)
             scheduleReport()
+        }
+
+        // MARK: 朗读高亮
+
+        /// 已上色的那一章、它原来的文字颜色（按段恢复）。持有强引用：章节布局重建后旧对象不会被复用地址。
+        private var speechHighlightLayout: ReaderScrollChapterLayout?
+        private var speechHighlightOriginal: [(NSRange, Any?)] = []
+        private var speechHighlightKey = ""
+
+        /// 滚动模式的朗读高亮：和翻页模式（ReaderTextView）同一种样式——只把正在读的句段改成高亮色的文字，
+        /// 不改排版（颜色不影响字形度量），位置、分块都不变。以前滚动模式没有朗读高亮。
+        func updateSpeechHighlight(in view: ReaderScrollCollectionView) {
+            let config = parent.configuration
+            let layout = chapterLayouts[parent.activeIndex]
+            var key = ""
+            if let range = config.speechHighlight, let color = config.speechHighlightColor, let layout {
+                key = "\(ObjectIdentifier(layout).hashValue)|\(range.location)|\(range.length)|\(color.hash)"
+            }
+            guard key != speechHighlightKey else { return }
+            speechHighlightKey = key
+            if let previous = speechHighlightLayout {
+                let storage = previous.storage
+                let all = NSRange(location: 0, length: storage.length)
+                storage.beginEditing()
+                for (saved, value) in speechHighlightOriginal {
+                    let clipped = NSIntersectionRange(saved, all)
+                    guard clipped.length > 0 else { continue }
+                    if let value {
+                        storage.addAttribute(.foregroundColor, value: value, range: clipped)
+                    } else {
+                        storage.removeAttribute(.foregroundColor, range: clipped)
+                    }
+                }
+                storage.endEditing()
+                redrawCells(of: previous, in: view)
+            }
+            speechHighlightLayout = nil
+            speechHighlightOriginal = []
+            guard !key.isEmpty, let layout, let range = config.speechHighlight, let color = config.speechHighlightColor else { return }
+            let storage = layout.storage
+            let target = NSIntersectionRange(NSRange(location: range.location + layout.bodyStart, length: range.length),
+                                             NSRange(location: 0, length: storage.length))
+            guard target.length > 0 else { return }
+            var original: [(NSRange, Any?)] = []
+            storage.enumerateAttribute(.foregroundColor, in: target, options: []) { value, part, _ in original.append((part, value)) }
+            storage.beginEditing()
+            storage.addAttribute(.foregroundColor, value: color, range: target)
+            storage.endEditing()
+            speechHighlightLayout = layout
+            speechHighlightOriginal = original
+            redrawCells(of: layout, in: view)
+        }
+
+        private func redrawCells(of layout: ReaderScrollChapterLayout, in view: ReaderScrollCollectionView) {
+            for cell in view.visibleCells {
+                guard let cell = cell as? ReaderScrollCell, cell.canvas.block?.chapter === layout else { continue }
+                cell.canvas.setNeedsDisplay()
+            }
         }
 
         func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int { blocks.count }

@@ -253,7 +253,7 @@ struct FileManagementView: View {
                     else if let book = book(for: file.url) {
                         NavigationLink { BookshelfReadView(book: book, source: nil) } label: { fileLabel(file) }
                     } else {
-                        Button { Task { await model.run(library) { try await library.addLocalFile(at: file.url) } } } label: { fileLabel(file) }
+                        Button { Task { await model.run(library) { _ = try await library.addLocalFile(at: file.url) } } } label: { fileLabel(file) }
                     }
                 }
                 .tag(file.url)

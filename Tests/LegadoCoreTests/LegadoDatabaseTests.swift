@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import LegadoCore
 
@@ -482,5 +483,38 @@ struct LegadoDatabaseTests {
         #expect(try RSSStartPageResolver().resolve(source) == .startHTML(content: "<body>脚本入口</body>", baseURL: "https://rss.example"))
         source.startHtml = nil
         #expect(try RSSStartPageResolver().resolve(source) == nil)
+    }
+
+    /// 书名 + 作者只在同类书（书源书 / 本地书）之间唯一：同名同作者的本地书和书源书可以同时在书架上，
+    /// 旧库（第 7 版，整张表 name + author 唯一）打开时迁移过来。
+    @Test func sameNameAndAuthorMayExistOnceOnlineAndOnceLocalAfterMigration() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appending(path: "legado.sqlite3")
+        _ = try LegadoDatabase(url: url)
+        // 把文件改回第 7 版的样子：旧的唯一索引、user_version = 7。
+        var handle: OpaquePointer?
+        #expect(sqlite3_open(url.path, &handle) == SQLITE_OK)
+        let downgrade = """
+            DROP INDEX IF EXISTS books_name_author_kind;
+            CREATE UNIQUE INDEX books_name_author ON books(name, author);
+            INSERT INTO books(book_url, name, author, position, payload) VALUES('https://source.test/1', '阴间商人', '道门老九', 0, X'7B7D');
+            PRAGMA user_version = 7;
+            """
+        #expect(sqlite3_exec(handle, downgrade, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(handle)
+
+        let database = try LegadoDatabase(url: url)
+        let books = SQLiteBookRepository(database: database)
+        let online = Book(bookUrl: "https://source.test/1", name: "阴间商人", author: "道门老九", origin: "https://source.test")
+        let local = Book(bookUrl: "file:///tmp/LocalBooks/%E9%98%B4%E9%97%B4%E5%95%86%E4%BA%BA.epub", name: "阴间商人", author: "道门老九")
+        try await books.save([online, local])
+        #expect(try await books.load().map(\.bookUrl) == [online.bookUrl, local.bookUrl])
+
+        // 同类之间仍然唯一：两条同名同作者的本地记录写不进去。
+        let duplicate = Book(bookUrl: "file:///tmp/LocalBooks/copy.epub", name: "阴间商人", author: "道门老九")
+        await #expect(throws: (any Error).self) { try await books.save([online, local, duplicate]) }
+        #expect(try await books.load().count == 2)
     }
 }

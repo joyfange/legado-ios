@@ -101,6 +101,47 @@ final class EPUBReaderIntegrationTests: XCTestCase {
         XCTAssertGreaterThan(pixels.count(in: bodyTop..<780, where: Self.isDark), 100, "正文是主题色（黑色）")
     }
 
+    /// 原书排版的朗读高亮和书源书 / TXT 的文字阅读页同一种样式：正在读的文字改成高亮色，不画底色块；
+    /// 书里自带颜色的字（红色标题）也改成高亮色，高亮范围以外的文字不受影响。
+    func testSpeechHighlightRecolorsTextInsteadOfDrawingABox() throws {
+        var body = "<h2 class=\"head\">第一章</h2>"
+        for index in 0..<30 { body += "<p>第\(index)段正文，朗读到这里时这一段的文字改用高亮颜色显示，不再画底色块。</p>" }
+        let html = "<html><head><style>h2 { color: #b50a02; font-size: 1em; } p { text-indent: 2em; }</style></head><body>\(body)</body></html>"
+        let typesetting = EPUBTypesetting(fontSize: 18, lineSpacing: 10, paragraphSpacing: 6, letterSpacing: 0, pageWidth: 330, pageHeight: 700)
+        let content = EPUBContentBuilder.build(html: html, path: "Text/A-1.xhtml", typesetting: typesetting)
+        let layout = EPUBPaginator.layout(content: content, typesetting: typesetting)
+        let page = try XCTUnwrap(layout.pages.first)
+        let text = layout.content.text as NSString
+        func line(containing marker: String) throws -> EPUBLaidLine {
+            let location = text.range(of: marker).location
+            XCTAssertNotEqual(location, NSNotFound)
+            return try XCTUnwrap(page.lines.first { NSLocationInRange(location, $0.range) })
+        }
+        let title = try line(containing: "第一章")
+        let first = try line(containing: "第0段")
+        let later = try line(containing: "第2段")
+        let geometry = EPUBPageGeometry(size: CGSize(width: 390, height: 780), contentRect: CGRect(x: 30, y: 40, width: 330, height: 700),
+                                        headerRect: .zero, footerRect: .zero)
+        let appearance = EPUBPageAppearance(background: .white, text: .black, backgroundImage: nil, showsHeader: false, showsFooter: false)
+        let view = EPUBPageView(publication: nil, geometry: geometry, appearance: appearance,
+                                chrome: EPUBPageChrome(title: "", pageText: "", percent: ""))
+        view.layout = layout
+        view.pageIndex = 0
+        view.highlightColor = UIColor(red: 0, green: 0, blue: 1, alpha: 1)
+        view.highlight = NSRange(location: title.range.location, length: NSMaxRange(first.range) - title.range.location)
+        let pixels = try render(view)
+        func band(_ line: EPUBLaidLine) -> Range<CGFloat> { (40 + line.baseline - line.ascent)..<(40 + line.baseline + line.descent) }
+        let isBlue: (UInt8, UInt8, UInt8) -> Bool = { r, g, b in b > 150 && r < 90 && g < 90 }
+        XCTAssertGreaterThan(pixels.count(in: band(title), where: isBlue), 10, "红色标题在朗读范围里也改成高亮色")
+        XCTAssertEqual(pixels.count(in: band(title), where: Self.isRed), 0)
+        XCTAssertGreaterThan(pixels.count(in: band(first), where: isBlue), 10, "正在读的正文是高亮色")
+        let white = pixels.count(in: band(first)) { r, g, b in r > 245 && g > 245 && b > 245 }
+        let total = pixels.count(in: band(first)) { _, _, _ in true }
+        XCTAssertGreaterThan(Double(white) / Double(max(total, 1)), 0.4, "字与字之间还是纸色，不再画底色块")
+        XCTAssertEqual(pixels.count(in: band(later), where: isBlue), 0, "高亮范围外的文字不变色")
+        XCTAssertGreaterThan(pixels.count(in: band(later), where: Self.isDark), 10)
+    }
+
     /// 回归：封面（SVG 包着的图片）整页画出来，不是空白页。
     func testFullPageCoverImageIsDrawn() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

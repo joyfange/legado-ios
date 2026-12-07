@@ -333,6 +333,16 @@ struct ReaderView: View {
             ReaderInteractivePopEnabler()
                 .frame(width: 0, height: 0)
         }
+        .background {
+            // 整页打开的阅读页（书源书、TXT、EPUB 都是）：从屏幕左边缘向右滑合上书，回到书架。
+            ReaderEdgeSwipeDismiss(
+                isEnabled: !tipEditor.editing && !speechUI.showsPanel && !showsAddToShelfPrompt,
+                bookURL: book.bookUrl,
+                canClose: { edgeSwipeCanClose() },
+                close: { closeReaderWithoutAnimation() }
+            )
+            .frame(width: 0, height: 0)
+        }
         .statusBarHidden(hideStatusBar)
         // 编辑页眉页脚时，屏幕边缘的系统手势（下拉通知中心、上滑回主屏）先让给组件拖动。
         .readerDefersSystemGestures(tipEditor.editing)
@@ -380,6 +390,7 @@ struct ReaderView: View {
         .animation(pageAnimation == 4 ? nil : .easeOut(duration: 0.22), value: showsReaderMenu)
         .onAppear {
             LegadoCrashLog.mark("阅读页出现 翻页 \(pageAnimation) 主题 \(theme) 方向 \(screenOrientation) 亮度 \(storedReaderBrightness) 简繁 \(chineseConverterType)")
+            ReaderSpeechRate.migrateFollowSystem()
             activity.beginReading(book)
             // 正在后台朗读这本书（之前关掉了阅读页）：接过朗读，不重新开始。
             readAloud.readerAppeared(bookUrl: book.bookUrl, model: usesOriginalEPUB ? nil : model,
@@ -456,9 +467,7 @@ struct ReaderView: View {
         .overlay(alignment: .bottom) {
             if showsReaderMenu {
                 Group {
-                    if speechUI.showsPanel {
-                        readerSpeechPanelChrome
-                    } else if showsQuickStyle {
+                    if showsQuickStyle {
                         readerQuickStyleChrome
                     } else if appTheme.customization?.readerBarStyle == .chat {
                         readerChatBottomChrome
@@ -469,6 +478,7 @@ struct ReaderView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .overlay { readerSpeechOverlay }
         .dismissesSheetOnOutsideTap(Binding(
             get: { showsStyleControls || showsReaderSettings || quickStyleDestination != nil },
             set: { shown in
@@ -483,7 +493,6 @@ struct ReaderView: View {
             if !shown {
                 showsQuickStyle = false
                 showsBookActions = false
-                speechUI.showsPanel = false
             }
         }
         .fullScreenCover(isPresented: Binding(get: { speechUI.showsPlayer && !audioPlayerInline },
@@ -1535,6 +1544,23 @@ struct ReaderView: View {
     }
 
 
+    /// 左边缘右滑合上书：书不在书架上时和返回一样先问要不要加入书架（这一页弹回），否则可以直接合上。
+    private func edgeSwipeCanClose() -> Bool {
+        let automation = ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("-ui") }
+        if !automation, !library.contains(book), book.origin != "local" {
+            showsAddToShelfPrompt = true
+            return false
+        }
+        return true
+    }
+
+    /// 合上书的动画已经由边缘手势做完：关掉阅读页时不再播放整页滑下去的动画。
+    private func closeReaderWithoutAnimation() {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { dismiss() }
+    }
+
     /// 返回：书不在书架上（从发现、搜索直接进来读的）先问要不要加入书架。
     private func leaveReader() {
         let automation = ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("-ui") }
@@ -1668,18 +1694,14 @@ struct ReaderView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("搜索正文")
-                if speech.isActive {
-                    readerChatButton(nil, symbol: "waveform", label: "停止朗读") { tapSpeechButton() }
+                if isReadingThisBookAloud {
+                    readerChatButton(nil, symbol: "waveform", label: "朗读面板") { tapSpeechButton() }
                 } else {
                     readerChatButton(.tts, symbol: "speaker.wave.2", label: "朗读") { tapSpeechButton() }
                 }
-                readerChatButton(.style, symbol: "textformat.size", label: speech.isActive ? "朗读面板" : "外观") {
-                    if speech.isActive {
-                        openSpeechPanel()
-                    } else {
-                        showsReaderMenu = false
-                        showsStyleControls = true
-                    }
+                readerChatButton(.style, symbol: "textformat.size", label: "外观") {
+                    showsReaderMenu = false
+                    showsStyleControls = true
                 }
                 Menu {
                     Button {
@@ -2123,11 +2145,11 @@ struct ReaderView: View {
                     showsTableOfContents = true
                 }
                 .accessibilityIdentifier("reader.toolbar.toc")
-                // 参考应用：轻点「朗读」直接从本页开头读（图标变成声波），再点一次停止；朗读面板从「大小」打开。
-                readerBarIcon(speech.isActive ? nil : .tts,
-                              symbol: speech.isActive ? "waveform" : "speaker.wave.2",
-                              label: speech.isActive ? "停止朗读" : "朗读",
-                              isActive: speech.isActive) { tapSpeechButton() }
+                // 仿 Yuedu-reader：轻点「朗读」从本页开头读、菜单收起、浮出朗读胶囊（图标变成声波）；朗读中再点打开朗读面板。
+                readerBarIcon(isReadingThisBookAloud ? nil : .tts,
+                              symbol: isReadingThisBookAloud ? "waveform" : "speaker.wave.2",
+                              label: isReadingThisBookAloud ? "朗读面板" : "朗读",
+                              isActive: isReadingThisBookAloud) { tapSpeechButton() }
                 .accessibilityIdentifier("reader.toolbar.speech")
                 readerBarIcon(.search, symbol: "magnifyingglass", label: "搜索") {
                     showsReaderMenu = false
@@ -2136,12 +2158,8 @@ struct ReaderView: View {
                 .accessibilityIdentifier("reader.toolbar.search")
                 Button {
                     showsBookActions = false
-                    // 正在朗读时「大小」打开朗读面板（和参考应用一致），没在朗读时打开字号 / 主题面板。
-                    if speech.isActive {
-                        openSpeechPanel()
-                    } else {
-                        withAnimation(.easeOut(duration: 0.2)) { showsQuickStyle = true }
-                    }
+                    // 朗读面板改由「朗读」按钮和朗读胶囊打开，「大小」始终打开字号 / 主题面板。
+                    withAnimation(.easeOut(duration: 0.2)) { showsQuickStyle = true }
                 } label: {
                     Group {
                         if appTheme.customization?.readerToolbarIcon(.style, dark: readerIsDark) != nil {
@@ -2210,44 +2228,120 @@ struct ReaderView: View {
         .accessibilityIdentifier("reader.quickStyle")
     }
 
-    /// 朗读面板（参考应用 1:1）：替换底栏显示；关掉面板继续朗读，底栏朗读按钮变成暂停 / 继续图标。
+    /// 朗读面板和胶囊的外观：和阅读页其他面板同一种玻璃 / 主题卡片。
+    private var speechChrome: ReaderSpeechChrome {
+        ReaderSpeechChrome(tint: backgroundColor, dark: resolvedStyle.isDark,
+                           reduceTransparency: reduceTransparency, followsTheme: followsPanelTheme)
+    }
+
+    /// 这本书正在朗读（别的书在后台朗读时不显示它的胶囊）。
+    private var isReadingThisBookAloud: Bool {
+        speech.isActive && (readAloud.book == nil || readAloud.book?.bookUrl == book.bookUrl)
+    }
+
+    private var speechChapterTitle: String {
+        readAloud.book?.bookUrl == book.bookUrl && !readAloud.chapterTitle.isEmpty ? readAloud.chapterTitle : model.title
+    }
+
+    /// 朗读胶囊 + 朗读面板（盖在正文和菜单上面）：胶囊在朗读时一直在；面板从底部浮起，点外面或往下拖收起。
+    @ViewBuilder private var readerSpeechOverlay: some View {
+        ZStack(alignment: .bottom) {
+            if isReadingThisBookAloud && !speechUI.showsPanel && !audioPlayerInline {
+                ReaderSpeechCapsule(
+                    speech: speech,
+                    bookName: book.name,
+                    author: book.author,
+                    coverURL: book.displayCoverUrl,
+                    artwork: readAloud.artwork,
+                    barsVisible: showsReaderMenu,
+                    chrome: speechChrome,
+                    onOpenPanel: { openSpeechPanel() },
+                    onStop: { stopSpeechFromPanel() }
+                )
+                .transition(.opacity)
+            }
+            if speechUI.showsPanel {
+                Color.black
+                    .opacity(resolvedStyle.isDark ? 0.28 : 0.14)
+                    .ignoresSafeArea()
+                    .onTapGesture { closeSpeechPanel() }
+                    .accessibilityHidden(true)
+                    .transition(.opacity)
+                readerSpeechPanelChrome
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 6)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.38, dampingFraction: 0.86), value: speechUI.showsPanel)
+        .animation(.easeOut(duration: 0.2), value: isReadingThisBookAloud)
+    }
+
+    private func closeSpeechPanel() {
+        withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) { speechUI.showsPanel = false }
+    }
+
+    /// 朗读面板（仿 Yuedu-reader 的語音朗讀面板，自行实现）：从底部浮起的圆角玻璃卡片，关掉面板继续朗读。
     private var readerSpeechPanelChrome: some View {
-        ReaderSpeechPanel(
+        let paragraphCount = usesOriginalEPUB ? epubSpeech.paragraphs.count : model.paragraphs.count
+        return ReaderSpeechPanel(
             speech: speech,
-            chapterTitle: model.title,
-            paragraphCount: usesOriginalEPUB ? epubSpeech.paragraphs.count : model.paragraphs.count,
-            tint: readerChromeTint,
+            bookName: book.name,
+            author: book.author,
+            coverURL: book.displayCoverUrl,
+            artwork: readAloud.artwork,
+            chapterTitle: speechChapterTitle,
+            paragraphCount: paragraphCount,
+            // 原书排版按 spine 换章（找下一个有文字的文件要排版，放到点按时再找）。
+            canPreviousChapter: usesOriginalEPUB ? epubSpeech.spine > 0 : model.canGoPrevious,
+            canNextChapter: usesOriginalEPUB ? true : model.canGoNext,
             multiplier: ReaderSpeechRate.multiplier(rate: ttsSpeechRate, followsSystem: ttsFollowSystem),
-            timerMinutes: speechTimerRemaining,
+            usesSystemVoice: selectedHTTPEngine == nil,
             timerRemaining: speechTimerRemaining,
             stopsAtChapterEnd: readAloud.stopsAtChapterEnd,
             voices: speechVoiceOptions,
             selectedVoiceID: selectedSpeechVoiceID,
-            onClose: { withAnimation(.easeOut(duration: 0.2)) { speechUI.showsPanel = false } },
-            onRateChange: { changeSpeechRate($0) },
-            onTimerStep: { direction in
-                let current = readAloud.stopsAtChapterEnd ? 0 : speechTimerRemaining
-                setSpeechTimer(ReaderSpeechTimer.next(after: current, direction: direction))
+            chrome: speechChrome,
+            onClose: { closeSpeechPanel() },
+            onPlayPause: {
+                if speech.isActive { speech.togglePause() } else { toggleSpeech() }
             },
-            onToggleChapterEnd: { setSpeechTimer(readAloud.stopsAtChapterEnd ? 0 : -1) },
+            onPreviousChapter: { moveSpeechToChapter(direction: -1) },
+            onNextChapter: { moveSpeechToChapter(direction: 1) },
+            onSeekParagraph: { seekSpeechParagraph($0) },
+            onRateChange: { changeSpeechRate($0) },
+            onSelectTimer: { setSpeechTimer($0) },
             onSelectVoice: { selectSpeechVoice($0) },
-            onOpenPlayer: { speechUI.showsPlayer = true },
+            onOpenPlayer: {
+                closeSpeechPanel()
+                speechUI.showsPlayer = true
+            },
             onOpenRoles: { speechUI.showsRoles = true },
             onOpenSettings: {
+                closeSpeechPanel()
                 showsReaderMenu = false
                 quickStyleDestination = .speech
-            },
-            onStart: { toggleSpeech() }
+            }
         )
-        .frame(maxWidth: 560)
-        .background { readerPanelGlass(RoundedRectangle(cornerRadius: 26, style: .continuous)) }
-        .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-        .onTapGesture {}
-        .padding(.horizontal, 12)
-        .padding(.bottom, 6)
         .frame(maxWidth: .infinity)
-        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-        .background { Color.white.opacity(0.001).ignoresSafeArea(edges: .bottom).onTapGesture {} }
+    }
+
+    /// 从本章第 index 段重新开始读（面板 / 播放器的进度条）。
+    private func seekSpeechParagraph(_ index: Int) {
+        if usesOriginalEPUB {
+            // 原书排版：段落是引擎文字里的段落，从那一段重新开始读。
+            guard epubSpeech.paragraphs.indices.contains(index) else { return }
+            let start = EPUBReadingPosition(spine: epubSpeech.spine, offset: epubSpeech.paragraphs[index].range.location)
+            speechStartGeneration &+= 1
+            epubSpeech.pendingRestart = true
+            speech.stop()
+            epubSpeech.pendingRestart = false
+            configureSpeech()
+            startEPUBSpeech(from: start)
+            return
+        }
+        guard model.paragraphs.indices.contains(index) else { return }
+        restartSpeech(at: model.paragraphs[index].id)
     }
 
     private var readerSpeechPlayer: some View {
@@ -2269,22 +2363,7 @@ struct ReaderView: View {
             stopsAtChapterEnd: readAloud.stopsAtChapterEnd,
             onRateChange: { changeSpeechRate($0) },
             onSelectTimer: { setSpeechTimer($0) },
-            onSeekParagraph: { index in
-                if usesOriginalEPUB {
-                    // 原书排版：段落是引擎文字里的段落，从那一段重新开始读。
-                    guard epubSpeech.paragraphs.indices.contains(index) else { return }
-                    let start = EPUBReadingPosition(spine: epubSpeech.spine, offset: epubSpeech.paragraphs[index].range.location)
-                    speechStartGeneration &+= 1
-                    epubSpeech.pendingRestart = true
-                    speech.stop()
-                    epubSpeech.pendingRestart = false
-                    configureSpeech()
-                    startEPUBSpeech(from: start)
-                    return
-                }
-                guard model.paragraphs.indices.contains(index) else { return }
-                restartSpeech(at: model.paragraphs[index].id)
-            },
+            onSeekParagraph: { seekSpeechParagraph($0) },
             onSelectChapter: { speakChapter($0) },
             onOpenSettings: {
                 speechUI.showsPlayer = false
@@ -3343,23 +3422,28 @@ struct ReaderView: View {
         startConfiguredSpeech()
     }
 
-    /// 底栏「朗读」：没在朗读就从本页第一行开始读，正在朗读就停止（不弹面板）。
+    /// 底栏「朗读」（仿 Yuedu-reader）：没在朗读就从本页第一行开始读，菜单收起、浮出朗读胶囊；
+    /// 正在朗读时打开朗读面板（停止在胶囊和面板里）。
     private func tapSpeechButton() {
         showsQuickStyle = false
         showsBookActions = false
-        if speech.isActive {
-            stopSpeechFromPanel()
+        if isReadingThisBookAloud {
+            openSpeechPanel()
         } else {
+            // 别的书正在后台朗读：先停掉它，再从这本书的本页开始读。
+            if speech.isActive { toggleSpeech() }
             toggleSpeech()
+            showsReaderMenu = false
         }
     }
 
-    /// 朗读面板：正在朗读时轻点「大小」打开。
+    /// 朗读面板：轻点朗读胶囊的封面，或朗读时再点「朗读」。
     private func openSpeechPanel() {
         showsQuickStyle = false
         showsBookActions = false
         if !speech.isActive { toggleSpeech() }
-        withAnimation(.easeOut(duration: 0.2)) { speechUI.showsPanel = true }
+        showsReaderMenu = false
+        withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) { speechUI.showsPanel = true }
     }
 
     private func stopSpeechFromPanel() {
@@ -3648,7 +3732,8 @@ struct ReaderView: View {
         epubSpeech.spine = start.spine
         epubSpeech.paragraphs = paragraphs.map { EPUBSpeechSession.Paragraph(text: $0.text, range: $0.range) }
         epubSpeech.currentIndex = 0
-        reader.speechHighlightColor = (speechHighlightColor ?? UIColor.systemYellow).withAlphaComponent(0.22)
+        // 和书源书、TXT 同一种跟读样式：正在读的句段改用高亮色的文字（不再是半透明色块）。
+        reader.speechHighlightColor = speechHighlightColor ?? .systemRed
         readAloud.updateChapterTitle(reader.speechProgress(spine: start.spine, offset: start.offset).title)
         let text = paragraphs.map { $0.text }.joined(separator: "\n")
         if let engine = selectedHTTPEngine {
@@ -3665,6 +3750,8 @@ struct ReaderView: View {
         guard speech.isActive, epubSpeech.paragraphs.indices.contains(index), let reader = epubBridge.reader else { return }
         let paragraph = epubSpeech.paragraphs[index]
         epubSpeech.currentIndex = index
+        // 朗读中切换了浅色 / 深色主题：下一段按当前主题的高亮色画。
+        if let color = speechHighlightColor, !reader.speechHighlightColor.isEqual(color) { reader.speechHighlightColor = color }
         reader.setSpeechHighlight(spine: epubSpeech.spine, range: speechHighlightEnabled ? paragraph.range : nil)
         reader.follow(spine: epubSpeech.spine, offset: paragraph.range.location)
     }

@@ -979,9 +979,11 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
 
     // MARK: - 朗读（按本引擎的文字逐段读，读到哪翻到哪）
 
-    /// 朗读中的段落（本 spine 的字符范围）：页面上画浅色底。
+    /// 朗读中的段落（本 spine 的字符范围）：这段文字改用高亮色画（和文字阅读页的跟读样式一致）。
     private(set) var speechHighlight: (spine: Int, range: NSRange)?
-    var speechHighlightColor: UIColor = UIColor.systemYellow.withAlphaComponent(0.28)
+    var speechHighlightColor: UIColor = .systemRed {
+        didSet { if speechHighlight != nil, !oldValue.isEqual(speechHighlightColor) { refreshVisiblePages() } }
+    }
 
     private func applyHighlight(to view: EPUBPageView, spine: Int) {
         view.highlightColor = speechHighlightColor

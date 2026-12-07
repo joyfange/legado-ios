@@ -63,6 +63,8 @@ struct EPUBDecorationSpan {
     var wavy = false
     /// 渐变文字（高亮规则 CSS color: linear-gradient(...)）：从匹配的第一个字渐变到最后一个字。
     var gradient: (angle: CGFloat, colors: [UIColor])?
+    /// 朗读高亮：连书里自带颜色的字也改成这个颜色（正则高亮只给使用主题颜色的字上色）。
+    var overridesColor = false
 }
 
 /// 一整页（背景 + 页眉 + 正文 + 页脚）画在同一个视图里，翻页时整页一起动，页眉页脚不会单独闪。
@@ -76,9 +78,16 @@ final class EPUBPageView: UIView {
     var chrome: EPUBPageChrome
     var part: Part
     let publication: EPUBPublication?
-    /// 朗读中的句段（本章字符范围）：画浅色底，跟读时看得出读到哪里。
+    /// 朗读中的句段（本章字符范围）：这段文字改用高亮色画，跟读时看得出读到哪里。
+    /// 和书源书 / TXT 的文字阅读页同一种样式（改文字颜色，不画色块），见 ReaderTextView.updateSpeechHighlight。
     var highlight: NSRange?
-    var highlightColor: UIColor = UIColor.systemYellow.withAlphaComponent(0.28)
+    var highlightColor: UIColor = .systemRed
+
+    /// 朗读高亮当作一条「只改文字颜色」的高亮规则，放在最后（压过正则高亮的颜色）。
+    private func spansWithSpeechHighlight(_ spans: [EPUBDecorationSpan], in pageRange: NSRange) -> [EPUBDecorationSpan] {
+        guard let highlight, highlight.length > 0, NSIntersectionRange(highlight, pageRange).length > 0 else { return spans }
+        return spans + [EPUBDecorationSpan(range: highlight, color: highlightColor, overridesColor: true)]
+    }
     /// 正则高亮（阅读设置「正则高亮」）在本 spine 里的命中，按位置排好。
     var decorations: [EPUBDecorationSpan] = []
 
@@ -264,9 +273,10 @@ final class EPUBPageView: UIView {
     private func drawLines(_ lines: [EPUBLaidLine], at origin: CGPoint, height: CGFloat, context: CGContext) {
         // 本页涉及的正则高亮（按位置排好，只取和本页相交的）。
         var spans: [EPUBDecorationSpan] = []
-        if !decorations.isEmpty, let first = lines.first, let last = lines.last {
+        if let first = lines.first, let last = lines.last {
             let pageRange = NSRange(location: first.range.location, length: NSMaxRange(last.range) - first.range.location)
             spans = decorations.filter { NSIntersectionRange($0.range, pageRange).length > 0 }
+            spans = spansWithSpeechHighlight(spans, in: pageRange)
         }
         if !spans.isEmpty { drawDecorationBackgrounds(spans, lines: lines, origin: origin, context: context) }
         context.saveGState()
@@ -274,18 +284,6 @@ final class EPUBPageView: UIView {
         context.scaleBy(x: 1, y: -1)
         context.textMatrix = .identity
         let themeColor = appearance.text.cgColor
-        if let highlight, highlight.length > 0 {
-            context.setFillColor(highlightColor.cgColor)
-            for item in lines {
-                let intersection = NSIntersectionRange(item.range, highlight)
-                guard intersection.length > 0 else { continue }
-                let start = CTLineGetOffsetForStringIndex(item.line, intersection.location, nil)
-                var end = CTLineGetOffsetForStringIndex(item.line, NSMaxRange(intersection), nil)
-                if NSMaxRange(intersection) >= NSMaxRange(item.range) { end = max(end, item.width - CGFloat(CTLineGetTrailingWhitespaceWidth(item.line))) }
-                let y = height - item.baseline - item.descent
-                context.fill(CGRect(x: item.x + start - 1, y: y - 1, width: max(end - start, 2) + 2, height: item.ascent + item.descent + 2))
-            }
-        }
         let rubyKey = kCTRubyAnnotationAttributeName as String
         let underlineKey = kCTUnderlineStyleAttributeName as String
         let colorKey = kCTForegroundColorAttributeName as String
@@ -314,7 +312,10 @@ final class EPUBPageView: UIView {
                 context.setFillColor(themeColor)
                 context.setStrokeColor(themeColor)
                 context.textPosition = CGPoint(x: item.x, y: baselineY)
-                let colored = spans.contains(where: { $0.color != nil }) && attributes[colorKey] == nil
+                let colored = spans.contains(where: { $0.color != nil })
+                    && (attributes[colorKey] == nil || spans.contains(where: {
+                        $0.overridesColor && NSIntersectionRange($0.range, NSRange(location: stringRange.location, length: stringRange.length)).length > 0
+                    }))
                 if colored {
                     drawRun(run, coloredBy: spans, themeColor: themeColor, context: context)
                 } else {
@@ -572,20 +573,52 @@ final class EPUBPageView: UIView {
         var indices = [CFIndex](repeating: 0, count: count)
         CTRunGetStringIndices(run, CFRange(location: 0, length: 0), &indices)
         let colors = relevant.map { $0.color?.cgColor ?? themeColor }
+        let attributes = CTRunGetAttributes(run) as NSDictionary
+        let ownColor = attributes[kCTForegroundColorAttributeName as String] != nil
+        // 书里自带颜色的字：只有朗读高亮（overridesColor）改它的颜色，正则高亮不改。
+        let usable = relevant.map { !ownColor || $0.overridesColor }
         func spanIndex(at index: CFIndex) -> Int {
-            relevant.lastIndex(where: { NSLocationInRange(index, $0.range) }) ?? -1
+            relevant.indices.last(where: { usable[$0] && NSLocationInRange(index, relevant[$0].range) }) ?? -1
         }
         var start = 0
         var current = spanIndex(at: indices[0])
         for glyph in 1...count {
             let next = glyph < count ? spanIndex(at: indices[glyph]) : -2
             if glyph == count || next != current {
-                context.setFillColor(current >= 0 ? colors[current] : themeColor)
-                CTRunDraw(run, context, CFRange(location: start, length: glyph - start))
+                let range = CFRange(location: start, length: glyph - start)
+                if current >= 0, ownColor {
+                    // CTRunDraw 总用 run 自己的颜色：按字形自己画，才能换成高亮色。
+                    drawGlyphs(of: run, range: range, color: colors[current], context: context)
+                } else {
+                    context.setFillColor(current >= 0 ? colors[current] : themeColor)
+                    CTRunDraw(run, context, range)
+                }
                 start = glyph
                 current = next
             }
         }
+    }
+
+    /// 用指定颜色画 run 里的一段字形（位置相对于 context.textPosition，和 CTRunDraw 一致）。
+    private func drawGlyphs(of run: CTRun, range: CFRange, color: CGColor, context: CGContext) {
+        guard range.length > 0,
+              let font = (CTRunGetAttributes(run) as NSDictionary)[kCTFontAttributeName as String] else {
+            CTRunDraw(run, context, range)
+            return
+        }
+        var glyphs = [CGGlyph](repeating: 0, count: range.length)
+        var positions = [CGPoint](repeating: .zero, count: range.length)
+        CTRunGetGlyphs(run, range, &glyphs)
+        CTRunGetPositions(run, range, &positions)
+        let origin = context.textPosition
+        for index in positions.indices {
+            positions[index].x += origin.x
+            positions[index].y += origin.y
+        }
+        context.saveGState()
+        context.setFillColor(color)
+        CTFontDrawGlyphs(font as! CTFont, glyphs, positions, range.length, context)
+        context.restoreGState()
     }
 
     /// 正则高亮的底色 / 背景图（UIKit 坐标，在文字之前画）。
@@ -662,15 +695,11 @@ final class EPUBPageView: UIView {
     private func drawFrame(_ frame: CTFrame, at origin: CGPoint, height: CGFloat, context: CGContext) {
         let frameRange = CTFrameGetStringRange(frame)
         let pageRange = NSRange(location: frameRange.location, length: max(frameRange.length, 0))
-        let spans = decorations.filter { NSIntersectionRange($0.range, pageRange).length > 0 }
+        let spans = spansWithSpeechHighlight(decorations.filter { NSIntersectionRange($0.range, pageRange).length > 0 }, in: pageRange)
         let themeColor = appearance.text.cgColor
         // CoreText 坐标的框换成 UIKit 坐标（底色、背景图按 UIKit 方向画）。
         func uikit(_ rect: CGRect) -> CGRect {
             CGRect(x: origin.x + rect.minX, y: origin.y + height - rect.maxY, width: rect.width, height: rect.height)
-        }
-        if let highlight, highlight.length > 0 {
-            context.setFillColor(highlightColor.cgColor)
-            for box in Self.verticalBoxes(of: highlight, in: frame) { context.fill(uikit(box).insetBy(dx: -1, dy: -1)) }
         }
         if let string = layout?.content.attributedString, NSMaxRange(pageRange) <= string.length {
             string.enumerateAttribute(EPUBAttribute.background, in: pageRange, options: []) { value, range, _ in
@@ -782,15 +811,17 @@ final class EPUBPageView: UIView {
 
     private func coloredFrame(for frame: CTFrame, spans: [EPUBDecorationSpan]) -> CTFrame? {
         guard let layout else { return nil }
-        let key = "\(ObjectIdentifier(layout.content).hashValue)|\(decorations.count)|\(decorations.first?.range.location ?? -1)|\(appearance.text.description)"
+        let speech = spans.filter(\.overridesColor)
+        let speechKey = speech.map { "\($0.range.location),\($0.range.length),\($0.color?.hash ?? 0)" }.joined(separator: ";")
+        let key = "\(ObjectIdentifier(layout.content).hashValue)|\(decorations.count)|\(decorations.first?.range.location ?? -1)|\(appearance.text.description)|\(speechKey)"
         var framesetter = Self.coloredFramesetters.first(where: { $0.key == key })?.framesetter
         if framesetter == nil {
             let string = NSMutableAttributedString(attributedString: layout.content.attributedString)
-            for span in decorations {
+            for span in decorations + speech {
                 guard let color = span.color, NSMaxRange(span.range) <= string.length else { continue }
-                // 书里自带颜色的字保持原色（和横排一样只给使用主题颜色的字上色）。
+                // 书里自带颜色的字保持原色（和横排一样只给使用主题颜色的字上色）；朗读高亮连它们一起改。
                 string.enumerateAttribute(Self.foregroundKey, in: span.range, options: []) { value, part, _ in
-                    guard value == nil else { return }
+                    guard value == nil || span.overridesColor else { return }
                     string.removeAttribute(Self.foregroundFromContextKey, range: part)
                     string.addAttribute(Self.foregroundKey, value: color.cgColor, range: part)
                 }

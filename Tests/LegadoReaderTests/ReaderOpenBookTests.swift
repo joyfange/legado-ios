@@ -504,3 +504,46 @@ final class ReadAloudTests: XCTestCase {
         XCTAssertFalse(session.isDetached, "没在朗读时关掉阅读页不进入后台朗读")
     }
 }
+
+/// 左边缘右滑合上书、朗读面板的语速档位与「语速跟随系统」迁移。
+@MainActor
+final class ReaderEdgeSwipeAndSpeechPanelTests: XCTestCase {
+    func testEdgeSwipeOnlyStartsAtTheLeftEdgeAndHorizontally() {
+        XCTAssertTrue(ReaderEdgeSwipePolicy.shouldBegin(initialX: 8, translation: .zero))
+        XCTAssertTrue(ReaderEdgeSwipePolicy.shouldBegin(initialX: 18, translation: CGPoint(x: 12, y: 4)))
+        XCTAssertFalse(ReaderEdgeSwipePolicy.shouldBegin(initialX: 60, translation: CGPoint(x: 30, y: 0)), "离边缘远的拖动留给翻页")
+        XCTAssertFalse(ReaderEdgeSwipePolicy.shouldBegin(initialX: 10, translation: CGPoint(x: -12, y: 0)), "向左拖不是合上书")
+        XCTAssertFalse(ReaderEdgeSwipePolicy.shouldBegin(initialX: 10, translation: CGPoint(x: 5, y: 30)), "竖着拖不是合上书")
+    }
+
+    func testEdgeSwipeClosesByDistanceOrFlick() {
+        XCTAssertEqual(ReaderEdgeSwipePolicy.progress(translationX: 195, width: 390), 0.5, accuracy: 0.001)
+        XCTAssertEqual(ReaderEdgeSwipePolicy.progress(translationX: -20, width: 390), 0)
+        XCTAssertTrue(ReaderEdgeSwipePolicy.shouldClose(progress: 0.3, velocityX: 0))
+        XCTAssertFalse(ReaderEdgeSwipePolicy.shouldClose(progress: 0.1, velocityX: 100))
+        XCTAssertTrue(ReaderEdgeSwipePolicy.shouldClose(progress: 0.05, velocityX: 900), "快速右甩直接合上")
+        XCTAssertFalse(ReaderEdgeSwipePolicy.shouldClose(progress: 0.6, velocityX: -900), "往回甩弹回")
+        let card = ReaderEdgeSwipePolicy.cardTransform(progress: 1, translationX: 390)
+        XCTAssertEqual(card.scale, 0.88, accuracy: 0.001)
+        XCTAssertEqual(card.offsetX, 195, accuracy: 0.001)
+        XCTAssertEqual(ReaderEdgeSwipePolicy.cardTransform(progress: 0, translationX: 0).cornerRadius, 0)
+    }
+
+    func testSpeechRatePresetsAreStoredExactlyAndFollowSystemMigrates() {
+        for preset in ReaderSpeechRatePreset.presets {
+            let stored = ReaderSpeechRate.rate(for: preset)
+            XCTAssertEqual(ReaderSpeechRate.multiplier(rate: stored, followsSystem: false), preset, accuracy: 0.001,
+                           "语速档位 \(preset) 存下来再读出来不变")
+        }
+        XCTAssertEqual(ReaderSpeechRatePreset.stepped(1.0, by: 1), 1.1, accuracy: 0.001)
+        XCTAssertEqual(ReaderSpeechRatePreset.stepped(0.5, by: -1), 0.5, accuracy: 0.001)
+        XCTAssertEqual(ReaderSpeechRatePreset.stepped(5.0, by: 1), 5.0, accuracy: 0.001)
+
+        let defaults = UserDefaults(suiteName: "speech-migration-\(UUID().uuidString)")!
+        defaults.set(true, forKey: "ttsFollowSys")
+        defaults.set(20, forKey: "ttsSpeechRate")
+        ReaderSpeechRate.migrateFollowSystem(defaults)
+        XCTAssertFalse(defaults.bool(forKey: "ttsFollowSys"))
+        XCTAssertEqual(defaults.integer(forKey: "ttsSpeechRate"), 5, "跟随系统就是 1 倍语速")
+    }
+}
