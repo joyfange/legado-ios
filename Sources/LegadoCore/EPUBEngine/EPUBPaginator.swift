@@ -371,11 +371,15 @@ public struct EPUBReadingPosition: Codable, Sendable, Equatable {
     public var engine: String
     public var spine: Int
     public var offset: Int
+    /// 同一个字在书的原文（替换净化、编辑正文之前）里的偏移。换了规则后按它换算 `offset`，位置不会漂移；
+    /// 旧版本存的位置没有这一项，按 `offset` 用。
+    public var base: Int?
 
-    public init(spine: Int, offset: Int) {
+    public init(spine: Int, offset: Int, base: Int? = nil) {
         engine = "native"
         self.spine = spine
         self.offset = offset
+        self.base = base
     }
 
     public init?(json: String?) {

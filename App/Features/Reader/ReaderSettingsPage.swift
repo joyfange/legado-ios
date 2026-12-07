@@ -302,6 +302,7 @@ private struct ReaderThemeSettingsTab: View {
     @AppStorage("showFooterLine") private var showFooterLine = true
     @AppStorage("readerTipCustomFont") private var tipCustomFont = false
     @AppStorage("showsReviewBubbles") private var showsReviewBubbles = true
+    @AppStorage("epubTitleStyle") private var epubTitleStyle = false
 
     @State private var backgroundImage: UIImage?
     @State private var darkBackgroundImage: UIImage?
@@ -360,7 +361,12 @@ private struct ReaderThemeSettingsTab: View {
             switch only {
             case .titleStyle:
                 if isEPUB {
-                    ReaderSettingsFootnote(text: "EPUB 原书排版的章节标题按书里的样式（字号、颜色、对齐）显示，章节标题样式只作用于文字阅读（书源书籍、TXT）。")
+                    AppearanceGroup("EPUB", prominent: true) {
+                        AppearanceToggleRow(title: "EPUB 标题使用这里的样式", isOn: $epubTitleStyle)
+                        ReaderSettingsFootnote(text: epubTitleStyle
+                            ? "EPUB 的章节标题（h1～h3）按下面「简单样式」的位置、字号增量、加粗、颜色和上下间距显示；高级 CSS 模板只作用于文字阅读。"
+                            : "关闭时 EPUB 的章节标题按书里的样式（字号、颜色、对齐）显示。")
+                    }
                 }
                 titleSection
             case .headerFooter: tipSection
@@ -902,7 +908,7 @@ private struct ReaderThemeSettingsTab: View {
                         value: "行距 \(Int(lineSpacing)) · 段距 \(String(format: "%.1f", paragraphSpacing))")
             sectionLink(.layout, icon: "text.alignleft",
                         value: "缩进 \(indentBinding.wrappedValue) 字 · " + (centerText ? "居中" : (fullJustify ? "两端对齐" : "左对齐")))
-            sectionLink(.titleStyle, icon: "textformat.size", value: isEPUB ? "EPUB 按原书" : nil)
+            sectionLink(.titleStyle, icon: "textformat.size", value: isEPUB ? (epubTitleStyle ? "EPUB 用此样式" : "EPUB 按原书") : nil)
             sectionLink(.headerFooter, icon: "rectangle.topthird.inset.filled",
                         value: tipLayoutRevision >= 0 && ReaderTipLayoutStore.load().enabled ? "组件布局" : "经典")
         }
@@ -2069,7 +2075,7 @@ enum ReaderQuickStyleAction: String, Identifiable {
 struct ReaderQuickStylePanel: View {
     @Binding var pageAnimation: Int
     let tint: Color
-    /// 本地 EPUB（原书排版）：段评气泡、章节标题样式对它不生效，不显示这两个入口。
+    /// 本地 EPUB（原书排版）：段评气泡只来自书源，不显示这个入口；章节标题样式可以用在 EPUB 标题上。
     var isEPUB = false
     let onAction: (ReaderQuickStyleAction) -> Void
 
@@ -2254,10 +2260,11 @@ struct ReaderQuickStylePanel: View {
             tile(.spacing, title: "间距设置") { Image(systemName: "text.alignleft") }
             tile(.speech, title: "朗读设置") { Image(systemName: "speaker.wave.2") }
             tile(.highlight, title: "高亮设置") { Image(systemName: "highlighter") }
+            // 段评气泡来自书源的段评，本地 EPUB 没有段评，不显示这个入口。
             if !isEPUB {
                 tile(.bubble, title: "气泡设置") { Image(systemName: "text.bubble") }
-                tile(.titleStyle, title: "标题样式") { Text("格式").font(.system(size: 14, weight: .semibold)) }
             }
+            tile(.titleStyle, title: "标题样式") { Text("格式").font(.system(size: 14, weight: .semibold)) }
             tile(.headerFooter, title: "页眉页脚") { Image(systemName: "doc.text") }
             tile(.more, title: "更多设置") { Image(systemName: "ellipsis.circle") }
         }

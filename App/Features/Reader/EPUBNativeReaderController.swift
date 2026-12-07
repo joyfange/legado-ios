@@ -29,6 +29,8 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     var onSwipeUp: (() -> Void)?
     /// 正则高亮：给一个 spine 的文字算出高亮范围（阅读页提供，规则在阅读页那边）。
     var decorationProvider: ((String) -> [EPUBDecorationSpan])?
+    /// 长按正文：按住的词和它所在的段落（阅读页弹出「替换文字」）。
+    var onLongPressText: ((String, String) -> Void)?
     /// 停在新的一页：位置、所在章节（书的目录章节）、本章第几页（从 1 开始）、本章共几页、本章读到的比例。
     var onLocation: (EPUBReadingPosition, BookChapter?, Int, Int, Double) -> Void = { _, _, _, _, _ in }
 
@@ -39,6 +41,8 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     private var geometry: EPUBPageGeometry?
     /// 阅读位置锚点：翻页时更新；换排版设置时不变，所以反复调字号不会越跑越偏。
     private var anchor: EPUBReadingPosition
+    /// 锚点在书的原文里的偏移（替换净化 / 编辑正文之前）：换了规则重新排版后按它换算回显示文字的偏移。
+    private var anchorBase: Int?
     private var current = PageRef(spine: 0, page: 0)
     private var installedMode = -1
 
@@ -51,6 +55,11 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     private var interactive: (target: PageRef, direction: Int, incoming: EPUBPageView)?
     private lazy var panGesture = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
     private lazy var tapGesture = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+    private lazy var longPressGesture: UILongPressGestureRecognizer = {
+        let gesture = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+        gesture.minimumPressDuration = 0.45
+        return gesture
+    }()
     private lazy var swipeUpGesture: UISwipeGestureRecognizer = {
         let gesture = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipeUp(_:)))
         gesture.direction = .up
@@ -95,7 +104,8 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
             let publication = try EPUBPublication(url: url)
             self.publication = publication
             if let startPosition, publication.spine.indices.contains(startPosition.spine) {
-                anchor = startPosition
+                anchor = EPUBReadingPosition(spine: startPosition.spine, offset: startPosition.offset)
+                anchorBase = startPosition.base
             } else if let chapter = chapters.first(where: { $0.index == initialIndex }) ?? chapters.first,
                       let target = target(for: chapter, in: publication) {
                 anchor = target
@@ -131,6 +141,8 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
         swipeUpGesture.delegate = self
         swipeUpGesture.isEnabled = style.swipeUpExit && style.pageAnimation != 3
         view.addGestureRecognizer(swipeUpGesture)
+        longPressGesture.delegate = self
+        view.addGestureRecognizer(longPressGesture)
         view.accessibilityIdentifier = "reader.epub"
         clockTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -183,21 +195,25 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     /// 页面几何：页眉页脚按「页眉页脚边距」摆放（和文字阅读页一样，页眉在安全区下面、页脚在安全区上面），
     /// 页眉页脚一行的高度按页眉页脚字体算；正文区在页眉页脚之间再留出正文的上下边距。
     private func makeGeometry() -> EPUBPageGeometry {
+        // 和文字阅读页逐项对齐（同样的设置，正文出现在同样的位置）：
+        // - 页眉一行 = 页眉上边距 + 一行页眉字的高度 + 页眉下边距，从安全区顶部开始；页脚同理贴着安全区底部；
+        // - 正文区在页眉页脚之间，再留出正文上 / 下边距（文字阅读页是 UITextView 的 textContainerInset）；
+        // - 左右边距再加 4pt（文字阅读页 textContainer.lineFragmentPadding = 4）。
         let size = view.bounds.size
         let safe = view.safeAreaInsets
-        let band = max(ceil(style.tips.font.lineHeight) + 2, 14)
-        let top = max(safe.top, 8)
-        let bottom = max(safe.bottom, 6)
+        let band = max(ceil(style.tips.font.lineHeight), 12)
+        let top = safe.top
+        let bottom = safe.bottom
         let header = style.headerPadding
         let footer = style.footerPadding
-        let headerY = top + header.top
-        let footerY = size.height - bottom - footer.bottom - band
+        let headerY = top + max(header.top, 0)
+        let footerY = size.height - bottom - max(footer.bottom, 0) - band
         let headerBottom = style.showsHeader ? headerY + band + max(header.bottom, 0) : top
         let footerTop = style.showsFooter ? footerY - max(footer.top, 0) : size.height - bottom
-        let left = CGFloat(max(style.paddingLeft, 8))
-        let right = CGFloat(max(style.paddingRight, 8))
-        let contentTop = headerBottom + CGFloat(max(style.paddingTop, 0)) + 6
-        let contentBottom = footerTop - CGFloat(max(style.paddingBottom, 0)) - 6
+        let left = CGFloat(max(style.paddingLeft, 0)) + Self.lineFragmentPadding
+        let right = CGFloat(max(style.paddingRight, 0)) + Self.lineFragmentPadding
+        let contentTop = headerBottom + CGFloat(max(style.paddingTop, 0))
+        let contentBottom = footerTop - CGFloat(max(style.paddingBottom, 0))
         let content = CGRect(x: left, y: contentTop, width: max(size.width - left - right, 60),
                              height: max(contentBottom - contentTop, 80))
         return EPUBPageGeometry(
@@ -210,13 +226,17 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
         )
     }
 
+    /// 文字阅读页 UITextView 的 lineFragmentPadding（正文左右各缩进 4pt）。
+    static let lineFragmentPadding: CGFloat = 4
+
     private func makeTypesetting(_ geometry: EPUBPageGeometry) -> EPUBTypesetting {
         EPUBTypesetting(
             fontSize: style.fontSize, fontName: style.fontName, boldText: style.boldText,
             lineSpacing: style.lineSpacing, paragraphSpacing: style.paragraphSpacing, letterSpacing: style.letterSpacing,
             indentEm: style.indentEm, publisherStyles: style.publisherStyles, vertical: style.vertical,
             pageWidth: Double(geometry.contentRect.width), pageHeight: Double(geometry.contentRect.height),
-            textAlignment: style.textAlignment, lightText: style.lightText, textTransform: style.textTransform
+            textAlignment: style.textAlignment, lightText: style.lightText, textTransform: style.textTransform,
+            headingStyle: style.headingStyle, attributeTransform: style.fontTransform
         )
     }
 
@@ -225,7 +245,11 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
         guard let geometry else { return }
         let newTypesetting = makeTypesetting(geometry)
         if newTypesetting != typesetting {
-            if newTypesetting.textTransform != typesetting?.textTransform { decorationCache.removeAll() }
+            if newTypesetting.textTransform != typesetting?.textTransform {
+                decorationCache.removeAll()
+                // 文字变了（替换规则、编辑正文）：先记下锚点在原文里的位置，重新排版后换算回来，停在同一个字。
+                if anchorBase == nil, let old = layouts[anchor.spine] { anchorBase = old.content.offsetMap.backward(anchor.offset) }
+            }
             typesetting = newTypesetting
             layouts.removeAll()
             layoutOrder.removeAll()
@@ -233,7 +257,12 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
         guard let layout = layout(for: anchor.spine) ?? firstAvailableLayout() else { return }
         if let fragment = pendingFragment {
             pendingFragment = nil
+            anchorBase = nil
             anchor.offset = layout.content.anchors[fragment] ?? 0
+        }
+        if let base = anchorBase {
+            anchorBase = nil
+            if layout.spineIndex == anchor.spine { anchor.offset = min(layout.content.offsetMap.forward(base), max(layout.content.length - 1, 0)) }
         }
         anchor.spine = layout.spineIndex
         current = PageRef(spine: layout.spineIndex, page: layout.pageIndex(forOffset: anchor.offset))
@@ -480,7 +509,21 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     private func report() {
         guard let layout = layouts[current.spine] else { return }
         let chapter = bookChapter(spine: current.spine, offset: anchor.offset, layout: layout)
-        onLocation(anchor, chapter, current.page + 1, layout.pages.count, layout.fraction(ofPage: current.page))
+        onLocation(stamped(anchor), chapter, current.page + 1, layout.pages.count, layout.fraction(ofPage: current.page))
+    }
+
+    /// 存进书架 / 书签的位置：带上原文偏移（换了替换规则后仍能回到同一个字）。
+    func stamped(_ position: EPUBReadingPosition) -> EPUBReadingPosition {
+        guard let layout = layouts[position.spine] else { return position }
+        return EPUBReadingPosition(spine: position.spine, offset: position.offset, base: layout.content.offsetMap.backward(position.offset))
+    }
+
+    /// 读进来的位置：有原文偏移时按当前的替换规则换算成显示文字的偏移。
+    func resolved(_ position: EPUBReadingPosition) -> EPUBReadingPosition {
+        guard let base = position.base, let layout = layout(for: position.spine) else {
+            return EPUBReadingPosition(spine: position.spine, offset: position.offset)
+        }
+        return EPUBReadingPosition(spine: position.spine, offset: min(layout.content.offsetMap.forward(base), max(layout.content.length - 1, 0)))
     }
 
     /// 某个位置属于书里目录的哪一章（同一个 XHTML 里分了几章时按锚点区分）。
@@ -538,8 +581,10 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
         jump(to: EPUBReadingPosition(spine: spine, offset: offset))
     }
 
-    func jump(to position: EPUBReadingPosition) {
+    func jump(to target: EPUBReadingPosition) {
+        let position = resolved(target)
         guard let layout = layout(for: position.spine) else { return }
+        anchorBase = nil
         anchor = position
         current = PageRef(spine: position.spine, page: layout.pageIndex(forOffset: position.offset))
         if let interactive {
@@ -722,6 +767,7 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === longPressGesture { return onLongPressText != nil && !isMenuShown() }
         if gestureRecognizer === panGesture {
             let velocity = panGesture.velocity(in: view)
             return abs(velocity.x) > abs(velocity.y)
@@ -743,6 +789,7 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     // MARK: - 轻点
 
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+        if CACurrentMediaTime() - lastLongPress < 0.8 { return }
         if isMenuShown() {
             onMenu(false)
             return
@@ -770,6 +817,76 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
         case 0: onMenu(true)
         default: onAction(action)
         }
+    }
+
+    // MARK: - 长按（替换文字）
+
+    /// 刚长按过：松手时的轻点不再当作翻页 / 菜单。
+    private var lastLongPress: CFTimeInterval = 0
+
+    @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began, !isMenuShown(), let onLongPressText else { return }
+        lastLongPress = CACurrentMediaTime()
+        let point = gesture.location(in: view)
+        guard let pageView = visiblePageView(at: point),
+              let index = pageView.characterIndex(at: view.convert(point, to: pageView)),
+              let layout = pageView.layout else { return }
+        let text = layout.content.text
+        guard let pick = Self.pick(in: text, at: index) else { return }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        onLongPressText(pick.word, pick.paragraph)
+    }
+
+    /// 按住处的词（中文分词）和它所在的段落；按在空白、图片上返回 nil。
+    static func pick(in text: String, at index: Int) -> (word: String, paragraph: String)? {
+        let ns = text as NSString
+        guard index >= 0, index < ns.length else { return nil }
+        let unit = ns.character(at: index)
+        if unit == 0xFFFC || unit == 0x0A || unit == 0x2028 { return nil }
+        guard let wordRange = ReaderTextPick.wordRange(in: text, at: index) else { return nil }
+        let paragraphRange = ns.paragraphRange(for: NSRange(location: index, length: 0))
+        let clean: (String) -> String = { value in
+            value.replacingOccurrences(of: "\u{FFFC}", with: "").replacingOccurrences(of: "\u{2028}", with: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let word = clean(ns.substring(with: wordRange))
+        let paragraph = clean(ns.substring(with: paragraphRange))
+        guard !word.isEmpty, !paragraph.isEmpty else { return nil }
+        return (word, paragraph)
+    }
+
+    private func visiblePageView(at point: CGPoint) -> EPUBPageView? {
+        if style.pageAnimation == 3, let tableView {
+            let local = view.convert(point, to: tableView)
+            guard let indexPath = tableView.indexPathForRow(at: local), let cell = tableView.cellForRow(at: indexPath) else { return nil }
+            return cell.contentView.subviews.first as? EPUBPageView
+        }
+        if style.pageAnimation == 2 { return (pageController?.viewControllers?.first as? EPUBPageHostController)?.pageView }
+        return currentPageView
+    }
+
+    // MARK: - 页眉页脚编辑、编辑正文
+
+    /// 页眉、页脚两行在窗口里的位置（阅读页的页眉页脚拖动编辑层用，和文字阅读页同一套编辑器）。
+    func tipBandFrames() -> [Int: CGRect] {
+        guard isViewLoaded, let geometry = geometry ?? (view.bounds.width > 40 ? makeGeometry() : nil) else { return [:] }
+        return [0: view.convert(geometry.headerRect, to: nil), 1: view.convert(geometry.footerRect, to: nil)]
+    }
+
+    /// 翻到本章第一页（有章节标题、用「首页」那套页眉页脚）或第二页（正文页）。
+    func showChapterPage(first: Bool) {
+        guard let layout = layouts[current.spine] else { return }
+        let chapterStart = currentBookChapter?.startFragmentId.flatMap { layout.content.anchors[$0] } ?? 0
+        let firstPage = layout.pageIndex(forOffset: chapterStart)
+        let target = first ? firstPage : min(firstPage + 1, layout.pages.count - 1)
+        guard target != current.page, layout.pages.indices.contains(target) else { return }
+        jump(to: EPUBReadingPosition(spine: current.spine, offset: layout.pages[target].range.location))
+    }
+
+    /// 编辑正文：当前 spine 文件路径和显示的文字（已套用替换净化和以前的编辑）。
+    var editableContent: (path: String, text: String)? {
+        guard let publication, let layout = layouts[current.spine], publication.spine.indices.contains(current.spine) else { return nil }
+        return (publication.spine[current.spine].path, layout.content.text)
     }
 
     private func hitTest(at point: CGPoint) -> EPUBPageView.Hit {
@@ -819,10 +936,20 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     }
 
     private func showImage(_ run: EPUBImageRun) {
-        guard let publication, let data = try? publication.data(at: run.path) else { return }
+        guard let publication else { return }
+        var data: Data?
+        var ext = (run.path as NSString).pathExtension.isEmpty ? "img" : (run.path as NSString).pathExtension
+        if run.svgSource != nil || ext.lowercased() == "svg" {
+            // 矢量图：画成位图再全屏查看（图片查看器不能直接显示 SVG）。
+            data = publication.image(for: run, maxPixel: 2_048).flatMap { UIImage(cgImage: $0).pngData() }
+            ext = "png"
+        } else {
+            data = try? publication.data(at: run.path)
+        }
+        guard let data else { return }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("EPUBTap", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let name = EPUBInlineContent.key(book.bookUrl + "/" + run.path) + "." + ((run.path as NSString).pathExtension.isEmpty ? "img" : (run.path as NSString).pathExtension)
+        let name = EPUBInlineContent.key(book.bookUrl + "/" + run.path) + "." + ext
         let file = folder.appendingPathComponent(name)
         guard (try? data.write(to: file, options: .atomic)) != nil else { return }
         onImage(file)
@@ -872,7 +999,12 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
             if end > begin {
                 let from = max(start, begin)
                 let range = NSRange(location: from, length: end - from)
-                let raw = text.substring(with: range)
+                var raw = text.substring(with: range)
+                // 表格的一行是一个占位字符：读出各个单元格的文字。
+                if range.length == 1, let row = layout.content.attributedString.attribute(EPUBAttribute.tableRow, at: from, effectiveRange: nil) as? EPUBTableRow {
+                    raw = row.plainText
+                }
+                raw = raw
                     .replacingOccurrences(of: "\u{FFFC}", with: "")
                     .replacingOccurrences(of: "\u{2028}", with: " ")
                     .replacingOccurrences(of: "\r", with: " ")
@@ -891,7 +1023,7 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
         let text = layout.content.text as NSString
         var offset = page.range.location
         while offset < NSMaxRange(page.range), [0x0A, 0x20, 0x2028, 0x3000, 0xFFFC].contains(text.character(at: offset)) { offset += 1 }
-        return EPUBReadingPosition(spine: current.spine, offset: offset < NSMaxRange(page.range) ? offset : page.range.location)
+        return stamped(EPUBReadingPosition(spine: current.spine, offset: offset < NSMaxRange(page.range) ? offset : page.range.location))
     }
 
     /// 下一个有文字可读的 spine（跳过封面、插图页）。
@@ -1006,7 +1138,8 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     }
 
     /// 这个位置是否在当前显示的这一页上（书签按钮的状态）。
-    func isOnCurrentPage(_ position: EPUBReadingPosition) -> Bool {
+    func isOnCurrentPage(_ saved: EPUBReadingPosition) -> Bool {
+        let position = resolved(saved)
         guard position.spine == current.spine, let layout = layouts[current.spine], layout.pages.indices.contains(current.page) else { return false }
         return NSLocationInRange(position.offset, layout.pages[current.page].range)
             || (current.page == layout.pages.count - 1 && position.offset >= layout.pages[current.page].range.location)

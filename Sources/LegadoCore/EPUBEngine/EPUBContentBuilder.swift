@@ -30,13 +30,18 @@ public struct EPUBTypesetting: Sendable, Hashable {
     public var textAlignment: Int = 1
     /// 细体（阅读设置「字重 › 细体」）。
     public var lightText: Bool = false
-    /// 替换净化 + 繁简转换：逐个文字节点处理（换了规则才会改变文字，所以作为排版设置的一部分参与缓存比较）。
+    /// 繁简转换（逐个文字节点）+ 替换净化（整章纯文字上匹配、保留格式）+ 手动编辑正文（换了才会改变文字，所以作为排版设置的一部分参与缓存比较）。
     public var textTransform: EPUBTextTransformer?
+    /// 阅读设置「章节标题样式」覆盖书里的标题（h1～h3）样式；nil 按原书。
+    public var headingStyle: EPUBHeadingStyle?
+    /// 排版前对整章文字属性的调整（正则高亮规则里的字体 / 字号 / 字重：在分页前生效，分页按改过的字号算）。
+    public var attributeTransform: EPUBAttributeTransformer?
 
     public init(fontSize: Double = 18, fontName: String? = nil, boldText: Bool = false, lineSpacing: Double = 10,
                 paragraphSpacing: Double = 4, letterSpacing: Double = 0, indentEm: Double = 2,
                 publisherStyles: Bool = true, vertical: Bool = false, pageWidth: Double = 360, pageHeight: Double = 640,
-                textAlignment: Int = 1, lightText: Bool = false, textTransform: EPUBTextTransformer? = nil) {
+                textAlignment: Int = 1, lightText: Bool = false, textTransform: EPUBTextTransformer? = nil,
+                headingStyle: EPUBHeadingStyle? = nil, attributeTransform: EPUBAttributeTransformer? = nil) {
         self.fontSize = fontSize
         self.fontName = fontName
         self.boldText = boldText
@@ -51,22 +56,97 @@ public struct EPUBTypesetting: Sendable, Hashable {
         self.textAlignment = textAlignment
         self.lightText = lightText
         self.textTransform = textTransform
+        self.headingStyle = headingStyle
+        self.attributeTransform = attributeTransform
     }
 }
 
-/// 作用在 EPUB 文字上的文本处理（替换净化规则、繁简转换）。
-/// 引擎在把 XHTML 的每个文字节点放进排版前调用；`key` 描述规则内容，用来判断排版缓存是否还能用。
-public final class EPUBTextTransformer: @unchecked Sendable, Hashable {
-    public let key: String
-    private let transform: @Sendable (String) -> String
+/// 「章节标题样式」作用在 EPUB 标题（h1～h3）上的简单样式：位置、字号增量、加粗、颜色、上下间距。
+public struct EPUBHeadingStyle: Sendable, Hashable {
+    /// 0 左对齐、1 居中。
+    public var alignment: Int
+    /// 标题字号 = 正文字号 + 增量（和文字阅读页一致）。
+    public var sizeDelta: Double
+    public var bold: Bool
+    /// RGBA（0～1）；nil 跟随正文颜色。
+    public var color: [Double]?
+    public var topSpacing: Double
+    public var bottomSpacing: Double
 
-    public init(key: String, transform: @escaping @Sendable (String) -> String) {
+    public init(alignment: Int = 1, sizeDelta: Double = 4, bold: Bool = true, color: [Double]? = nil,
+                topSpacing: Double = 0, bottomSpacing: Double = 0) {
+        self.alignment = alignment
+        self.sizeDelta = sizeDelta
+        self.bold = bold
+        self.color = color
+        self.topSpacing = topSpacing
+        self.bottomSpacing = bottomSpacing
+    }
+
+    var cgColor: CGColor? {
+        guard let color, color.count >= 3 else { return nil }
+        return CGColor(colorSpace: CGColorSpaceCreateDeviceRGB(),
+                       components: [CGFloat(color[0]), CGFloat(color[1]), CGFloat(color[2]), CGFloat(color.count > 3 ? color[3] : 1)])
+    }
+}
+
+/// 排版前对整章属性的调整（不改文字，只改字体等属性；`key` 参与排版缓存比较）。
+public final class EPUBAttributeTransformer: @unchecked Sendable, Hashable {
+    public let key: String
+    private let transform: @Sendable (NSMutableAttributedString) -> Void
+
+    public init(key: String, transform: @escaping @Sendable (NSMutableAttributedString) -> Void) {
         self.key = key
         self.transform = transform
     }
 
+    public func apply(_ string: NSMutableAttributedString) {
+        guard string.length > 0 else { return }
+        transform(string)
+    }
+
+    public static func == (lhs: EPUBAttributeTransformer, rhs: EPUBAttributeTransformer) -> Bool { lhs.key == rhs.key }
+    public func hash(into hasher: inout Hasher) { hasher.combine(key) }
+}
+
+/// 作用在 EPUB 文字上的文本处理：
+/// - `transform`：逐个文字节点调用（繁简转换这类逐字处理）；
+/// - `replacer`：替换净化规则，整章转成文字后在纯文字上匹配（规则可以跨越 <b>、<span> 等格式标签），
+///   替换时保留原来的格式，`@js:` 规则用脚本引擎逐处计算；
+/// - `edits`：「编辑正文」保存的改动（按 spine 文件路径），在替换净化之后套用。
+/// `key` 描述以上全部内容，用来判断排版缓存是否还能用。
+public final class EPUBTextTransformer: @unchecked Sendable, Hashable {
+    public let key: String
+    private let transform: (@Sendable (String) -> String)?
+    public let replacer: EPUBContentReplacer?
+    public let edits: [String: [[EPUBTextEdit]]]
+
+    public init(key: String, transform: @escaping @Sendable (String) -> String) {
+        self.key = key
+        self.transform = transform
+        replacer = nil
+        edits = [:]
+    }
+
+    public init(key: String, node: (@Sendable (String) -> String)?, replacer: EPUBContentReplacer?,
+                edits: [String: [[EPUBTextEdit]]] = [:]) {
+        self.key = key
+        transform = node
+        self.replacer = replacer
+        self.edits = edits
+    }
+
+    /// 整段文字（标题、注释、页眉）：逐字处理 + 替换净化（不含 `@js:` 规则）。
     public func apply(_ text: String) -> String {
         guard !text.isEmpty else { return text }
+        var value = transform?(text) ?? text
+        if let replacer { value = replacer.applyPlain(value) }
+        return value
+    }
+
+    /// 单个文字节点：只做逐字处理。
+    public func applyNode(_ text: String) -> String {
+        guard !text.isEmpty, let transform else { return text }
         return transform(text)
     }
 
@@ -84,13 +164,58 @@ public final class EPUBImageRun: NSObject, @unchecked Sendable {
     /// 整页图片铺满整个屏幕（CSS background-size: cover 的卷首图）；否则按整页等比完整显示。
     public let fill: Bool
     public let alt: String
+    /// 正文里直接写的 <svg>（不是图片文件）：SVG 源码，绘制时由 EPUBSVGRenderer 画成位图。
+    public let svgSource: String?
 
-    init(path: String, size: CGSize, fullPage: Bool, fill: Bool = false, alt: String) {
+    init(path: String, size: CGSize, fullPage: Bool, fill: Bool = false, alt: String, svgSource: String? = nil) {
         self.path = path
         self.size = size
         self.fullPage = fullPage
         self.fill = fill
         self.alt = alt
+        self.svgSource = svgSource
+    }
+}
+
+/// 表格的一行（占位字符 U+FFFC 上的属性）：每个单元格是一段排好样式的文字，按列宽画成网格。
+/// 一行一个占位字符，长表格可以按行分页。
+public final class EPUBTableRow: NSObject, @unchecked Sendable {
+    public struct Cell: @unchecked Sendable {
+        public let text: NSAttributedString
+        /// 单元格在行内的横向位置和宽度（pt）。
+        public let x: CGFloat
+        public let width: CGFloat
+        public let background: CGColor?
+        public let header: Bool
+    }
+
+    public let cells: [Cell]
+    public let width: CGFloat
+    public let height: CGFloat
+    /// 单元格四周留白（pt）。
+    public let padding: CGFloat
+    /// 画网格线（书里的表格有边框时）。
+    public let bordered: Bool
+    public let borderColor: CGColor?
+    public let isFirst: Bool
+    public let isLast: Bool
+
+    init(cells: [Cell], width: CGFloat, height: CGFloat, padding: CGFloat, bordered: Bool, borderColor: CGColor?,
+         isFirst: Bool, isLast: Bool) {
+        self.cells = cells
+        self.width = width
+        self.height = height
+        self.padding = padding
+        self.bordered = bordered
+        self.borderColor = borderColor
+        self.isFirst = isFirst
+        self.isLast = isLast
+    }
+
+    /// 全部单元格的文字（朗读、复制用）。
+    public var plainText: String {
+        cells.map { $0.text.string.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }.joined(separator: "　")
     }
 }
 
@@ -119,6 +244,12 @@ public enum EPUBAttribute {
     public static var strike: NSAttributedString.Key { NSAttributedString.Key("LegadoEPUBStrike") }
     /// 书里 CSS 给行内文字的 background-color（CGColor）。
     public static var background: NSAttributedString.Key { NSAttributedString.Key("LegadoEPUBBackground") }
+    /// 表格的一行（EPUBTableRow）。
+    public static var tableRow: NSAttributedString.Key { NSAttributedString.Key("LegadoEPUBTableRow") }
+    /// 字体没有粗体字形时的「伪粗体」：再错开这么多 pt 画一遍（NSNumber）。
+    public static var syntheticBold: NSAttributedString.Key { NSAttributedString.Key("LegadoEPUBSyntheticBold") }
+    /// 书里 CSS 的 text-decoration-style：1 双线、2 点线、3 虚线、4 波浪线（NSNumber）。
+    public static var decorationStyle: NSAttributedString.Key { NSAttributedString.Key("LegadoEPUBDecorationStyle") }
     static var font: NSAttributedString.Key { NSAttributedString.Key(kCTFontAttributeName as String) }
     static var foregroundFromContext: NSAttributedString.Key { NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String) }
     static var foreground: NSAttributedString.Key { NSAttributedString.Key(kCTForegroundColorAttributeName as String) }
@@ -141,14 +272,19 @@ public final class EPUBChapterContent: @unchecked Sendable {
     /// 必须从新页开始的位置（page-break-before、整页图片）。
     public let breaks: [Int]
     public let title: String
+    /// 替换净化、编辑正文造成的偏移变化：书的原文偏移（base）↔ 显示文字的偏移。
+    /// 阅读位置同时记 base，换了规则后仍回到同一个字。
+    public let offsetMap: EPUBOffsetMap
 
-    init(spineIndex: Int, path: String, attributedString: NSAttributedString, anchors: [String: Int], breaks: [Int], title: String) {
+    init(spineIndex: Int, path: String, attributedString: NSAttributedString, anchors: [String: Int], breaks: [Int], title: String,
+         offsetMap: EPUBOffsetMap = EPUBOffsetMap()) {
         self.spineIndex = spineIndex
         self.path = path
         self.attributedString = attributedString
         self.anchors = anchors
         self.breaks = breaks
         self.title = title
+        self.offsetMap = offsetMap
     }
 
     public var text: String { attributedString.string }
@@ -166,10 +302,11 @@ public enum EPUBContentBuilder {
 
     public static func build(html: String, path: String, spineIndex: Int = 0, publication: EPUBPublication? = nil,
                              typesetting: EPUBTypesetting) -> EPUBChapterContent {
-        let builder = Builder(path: path, publication: publication, typesetting: typesetting)
+        let builder = Builder(path: path, spineIndex: spineIndex, publication: publication, typesetting: typesetting)
         builder.run(html: html)
         return EPUBChapterContent(spineIndex: spineIndex, path: path, attributedString: builder.result(),
-                                  anchors: builder.anchors, breaks: builder.breaks.sorted(), title: builder.title)
+                                  anchors: builder.anchors, breaks: builder.breaks.sorted(), title: builder.title,
+                                  offsetMap: builder.offsetMap)
     }
 
     /// 注释链接指向的文字（弹窗显示用）。
@@ -204,18 +341,31 @@ public enum EPUBContentBuilder {
         var fontPath: String?
         /// 包含块的宽度（pt）：子元素的百分比宽度按它算（div 宽 45% 里的 img 宽 100% = 版心的 45%）。
         var containerWidth: Double = 0
+        /// CSS text-emphasis 的着重号（•、﹅…）；nil 没有。
+        var emphasis: String?
+        /// 着重号在字下面（text-emphasis-position: under，中文书常用）。
+        var emphasisUnder = false
+        /// text-decoration-style：0 实线、1 双线、2 点线、3 虚线、4 波浪线。
+        var decorationStyle = 0
     }
 
     enum Display { case block, inline, none, listItem }
 
     final class Builder {
         let path: String
+        let spineIndex: Int
         let publication: EPUBPublication?
         let typesetting: EPUBTypesetting
         let output = NSMutableAttributedString()
         var anchors: [String: Int] = [:]
         var breaks: Set<Int> = []
         var title = ""
+        /// 替换净化、编辑正文造成的偏移变化。
+        var offsetMap = EPUBOffsetMap()
+        /// 正文里直接写的 <svg> 的序号（生成唯一的图片键）。
+        private var inlineSVGCount = 0
+        /// 着重号用的注音对象（每种着重号两个，相邻的字轮流用，免得合成一个注音）。
+        private var emphasisAnnotations: [String: [CTRubyAnnotation]] = [:]
         var sheet = EPUBStyleSheet()
         /// 第一个外部样式表的路径（背景图 url 相对它解析）。
         var sheetBasePath: String?
@@ -233,10 +383,11 @@ public enum EPUBContentBuilder {
         private var fontCache: [String: CTFont] = [:]
         private var listCounters: [Int] = []
 
-        enum ParagraphKind { case text, heading, image }
+        enum ParagraphKind { case text, heading, image, table }
 
-        init(path: String, publication: EPUBPublication?, typesetting: EPUBTypesetting) {
+        init(path: String, spineIndex: Int = 0, publication: EPUBPublication?, typesetting: EPUBTypesetting) {
             self.path = path
+            self.spineIndex = spineIndex
             self.publication = publication
             self.typesetting = typesetting
         }
@@ -284,7 +435,12 @@ public enum EPUBContentBuilder {
             guard let body = doc.body() else { return }
             // 只有一张图、没有文字的页面（封面、插图页）按整页显示。
             let text = ((try? body.text()) ?? "").trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{00A0}\u{3000}")))
-            let imageCount = ((try? body.select("img, image").array()) ?? []).count
+            // 图片数：<img> / <image>，加上没有内嵌图片、自己画图形的 <svg>。
+            let drawnSVGs = ((try? body.select("svg").array()) ?? []).filter { svg in
+                ((try? svg.select("image, img").array().count) ?? 0) == 0
+                    && ((try? svg.select("path, rect, circle, ellipse, line, polyline, polygon").array().count) ?? 0) > 0
+            }
+            let imageCount = ((try? body.select("img, image").array()) ?? []).count + drawnSVGs.count
             fullPageImage = text.isEmpty && imageCount == 1
             var style = Style()
             style.containerWidth = typesetting.pageWidth
@@ -302,13 +458,45 @@ public enum EPUBContentBuilder {
                 endParagraph()
             }
             // 去掉结尾多余的换行
-            while output.length > 0, output.mutableString.character(at: output.length - 1) == 0x0A {
-                output.deleteCharacters(in: NSRange(location: output.length - 1, length: 1))
+            trimTrailingNewlines()
+            // 替换净化（整章纯文字上匹配，保留格式）和编辑正文：锚点、分页点跟着换算。
+            applyTextChanges()
+            trimTrailingNewlines()
+            if output.length == 0 {
+                appendText(title.isEmpty ? " " : title, style: style)
+                endParagraph()
+                trimTrailingNewlines()
             }
+            // 正则高亮的字体 / 字号：分页前改好，分页按新字号算。
+            typesetting.attributeTransform?.apply(output)
             if !typesetting.vertical { EPUBCJKRules.compressPunctuation(in: output, letterSpacing: typesetting.letterSpacing) }
         }
 
         func result() -> NSAttributedString { output.copy() as? NSAttributedString ?? NSAttributedString() }
+
+        private func trimTrailingNewlines() {
+            while output.length > 0, output.mutableString.character(at: output.length - 1) == 0x0A {
+                output.deleteCharacters(in: NSRange(location: output.length - 1, length: 1))
+            }
+        }
+
+        /// 替换净化 + 编辑正文：在整章文字上改，记下偏移变化，锚点和强制分页点换算到新文字。
+        private func applyTextChanges() {
+            guard let transform = typesetting.textTransform, output.length > 0 else { return }
+            var passes: [[EPUBOffsetMap.Edit]] = []
+            if let replacer = transform.replacer {
+                passes += replacer.apply(to: output, title: title, path: path, spineIndex: spineIndex)
+            }
+            for group in transform.edits[path] ?? [] {
+                let pass = EPUBTextDiff.apply(group, to: output)
+                if !pass.isEmpty { passes.append(pass) }
+            }
+            offsetMap = EPUBOffsetMap(passes: passes)
+            guard !offsetMap.isIdentity else { return }
+            let map = offsetMap
+            anchors = anchors.mapValues { map.forward($0) }
+            breaks = Set(breaks.map { map.forward($0) })
+        }
 
         /// body / html / body 下唯一的容器上声明的背景图（书内路径）以及是否 cover 铺满。
         private func backgroundImagePath(body: Element) -> (path: String, cover: Bool)? {
@@ -365,6 +553,15 @@ public enum EPUBContentBuilder {
             if display == .none { return }
             var child = style
             apply(declarations, tag: tag, to: &child)
+            // 阅读设置「章节标题样式」覆盖书里 h1～h3 的样式（字号、加粗、颜色、对齐）。
+            let overridesHeading = typesetting.headingStyle != nil && ["h1", "h2", "h3"].contains(tag)
+            if overridesHeading, let heading = typesetting.headingStyle {
+                child.scale = max(base + heading.sizeDelta, 5) / base
+                child.bold = heading.bold
+                if let color = heading.cgColor { child.color = color }
+                child.alignment = heading.alignment == 1 ? .center : .left
+                child.indentEm = 0
+            }
 
             recordAnchor(element)
             let breakBefore = ["page-break-before", "break-before"].contains { key in
@@ -388,7 +585,13 @@ public enum EPUBContentBuilder {
             case "svg":
                 if let image = ((try? element.select("image, img").first()) ?? nil) {
                     handleImage(image, tag: image.tagName().lowercased(), style: child, declarations: declarations, displayBlock: true)
+                } else {
+                    // 直接写在正文里的矢量图（花饰、分隔线、简单插图）：按图片排，绘制时画成位图。
+                    handleInlineSVG(element, style: child, declarations: declarations, displayBlock: display == .block)
                 }
+                return
+            case "table" where !typesetting.vertical:
+                handleTable(element, style: child, declarations: declarations, depth: depth)
                 return
             case "ruby":
                 handleRuby(element, style: child)
@@ -408,7 +611,11 @@ public enum EPUBContentBuilder {
 
             if display == .block || display == .listItem {
                 endParagraph()
-                pendingMargin = max(pendingMargin, margin(declarations["margin-top"], scale: child.scale))
+                if overridesHeading, let heading = typesetting.headingStyle {
+                    pendingMargin = max(pendingMargin, heading.topSpacing)
+                } else {
+                    pendingMargin = max(pendingMargin, margin(declarations["margin-top"], scale: child.scale))
+                }
                 if breakBefore, output.length > 0 { breaks.insert(output.length) }
                 var blockStyle = child
                 if let width = declarations["width"]?.lowercased(), !["img", "image", "svg"].contains(tag) {
@@ -440,7 +647,11 @@ public enum EPUBContentBuilder {
                 visitBlock(element, style: blockStyle, depth: depth, heading: headingLevel != nil)
                 endParagraph()
                 if isList { _ = listCounters.popLast() }
-                pendingMargin = max(pendingMargin, margin(declarations["margin-bottom"], scale: child.scale))
+                if overridesHeading, let heading = typesetting.headingStyle {
+                    pendingMargin = max(pendingMargin, heading.bottomSpacing)
+                } else {
+                    pendingMargin = max(pendingMargin, margin(declarations["margin-bottom"], scale: child.scale))
+                }
                 if breakAfter { breaks.insert(output.length) }
             } else {
                 if tag == "a", let href = try? element.attr("href"), !href.isEmpty {
@@ -504,8 +715,23 @@ public enum EPUBContentBuilder {
                 }
             }
             if let align = try? element.attr("align"), !align.isEmpty, result["text-align"] == nil { result["text-align"] = align }
+            // 逻辑属性（margin-inline-start…）换成对应的物理方向（横排、从左到右）。
+            for (logical, physical) in Self.logicalProperties {
+                guard let value = result[logical] else { continue }
+                if let existing = result[physical], !["0", "0px", "0em", "0pt", "0%"].contains(existing.lowercased()) { continue }
+                result[physical] = value
+            }
             return result
         }
+
+        static let logicalProperties: [(String, String)] = [
+            ("margin-inline-start", "margin-left"), ("margin-inline-end", "margin-right"),
+            ("padding-inline-start", "padding-left"), ("padding-inline-end", "padding-right"),
+            ("margin-block-start", "margin-top"), ("margin-block-end", "margin-bottom"),
+            ("padding-block-start", "padding-top"), ("padding-block-end", "padding-bottom"),
+            ("-webkit-margin-start", "margin-left"), ("-webkit-margin-end", "margin-right"),
+            ("-webkit-margin-before", "margin-top"), ("-webkit-margin-after", "margin-bottom")
+        ]
 
         static func defaults(_ tag: String) -> [String: String] {
             switch tag {
@@ -514,7 +740,8 @@ public enum EPUBContentBuilder {
             case "h3": return ["font-size": "1.17em", "font-weight": "bold", "margin-top": "0.5em", "margin-bottom": "0.4em"]
             case "h4": return ["font-size": "1.05em", "font-weight": "bold", "margin-top": "0.4em", "margin-bottom": "0.3em"]
             case "h5", "h6": return ["font-weight": "bold", "margin-top": "0.3em", "margin-bottom": "0.3em"]
-            case "b", "strong", "th": return ["font-weight": "bold"]
+            case "b", "strong": return ["font-weight": "bold"]
+            case "th": return ["font-weight": "bold", "text-align": "center"]
             case "i", "em", "cite", "var", "dfn": return ["font-style": "italic"]
             case "u", "ins": return ["text-decoration": "underline"]
             case "sup": return ["vertical-align": "super", "font-size": "0.75em"]
@@ -601,6 +828,15 @@ public enum EPUBContentBuilder {
             if let decoration = declarations["text-decoration"]?.lowercased() ?? declarations["text-decoration-line"]?.lowercased() {
                 style.underline = decoration.contains("underline")
                 style.strike = decoration.contains("line-through")
+                if let kind = Self.decorationStyle(declarations["text-decoration-style"]?.lowercased() ?? decoration) { style.decorationStyle = kind }
+            } else if let kind = Self.decorationStyle(declarations["text-decoration-style"]?.lowercased()) {
+                style.decorationStyle = kind
+            }
+            if let emphasis = Self.emphasisMark(declarations, vertical: typesetting.vertical) {
+                style.emphasis = emphasis.isEmpty ? nil : emphasis
+                let position = (declarations["text-emphasis-position"] ?? declarations["-webkit-text-emphasis-position"] ?? "").lowercased()
+                // 中文书的着重号习惯放在字下面；没写位置时横排放下面（CSS 对 zh 的建议），竖排放右边。
+                style.emphasisUnder = position.isEmpty ? !typesetting.vertical : position.contains("under") || position.contains("left")
             }
             if typesetting.publisherStyles, !Self.blockTags.contains(tag),
                let value = declarations["background-color"] ?? declarations["background"].flatMap({ $0.contains("url(") ? nil : $0 }) {
@@ -613,6 +849,40 @@ public enum EPUBContentBuilder {
             if let white = declarations["white-space"]?.lowercased() {
                 style.preformatted = white.hasPrefix("pre")
             }
+        }
+
+        /// text-decoration-style（或 text-decoration 简写里的样式词）。
+        static func decorationStyle(_ value: String?) -> Int? {
+            guard let value, !value.isEmpty else { return nil }
+            if value.contains("double") { return 1 }
+            if value.contains("dotted") { return 2 }
+            if value.contains("dashed") { return 3 }
+            if value.contains("wavy") { return 4 }
+            if value.contains("solid") { return 0 }
+            return nil
+        }
+
+        /// CSS text-emphasis / text-emphasis-style（含 -webkit- 前缀）对应的着重号；"" 表示 none；nil 表示没写。
+        static func emphasisMark(_ declarations: [String: String], vertical: Bool) -> String? {
+            guard let raw = declarations["text-emphasis-style"] ?? declarations["-webkit-text-emphasis-style"]
+                    ?? declarations["text-emphasis"] ?? declarations["-webkit-text-emphasis"] else { return nil }
+            let value = raw.trimmingCharacters(in: .whitespaces)
+            let lower = value.lowercased()
+            if lower.hasPrefix("none") || lower == "initial" || lower == "unset" { return "" }
+            // 引号里的自定义字符。
+            if let quote = value.first(where: { $0 == "\"" || $0 == "'" }),
+               let start = value.firstIndex(of: quote), let end = value[value.index(after: start)...].firstIndex(of: quote),
+               value.index(after: start) < end {
+                return String(value[value.index(after: start)..<end].prefix(1))
+            }
+            let open = lower.contains("open")
+            if lower.contains("sesame") { return open ? "﹆" : "﹅" }
+            if lower.contains("double-circle") { return open ? "◎" : "◉" }
+            if lower.contains("triangle") { return open ? "△" : "▲" }
+            if lower.contains("circle") { return open ? "○" : "●" }
+            if lower.contains("dot") { return open ? "◦" : "•" }
+            if lower.contains("filled") || open { return vertical ? (open ? "﹆" : "﹅") : (open ? "◦" : "•") }
+            return nil
         }
 
         /// CSS 颜色。接近黑色 / 白色的颜色不用（交给主题的文字颜色，夜间主题才看得清）。
@@ -722,6 +992,14 @@ public enum EPUBContentBuilder {
             }
             if style.underline { attributes[EPUBAttribute.underline] = NSNumber(value: CTUnderlineStyle.single.rawValue) }
             if style.strike { attributes[EPUBAttribute.strike] = true }
+            if (style.underline || style.strike), style.decorationStyle != 0 {
+                attributes[EPUBAttribute.decorationStyle] = NSNumber(value: style.decorationStyle)
+            }
+            if style.bold || typesetting.boldText, let ctFont = attributes[EPUBAttribute.font],
+               !CTFontGetSymbolicTraits(ctFont as! CTFont).contains(.traitBold) {
+                // 字体没有粗体字形（导入的单字重字体、书里的子集字体）：画两遍模拟粗体。
+                attributes[EPUBAttribute.syntheticBold] = NSNumber(value: Double(CTFontGetSize(ctFont as! CTFont)) * 0.045)
+            }
             if let background = style.background { attributes[EPUBAttribute.background] = background }
             if style.superscript != 0 { attributes[EPUBAttribute.superscript] = NSNumber(value: style.superscript) }
             if typesetting.vertical { attributes[EPUBAttribute.verticalForms] = true }
@@ -776,6 +1054,8 @@ public enum EPUBContentBuilder {
             var alignment: CTTextAlignment
             var indent: Double = 0
             switch paragraphKind {
+            case .table:
+                alignment = .left
             case .image:
                 alignment = .center
             case .heading:
@@ -793,20 +1073,23 @@ public enum EPUBContentBuilder {
                     indent = typesetting.indentEm * fontSize
                 }
             }
-            var lineSpacing = paragraphKind == .image ? 0 : typesetting.lineSpacing
+            var lineSpacing = paragraphKind == .image || paragraphKind == .table ? 0 : typesetting.lineSpacing
             if paragraphHasRuby { lineSpacing += fontSize * 0.45 }
             let before = paragraphKind == .image ? min(pendingMargin, 8) : pendingMargin
+            var after = paragraphKind == .image ? 4 : typesetting.paragraphSpacing
+            // 表格的行紧挨着（网格线连成一片），最后一行之后才留段距。
+            if paragraphKind == .table { after = tableRowIsLast ? max(typesetting.paragraphSpacing, 6) : 0 }
             return EPUBContentBuilder.paragraphStyle(
                 alignment: alignment, firstIndent: CGFloat(indent + style.leftPt), headIndent: CGFloat(style.leftPt),
                 tailIndent: CGFloat(style.rightPt), lineSpacing: CGFloat(lineSpacing),
-                spacingBefore: CGFloat(before), spacingAfter: CGFloat(paragraphKind == .image ? 4 : typesetting.paragraphSpacing)
+                spacingBefore: CGFloat(before), spacingAfter: CGFloat(after)
             )
         }
 
         // MARK: 文字
 
         private func appendText(_ source: String, style: Style) {
-            let raw = typesetting.textTransform?.apply(source) ?? source
+            let raw = typesetting.textTransform?.applyNode(source) ?? source
             var text: String
             if style.preformatted {
                 text = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: "\u{2028}")
@@ -840,8 +1123,40 @@ public enum EPUBContentBuilder {
                 }
             }
             guard !text.isEmpty else { return }
-            output.append(NSAttributedString(string: text, attributes: textAttributes(style)))
+            if let mark = style.emphasis {
+                output.append(emphasized(text, mark: mark, under: style.emphasisUnder, attributes: textAttributes(style)))
+            } else {
+                output.append(NSAttributedString(string: text, attributes: textAttributes(style)))
+            }
             lastWasSpace = text.hasSuffix(" ")
+        }
+
+        /// 着重号（CSS text-emphasis）：每个字（不含空白、标点）挂一个只有着重号的注音，
+        /// CoreText 负责摆位置、给有着重号的行留出空间，横排、竖排都能画（参考 Yuedu-reader 的做法，自行实现）。
+        private func emphasized(_ text: String, mark: String, under: Bool, attributes: [NSAttributedString.Key: Any]) -> NSAttributedString {
+            let result = NSMutableAttributedString(string: text, attributes: attributes)
+            let key = "\(mark)|\(under)"
+            if emphasisAnnotations[key] == nil {
+                let rubyAttributes = [kCTRubyAnnotationSizeFactorAttributeName: NSNumber(value: 0.5)] as CFDictionary
+                let position: CTRubyPosition = under ? .after : .before
+                emphasisAnnotations[key] = (0..<2).map { _ in
+                    CTRubyAnnotationCreateWithAttributes(.center, .none, position, mark as CFString, rubyAttributes)
+                }
+            }
+            guard let pair = emphasisAnnotations[key], pair.count == 2 else { return result }
+            let skip = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters).union(.symbols)
+                .union(CharacterSet(charactersIn: "\u{3000}\u{00A0}\u{FFFC}"))
+            let ns = text as NSString
+            var toggle = false
+            var marked = false
+            ns.enumerateSubstrings(in: NSRange(location: 0, length: ns.length), options: .byComposedCharacterSequences) { substring, range, _, _ in
+                guard let substring, substring.unicodeScalars.contains(where: { !skip.contains($0) }) else { return }
+                result.addAttribute(EPUBAttribute.ruby, value: toggle ? pair[1] : pair[0], range: range)
+                toggle.toggle()
+                marked = true
+            }
+            if marked { paragraphHasRuby = true }
+            return result
         }
 
         private func appendRaw(_ text: String, style: Style) {
@@ -901,6 +1216,219 @@ public enum EPUBContentBuilder {
             var natural = CGSize(width: 300, height: 400)
             if let size = publication?.imageSize(at: ref.path), size.width > 0, size.height > 0 { natural = size }
             guard publication == nil || publication!.contains(ref.path) else { return }
+            placeImage(path: ref.path, natural: natural, svgSource: nil, alt: alt, style: style,
+                       declarations: declarations, displayBlock: displayBlock)
+        }
+
+        /// 正文里的 <svg>：没有图形元素时跳过；有就记下源码，按 width / height / viewBox 的大小当图片排。
+        private func handleInlineSVG(_ element: Element, style: Style, declarations: [String: String], displayBlock: Bool) {
+            let drawable = (try? element.select("path, rect, circle, ellipse, line, polyline, polygon").array().count) ?? 0
+            guard drawable > 0, let source = try? element.outerHtml(), source.utf8.count < 400_000 else { return }
+            recordAnchor(element)
+            let natural = EPUBSVGRenderer.intrinsicSize(source) ?? CGSize(width: 300, height: 150)
+            inlineSVGCount += 1
+            let key = "\(path)#svg-\(inlineSVGCount)"
+            let alt = (try? element.select("title").first()?.text()) ?? ""
+            placeImage(path: key, natural: natural, svgSource: source, alt: alt, style: style,
+                       declarations: declarations, displayBlock: displayBlock)
+        }
+
+        // MARK: 表格
+
+        private var tableRowIsLast = false
+
+        /// 表格：每行排成一个占位字符（EPUBTableRow），单元格各自按书里的样式排好文字，按列宽画成网格；
+        /// 列宽按单元格内容的自然宽度分配，放不下时按比例压缩、单元格内自动换行。
+        /// 竖排时仍按原来的方式（单元格依次排成文字）。
+        private func handleTable(_ table: Element, style: Style, declarations: [String: String], depth: Int) {
+            endParagraph()
+            pendingMargin = max(pendingMargin, margin(declarations["margin-top"], scale: style.scale))
+            var rows: [Element] = []
+            var caption: Element?
+            for child in table.children().array() {
+                switch child.tagName().lowercased() {
+                case "tr": rows.append(child)
+                case "thead", "tbody", "tfoot":
+                    rows += child.children().array().filter { $0.tagName().lowercased() == "tr" }
+                case "caption": caption = child
+                default: break
+                }
+            }
+            // 表格里的锚点都指到表格开头。
+            for element in ((try? table.select("[id], [name]").array()) ?? []) { recordAnchor(element) }
+            if let caption { visit(caption, style: style, depth: depth + 1) }
+            endParagraph()
+            let available = CGFloat(max(min(style.containerWidth > 0 ? style.containerWidth : typesetting.pageWidth, typesetting.pageWidth)
+                                        - style.leftPt - style.rightPt, 40))
+            let padding = CGFloat(max(base * 0.3, 3))
+            let border = Self.tableHasBorder(table, declarations: declarations, sheet: typesetting.publisherStyles ? sheet : nil)
+
+            struct RawCell {
+                var text: NSAttributedString
+                var span: Int
+                var header: Bool
+                var background: CGColor?
+                var natural: CGFloat
+            }
+            var grid: [[RawCell]] = []
+            var cellTypesetting = typesetting
+            cellTypesetting.indentEm = 0
+            cellTypesetting.paragraphSpacing = 0
+            cellTypesetting.lineSpacing = typesetting.lineSpacing * 0.4
+            cellTypesetting.headingStyle = nil
+            for row in rows.prefix(400) {
+                let rowDeclarations = self.declarations(for: row, tag: "tr")
+                var rowStyle = style
+                apply(rowDeclarations, tag: "tr", to: &rowStyle)
+                let rowBackground = typesetting.publisherStyles ? (rowDeclarations["background-color"] ?? rowDeclarations["background"]).flatMap { Self.color($0) } : nil
+                var cells: [RawCell] = []
+                for cell in row.children().array() where ["td", "th"].contains(cell.tagName().lowercased()) {
+                    let tag = cell.tagName().lowercased()
+                    let cellDeclarations = self.declarations(for: cell, tag: tag)
+                    var cellStyle = rowStyle
+                    apply(cellDeclarations, tag: tag, to: &cellStyle)
+                    cellStyle.leftPt = 0
+                    cellStyle.rightPt = 0
+                    cellStyle.indentEm = 0
+                    cellStyle.containerWidth = Double(available)
+                    let sub = Builder(path: path, spineIndex: spineIndex, publication: publication, typesetting: cellTypesetting)
+                    sub.sheet = sheet
+                    sub.sheetBasePath = sheetBasePath
+                    let text = sub.renderCell(cell, style: cellStyle, depth: depth + 1)
+                    let span = min(max(Int((try? cell.attr("colspan")) ?? "") ?? 1, 1), 20)
+                    let background = typesetting.publisherStyles
+                        ? (cellDeclarations["background-color"] ?? cellDeclarations["background"]).flatMap { Self.color($0) } ?? rowBackground
+                        : nil
+                    cells.append(RawCell(text: text, span: span, header: tag == "th", background: background,
+                                         natural: Self.naturalWidth(text) + padding * 2))
+                }
+                if !cells.isEmpty { grid.append(cells) }
+            }
+            guard !grid.isEmpty else {
+                // 没有单元格的表格：按普通块排。
+                visitChildren(of: table, style: style, depth: depth)
+                endParagraph()
+                return
+            }
+            let columns = grid.map { $0.reduce(0) { $0 + $1.span } }.max() ?? 1
+            var widths = [CGFloat](repeating: padding * 2 + CGFloat(base), count: columns)
+            for cells in grid {
+                var column = 0
+                for cell in cells {
+                    if cell.span == 1, column < columns { widths[column] = max(widths[column], cell.natural) }
+                    column += cell.span
+                }
+            }
+            // 跨列单元格放不下时，把差额平均加到它跨的列上。
+            for cells in grid {
+                var column = 0
+                for cell in cells {
+                    let end = min(column + cell.span, columns)
+                    if cell.span > 1, end > column {
+                        let current = widths[column..<end].reduce(0, +)
+                        if cell.natural > current {
+                            let extra = (cell.natural - current) / CGFloat(end - column)
+                            for index in column..<end { widths[index] += extra }
+                        }
+                    }
+                    column += cell.span
+                }
+            }
+            let total = widths.reduce(0, +)
+            let minimum = min(padding * 2 + CGFloat(base) * 1.5, available / CGFloat(columns))
+            if total <= available {
+                // 放得下：多出的宽度按比例分给各列，表格铺满版心。
+                widths = widths.map { $0 + (available - total) * $0 / max(total, 1) }
+            } else {
+                // 放不下：按自然宽度的比例压缩（每列至少一个半字宽），单元格内换行。
+                widths = widths.map { max($0 * available / total, minimum) }
+                let squeezed = widths.reduce(0, +)
+                if squeezed > available { widths = widths.map { $0 * available / squeezed } }
+            }
+            let borderColor: CGColor? = border.color
+            for (rowIndex, cells) in grid.enumerated() {
+                var column = 0
+                var placed: [EPUBTableRow.Cell] = []
+                var height: CGFloat = 0
+                for cell in cells where column < columns {
+                    let end = min(column + cell.span, columns)
+                    let x = widths[0..<column].reduce(0, +)
+                    let width = widths[column..<end].reduce(0, +)
+                    let textHeight = Self.suggestedHeight(cell.text, width: max(width - padding * 2, 8))
+                    height = max(height, textHeight + padding * 2)
+                    placed.append(EPUBTableRow.Cell(text: cell.text, x: x, width: width, background: cell.background, header: cell.header))
+                    column = end
+                }
+                height = min(max(height, CGFloat(base) + padding * 2), CGFloat(typesetting.pageHeight) - 4)
+                let row = EPUBTableRow(cells: placed, width: available, height: height, padding: padding, bordered: border.drawn,
+                                       borderColor: borderColor, isFirst: rowIndex == 0, isLast: rowIndex == grid.count - 1)
+                tableRowIsLast = rowIndex == grid.count - 1
+                var rowStyle = style
+                rowStyle.indentEm = 0
+                beginParagraph(style: rowStyle, kind: .table)
+                var attributes = textAttributes(style)
+                attributes[EPUBAttribute.tableRow] = row
+                if let delegate = EPUBContentBuilder.runDelegate(ascent: height, descent: 0, width: available) {
+                    attributes[EPUBAttribute.runDelegate] = delegate
+                }
+                output.append(NSAttributedString(string: "\u{FFFC}", attributes: attributes))
+                lastWasSpace = false
+                endParagraph()
+            }
+            tableRowIsLast = false
+            pendingMargin = max(pendingMargin, margin(declarations["margin-bottom"], scale: style.scale))
+        }
+
+        /// 单元格内容（子排版器用）：按单元格本身的样式排好，去掉结尾换行。
+        func renderCell(_ cell: Element, style: Style, depth: Int) -> NSAttributedString {
+            blockStyleStack.append(style)
+            beginParagraph(style: style, kind: .text)
+            visitChildren(of: cell, style: style, depth: depth)
+            endParagraph()
+            _ = blockStyleStack.popLast()
+            trimTrailingNewlines()
+            if output.length == 0 { output.append(NSAttributedString(string: " ", attributes: textAttributes(style))) }
+            return result()
+        }
+
+        /// 书里的表格是否有边框（border 属性、table / td 的 CSS border）；没有边框的排版用表格不画网格线。
+        static func tableHasBorder(_ table: Element, declarations: [String: String], sheet: EPUBStyleSheet?) -> (drawn: Bool, color: CGColor?) {
+            if let value = try? table.attr("border"), !value.isEmpty, value != "0" { return (true, nil) }
+            func parse(_ declarations: [String: String]) -> (Bool, CGColor?)? {
+                for key in ["border", "border-top", "border-bottom", "border-left", "border-right", "border-width", "border-style"] {
+                    guard let value = declarations[key]?.lowercased(), !value.isEmpty else { continue }
+                    if value.contains("none") || value.hasPrefix("0 ") || value == "0" || value.contains("hidden") { continue }
+                    let color = value.split(separator: " ").compactMap { Builder.color(String($0)) }.first
+                    return (true, color)
+                }
+                return nil
+            }
+            if let found = parse(declarations) { return found }
+            if let sheet, let cell = ((try? table.select("td, th").first()) ?? nil) {
+                if let found = parse(sheet.declarations(for: cell)) { return found }
+                if let inline = try? cell.attr("style"), !inline.isEmpty, let found = parse(EPUBStyleSheet.parseDeclarations(inline)) { return found }
+            }
+            return (false, nil)
+        }
+
+        static func naturalWidth(_ text: NSAttributedString) -> CGFloat {
+            guard text.length > 0 else { return 0 }
+            let framesetter = CTFramesetterCreateWithAttributedString(text as CFAttributedString)
+            let size = CTFramesetterSuggestFrameSizeWithConstraints(framesetter, CFRange(location: 0, length: 0), nil,
+                                                                   CGSize(width: 100_000, height: CGFloat.greatestFiniteMagnitude), nil)
+            return ceil(size.width)
+        }
+
+        static func suggestedHeight(_ text: NSAttributedString, width: CGFloat) -> CGFloat {
+            guard text.length > 0 else { return 0 }
+            let framesetter = CTFramesetterCreateWithAttributedString(text as CFAttributedString)
+            let size = CTFramesetterSuggestFrameSizeWithConstraints(framesetter, CFRange(location: 0, length: 0), nil,
+                                                                   CGSize(width: width, height: CGFloat.greatestFiniteMagnitude), nil)
+            return ceil(size.height) + 1
+        }
+
+        private func placeImage(path imagePath: String, natural: CGSize, svgSource: String?, alt: String, style: Style,
+                                declarations: [String: String], displayBlock: Bool) {
             let width = CGFloat(typesetting.pageWidth)
             let height = CGFloat(typesetting.pageHeight)
             let container = CGFloat(style.containerWidth > 0 ? min(style.containerWidth, typesetting.pageWidth) : typesetting.pageWidth)
@@ -909,7 +1437,7 @@ public enum EPUBContentBuilder {
             if fullPageImage {
                 endParagraph()
                 if output.length > 0 { breaks.insert(output.length) }
-                appendImage(EPUBImageRun(path: ref.path, size: CGSize(width: width, height: height), fullPage: true, alt: alt),
+                appendImage(EPUBImageRun(path: imagePath, size: CGSize(width: width, height: height), fullPage: true, alt: alt, svgSource: svgSource),
                             ascent: 1, descent: 0, width: 1, style: style, ownParagraph: true)
                 breaks.insert(output.length)
                 return
@@ -936,7 +1464,7 @@ public enum EPUBContentBuilder {
                 ensureParagraph(style: style)
                 let font = self.font(style)
                 let descent = CTFontGetDescent(font)
-                appendImage(EPUBImageRun(path: ref.path, size: CGSize(width: w, height: h), fullPage: false, alt: alt),
+                appendImage(EPUBImageRun(path: imagePath, size: CGSize(width: w, height: h), fullPage: false, alt: alt, svgSource: svgSource),
                             ascent: h - descent, descent: descent, width: w, style: style, ownParagraph: false)
                 return
             }
@@ -944,7 +1472,7 @@ public enum EPUBContentBuilder {
             if typesetting.vertical {
                 endParagraph()
                 if output.length > 0 { breaks.insert(output.length) }
-                appendImage(EPUBImageRun(path: ref.path, size: CGSize(width: width, height: height), fullPage: true, alt: alt),
+                appendImage(EPUBImageRun(path: imagePath, size: CGSize(width: width, height: height), fullPage: true, alt: alt, svgSource: svgSource),
                             ascent: 1, descent: 0, width: 1, style: style, ownParagraph: true)
                 breaks.insert(output.length)
                 return
@@ -960,7 +1488,7 @@ public enum EPUBContentBuilder {
                 w = h / max(ratio, 0.01)
             }
             endParagraph()
-            appendImage(EPUBImageRun(path: ref.path, size: CGSize(width: w, height: h), fullPage: false, alt: alt),
+            appendImage(EPUBImageRun(path: imagePath, size: CGSize(width: w, height: h), fullPage: false, alt: alt, svgSource: svgSource),
                         ascent: h, descent: 0, width: w, style: style, ownParagraph: true)
         }
 
@@ -1109,5 +1637,346 @@ public enum EPUBCJKRules {
             }
             index += 1
         }
+    }
+}
+
+// MARK: - 替换净化 / 编辑正文（整章文字上改，保留格式，记下偏移变化）
+
+/// 文字改动造成的偏移变化。每一轮（一条规则、一次编辑）的改动按位置排好，坐标是这一轮改动前的文字。
+/// `forward`：原文偏移 → 显示偏移；`backward`：显示偏移 → 原文偏移。换了规则后阅读位置按原文偏移换算，停在同一个字。
+public struct EPUBOffsetMap: Sendable, Equatable {
+    public struct Edit: Sendable, Equatable {
+        public var location: Int
+        public var oldLength: Int
+        public var newLength: Int
+
+        public init(location: Int, oldLength: Int, newLength: Int) {
+            self.location = location
+            self.oldLength = oldLength
+            self.newLength = newLength
+        }
+    }
+
+    public private(set) var passes: [[Edit]]
+
+    public init(passes: [[Edit]] = []) {
+        self.passes = passes.filter { !$0.isEmpty }.map { $0.sorted { $0.location < $1.location } }
+    }
+
+    public var isIdentity: Bool { passes.isEmpty }
+
+    public func forward(_ offset: Int) -> Int {
+        var value = offset
+        for pass in passes { value = Self.map(value, pass: pass, reverse: false) }
+        return max(value, 0)
+    }
+
+    public func backward(_ offset: Int) -> Int {
+        var value = offset
+        for pass in passes.reversed() { value = Self.map(value, pass: pass, reverse: true) }
+        return max(value, 0)
+    }
+
+    /// 一轮改动里的换算。落在被替换的文字里的偏移：落到新文字里对应的字（不越过新文字的结尾）；
+    /// 插入点上的偏移跟着原来的字往后移。
+    static func map(_ offset: Int, pass: [Edit], reverse: Bool) -> Int {
+        var shift = 0 // 前面各处改动累计的长度变化（新 - 旧）
+        for edit in pass {
+            let oldStart = edit.location
+            let newStart = edit.location + shift
+            if reverse {
+                if offset < newStart { return offset - shift }
+                if offset < newStart + edit.newLength {
+                    return oldStart + min(offset - newStart, max(edit.oldLength - 1, 0))
+                }
+            } else {
+                if offset < oldStart { return offset + shift }
+                if offset < oldStart + edit.oldLength {
+                    return newStart + min(offset - oldStart, max(edit.newLength - 1, 0))
+                }
+            }
+            shift += edit.newLength - edit.oldLength
+        }
+        return reverse ? offset - shift : offset + shift
+    }
+}
+
+/// 「编辑正文」的一处改动：在原文 `location` 处，把 `original` 换成 `replacement`；
+/// `context` 是前面几个字，原文因为规则变了位置时用它重新找到这一处。
+public struct EPUBTextEdit: Codable, Sendable, Hashable {
+    public var location: Int
+    public var context: String
+    public var original: String
+    public var replacement: String
+
+    public init(location: Int, context: String, original: String, replacement: String) {
+        self.location = location
+        self.context = context
+        self.original = original
+        self.replacement = replacement
+    }
+}
+
+/// 编辑前后两份文字的差异（按行对齐，再在不同的行里去掉相同的头尾），以及把差异套回带格式的文字。
+public enum EPUBTextDiff {
+    public static func edits(from old: String, to new: String) -> [EPUBTextEdit] {
+        guard old != new else { return [] }
+        let oldLines = lines(old)
+        let newLines = lines(new)
+        let n = oldLines.count, m = newLines.count
+        var hunks: [(oldStart: Int, oldEnd: Int, newStart: Int, newEnd: Int)] = []
+        if n * m <= 4_000_000 {
+            // 最长公共子序列（按行）。
+            var table = [[Int32]](repeating: [Int32](repeating: 0, count: m + 1), count: n + 1)
+            if n > 0 && m > 0 {
+                for i in stride(from: n - 1, through: 0, by: -1) {
+                    for j in stride(from: m - 1, through: 0, by: -1) {
+                        table[i][j] = oldLines[i] == newLines[j] ? table[i + 1][j + 1] + 1 : max(table[i + 1][j], table[i][j + 1])
+                    }
+                }
+            }
+            var i = 0, j = 0
+            var hunkStart: (Int, Int)?
+            while i < n || j < m {
+                if i < n, j < m, oldLines[i] == newLines[j] {
+                    if let start = hunkStart { hunks.append((start.0, i, start.1, j)); hunkStart = nil }
+                    i += 1; j += 1
+                } else {
+                    if hunkStart == nil { hunkStart = (i, j) }
+                    if j < m, i == n || table[i][j + 1] >= table[i + 1][j] { j += 1 } else { i += 1 }
+                }
+            }
+            if let start = hunkStart { hunks.append((start.0, n, start.1, m)) }
+        } else {
+            hunks = [(0, n, 0, m)]
+        }
+        // 行号 → UTF-16 偏移
+        var oldOffsets = [0], newOffsets = [0]
+        for line in oldLines { oldOffsets.append(oldOffsets.last! + (line as NSString).length) }
+        for line in newLines { newOffsets.append(newOffsets.last! + (line as NSString).length) }
+        let oldText = old as NSString, newText = new as NSString
+        var result: [EPUBTextEdit] = []
+        for hunk in hunks {
+            var oldRange = NSRange(location: oldOffsets[hunk.oldStart], length: oldOffsets[hunk.oldEnd] - oldOffsets[hunk.oldStart])
+            var newRange = NSRange(location: newOffsets[hunk.newStart], length: newOffsets[hunk.newEnd] - newOffsets[hunk.newStart])
+            // 去掉相同的开头、结尾，改动只留下真正不同的字。
+            while oldRange.length > 0, newRange.length > 0, oldText.character(at: oldRange.location) == newText.character(at: newRange.location) {
+                oldRange.location += 1; oldRange.length -= 1; newRange.location += 1; newRange.length -= 1
+            }
+            while oldRange.length > 0, newRange.length > 0,
+                  oldText.character(at: NSMaxRange(oldRange) - 1) == newText.character(at: NSMaxRange(newRange) - 1) {
+                oldRange.length -= 1; newRange.length -= 1
+            }
+            guard oldRange.length > 0 || newRange.length > 0 else { continue }
+            // 不把一个字（代理对）拆开：两边同样扩展。
+            let expanded = oldRange.length > 0 ? oldText.rangeOfComposedCharacterSequences(for: oldRange) : oldRange
+            let extraStart = oldRange.location - expanded.location
+            let extraEnd = NSMaxRange(expanded) - NSMaxRange(oldRange)
+            if extraStart > 0 || extraEnd > 0, newRange.location >= extraStart, NSMaxRange(newRange) + extraEnd <= newText.length {
+                oldRange = expanded
+                newRange = NSRange(location: newRange.location - extraStart, length: newRange.length + extraStart + extraEnd)
+            }
+            let contextStart = max(oldRange.location - 12, 0)
+            let context = oldText.substring(with: NSRange(location: contextStart, length: oldRange.location - contextStart))
+            result.append(EPUBTextEdit(location: oldRange.location, context: context,
+                                       original: oldText.substring(with: oldRange),
+                                       replacement: newText.substring(with: newRange)))
+        }
+        return result
+    }
+
+    /// 按换行切开，每行保留自己的换行符。
+    static func lines(_ text: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        for character in text {
+            current.append(character)
+            if character == "\n" || character == "\u{2028}" {
+                result.append(current)
+                current = ""
+            }
+        }
+        if !current.isEmpty { result.append(current) }
+        return result
+    }
+
+    /// 把一组改动（同一次保存，坐标都是保存前的文字）套到带格式的文字上；返回这一轮的偏移变化。
+    /// 原文位置变了时用前文和原文字重新找，找不到的改动跳过。
+    @discardableResult
+    public static func apply(_ edits: [EPUBTextEdit], to string: NSMutableAttributedString) -> [EPUBOffsetMap.Edit] {
+        let text = string.string as NSString
+        var located: [(range: NSRange, replacement: String)] = []
+        for edit in edits {
+            guard let range = locate(edit, in: text) else { continue }
+            if located.contains(where: { NSIntersectionRange($0.range, range).length > 0 || ($0.range.location == range.location && range.length == 0) }) { continue }
+            located.append((range, edit.replacement))
+        }
+        located.sort { $0.range.location > $1.range.location }
+        var pass: [EPUBOffsetMap.Edit] = []
+        for item in located {
+            EPUBContentReplacer.replace(in: string, range: item.range, with: item.replacement)
+            pass.append(EPUBOffsetMap.Edit(location: item.range.location, oldLength: item.range.length,
+                                           newLength: (item.replacement as NSString).length))
+        }
+        return pass.reversed()
+    }
+
+    static func locate(_ edit: EPUBTextEdit, in text: NSString) -> NSRange? {
+        let length = (edit.original as NSString).length
+        let contextLength = (edit.context as NSString).length
+        func matches(at location: Int) -> Bool {
+            guard location >= 0, location + length <= text.length else { return false }
+            if length > 0, text.substring(with: NSRange(location: location, length: length)) != edit.original { return false }
+            if contextLength > 0 {
+                guard location >= contextLength,
+                      text.substring(with: NSRange(location: location - contextLength, length: contextLength)) == edit.context else { return false }
+            }
+            return true
+        }
+        if matches(at: edit.location) { return NSRange(location: edit.location, length: length) }
+        // 位置变了（换了净化规则）：在整章里找「前文 + 原文字」，取离原位置最近的一处。
+        let needle = edit.context + edit.original
+        guard !needle.isEmpty else { return nil }
+        var best: Int?
+        var search = NSRange(location: 0, length: text.length)
+        while search.length > 0 {
+            let found = text.range(of: needle, options: [.literal], range: search)
+            guard found.location != NSNotFound else { break }
+            let location = found.location + contextLength
+            if best == nil || abs(location - edit.location) < abs(best! - edit.location) { best = location }
+            search = NSRange(location: found.location + 1, length: text.length - found.location - 1)
+        }
+        return best.map { NSRange(location: $0, length: length) }
+    }
+}
+
+/// 替换净化规则（作用于正文的规则）用在 EPUB 引擎上：整章转成文字后在纯文字上匹配，
+/// 所以规则能跨越 <b>、<span> 这些格式标签；替换进去的文字沿用被替换处的格式；图片、表格占位字符不会被替换掉。
+/// `@js:` 规则用脚本引擎逐处计算替换内容（和文字阅读页同一个 JavaScriptRuleEvaluator）。
+public final class EPUBContentReplacer: @unchecked Sendable {
+    public struct Rule: Sendable {
+        public var name: String
+        public var pattern: String
+        public var replacement: String
+        public var isRegex: Bool
+        public var timeoutMilliseconds: Int64
+
+        public init(name: String, pattern: String, replacement: String, isRegex: Bool, timeoutMilliseconds: Int64) {
+            self.name = name
+            self.pattern = pattern
+            self.replacement = replacement
+            self.isRegex = isRegex
+            self.timeoutMilliseconds = timeoutMilliseconds
+        }
+
+        var script: String? {
+            isRegex && replacement.hasPrefix("@js:") ? String(replacement.dropFirst(4)) : nil
+        }
+    }
+
+    public let rules: [Rule]
+    public let book: Book?
+    private let expressions: [NSRegularExpression?]
+
+    public init(rules: [Rule], book: Book?) {
+        self.rules = rules
+        self.book = book
+        expressions = rules.map { rule -> NSRegularExpression? in
+            guard rule.isRegex else { return nil }
+            return try? NSRegularExpression(pattern: rule.pattern)
+        }
+    }
+
+    /// 纯文字（标题、注释、页眉）：不跑脚本规则。
+    public func applyPlain(_ text: String) -> String {
+        var value = text
+        for (index, rule) in rules.enumerated() where rule.script == nil {
+            if rule.isRegex {
+                guard let expression = expressions[index] else { continue }
+                let range = NSRange(location: 0, length: (value as NSString).length)
+                guard expression.firstMatch(in: value, range: range) != nil else { continue }
+                value = expression.stringByReplacingMatches(in: value, range: range, withTemplate: rule.replacement)
+            } else if value.contains(rule.pattern) {
+                value = value.replacingOccurrences(of: rule.pattern, with: rule.replacement)
+            }
+        }
+        return value
+    }
+
+    /// 整章：每条规则一轮，返回各轮的偏移变化。
+    public func apply(to string: NSMutableAttributedString, title: String, path: String, spineIndex: Int) -> [[EPUBOffsetMap.Edit]] {
+        var passes: [[EPUBOffsetMap.Edit]] = []
+        var evaluatorChapter: BookChapter?
+        for (index, rule) in rules.enumerated() {
+            guard string.length > 0, !rule.pattern.isEmpty else { continue }
+            let text = string.string
+            let ns = text as NSString
+            var replacements: [(range: NSRange, text: String)] = []
+            if rule.isRegex {
+                guard let expression = expressions[index] else { continue }
+                let milliseconds = rule.timeoutMilliseconds <= 0 ? 3_000 : min(rule.timeoutMilliseconds, 60_000)
+                let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(milliseconds) * 1_000_000
+                var matches: [NSTextCheckingResult] = []
+                var timedOut = false
+                expression.enumerateMatches(in: text, options: .reportProgress, range: NSRange(location: 0, length: ns.length)) { match, _, stop in
+                    if DispatchTime.now().uptimeNanoseconds >= deadline { timedOut = true; stop.pointee = true; return }
+                    if let match, matches.count < 20_000 { matches.append(match) }
+                }
+                guard !timedOut, !matches.isEmpty else { continue }
+                if let script = rule.script {
+                    // @js: 规则：脚本的返回值当作替换模板（和文字阅读页一样展开 $1，转义反斜杠）。
+                    if evaluatorChapter == nil {
+                        evaluatorChapter = BookChapter(url: path, title: title, bookUrl: book?.bookUrl ?? "", index: spineIndex)
+                    }
+                    let evaluate = JavaScriptRuleEvaluator().replacementEvaluator(
+                        script: script, book: book ?? Book(bookUrl: "", name: ""), chapter: evaluatorChapter!)
+                    for match in matches {
+                        guard DispatchTime.now().uptimeNanoseconds < deadline + 2_000_000_000 else { break }
+                        guard let value = try? evaluate(ns.substring(with: match.range)) else { continue }
+                        let template = value.replacingOccurrences(of: "\\", with: "\\\\")
+                        replacements.append((match.range, expression.replacementString(for: match, in: text, offset: 0, template: template)))
+                    }
+                } else {
+                    for match in matches {
+                        replacements.append((match.range, expression.replacementString(for: match, in: text, offset: 0, template: rule.replacement)))
+                    }
+                }
+            } else {
+                var search = NSRange(location: 0, length: ns.length)
+                while search.length > 0 {
+                    let found = ns.range(of: rule.pattern, options: [.literal], range: search)
+                    guard found.location != NSNotFound, found.length > 0 else { break }
+                    replacements.append((found, rule.replacement))
+                    let next = NSMaxRange(found)
+                    search = NSRange(location: next, length: ns.length - next)
+                }
+            }
+            var pass: [EPUBOffsetMap.Edit] = []
+            for item in replacements.reversed() {
+                guard item.range.length > 0 || !item.text.isEmpty else { continue }
+                if ns.substring(with: item.range) == item.text { continue }
+                // 图片、表格占位字符不替换（替换掉图片就没了）。
+                if ns.range(of: "\u{FFFC}", options: [.literal], range: item.range).location != NSNotFound { continue }
+                Self.replace(in: string, range: item.range, with: item.text)
+                pass.append(EPUBOffsetMap.Edit(location: item.range.location, oldLength: item.range.length,
+                                               newLength: (item.text as NSString).length))
+            }
+            if !pass.isEmpty { passes.append(pass.reversed()) }
+        }
+        return passes
+    }
+
+    /// 替换一段文字：新文字沿用被替换处第一个字的格式（插入时沿用前一个字），不带图片 / 表格属性。
+    static func replace(in string: NSMutableAttributedString, range: NSRange, with replacement: String) {
+        guard NSMaxRange(range) <= string.length else { return }
+        var attributes: [NSAttributedString.Key: Any] = [:]
+        if string.length > 0 {
+            let index = range.length > 0 ? range.location : max(range.location - 1, 0)
+            attributes = string.attributes(at: min(index, string.length - 1), effectiveRange: nil)
+        }
+        for key in [EPUBAttribute.image, EPUBAttribute.tableRow, EPUBAttribute.runDelegate, EPUBAttribute.ruby] {
+            attributes[key] = nil
+        }
+        string.replaceCharacters(in: range, with: NSAttributedString(string: replacement, attributes: attributes))
     }
 }

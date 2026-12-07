@@ -29,6 +29,12 @@ struct ReaderView: View {
     /// 本地 EPUB 用自研 CoreText 引擎显示：是否保留书里的样式（对齐、缩进、颜色、边距），是否竖排。
     @AppStorage("epubVerticalText") private var epubVerticalText = false
     @AppStorage("epubPublisherStyles") private var epubPublisherStyles = true
+    /// 「章节标题样式」也用在 EPUB 的标题上（默认按原书）。
+    @AppStorage("epubTitleStyle") private var epubTitleStyle = false
+    /// EPUB「编辑正文」的版本（保存 / 恢复原文后加一，引擎按新的改动重新排版）。
+    @AppStorage(EPUBEditStore.revisionKey) private var epubEditRevision = 0
+    /// 正在编辑正文的 EPUB 文件（spine 路径）。
+    @State private var epubEditPath: String?
     /// 原书排版正文区的当前位置（不触发界面刷新，翻页时阅读页不用整页重算）。
     @State private var epubBridge = EPUBPaneBridge()
     /// 原书排版的朗读：正在读的 spine 和各段在引擎文字里的范围（引用类型，跟读时不触发整页刷新）。
@@ -791,8 +797,22 @@ struct ReaderView: View {
     @ViewBuilder private var readerContent: some View {
         if usesOriginalEPUB {
             // 页眉页脚由引擎画在每一页里（随页面一起翻），这里不再单独放页眉页脚栏。
+            // 编辑页眉页脚时盖上和文字阅读页同一个拖动编辑层（页眉、页脚两行的位置由引擎的页面几何给出）。
             epubOriginalPane
                 .ignoresSafeArea()
+                .overlay { if tipEditor.editing { readerTipCanvasLayer } }
+                .sheet(isPresented: $tipEditor.showsAdd) {
+                    ReaderTipAddSheet(firstPage: tipEditor.firstPage) { kind in addTipComponent(kind) }
+                        .readingLivePreviewSheet()
+                        .readerGlassSheet(!followsPanelTheme)
+                }
+                .sheet(item: $tipEditor.editingComponent) { component in
+                    ReaderTipTextEditor(component: component) { text in
+                        mutateTipLayout { items in
+                            if let index = items.firstIndex(where: { $0.id == component.id }) { items[index].text = text }
+                        }
+                    }
+                }
         } else if let mediaURL = model.currentMediaURL {
             // 短剧 / 漫剧 / 听书：正文是一个播放地址，直接播放，下面是选集。
             ReaderMediaChapterView(
@@ -1382,6 +1402,10 @@ struct ReaderView: View {
                                         // 参考应用：点「首页」翻回本章第一页（有章节标题的那页），点「正文」翻到正文页，
                                         // 用当前的翻页动画，编辑的组件和看到的页面一致。
                                         guard pageAnimation != 3 else { return }
+                                        if usesOriginalEPUB {
+                                            epubBridge.reader?.showChapterPage(first: value)
+                                            return
+                                        }
                                         if value, currentPage != 1 {
                                             tipPageJumpTarget = 0
                                             tipPageJumpToken &+= 1
@@ -1428,6 +1452,10 @@ struct ReaderView: View {
 
     private func enterTipEditor() {
         showsReaderMenu = false
+        if usesOriginalEPUB {
+            // 原书排版：页眉页脚两行的位置来自引擎的页面几何（文字阅读页由页眉页脚栏自己上报）。
+            tipEditor.bandFrames = epubBridge.reader?.tipBandFrames() ?? [:]
+        }
         withAnimation(.easeOut(duration: 0.2)) {
             tipEditor.firstPage = pageAnimation != 3 && currentPage == 1
             tipEditor.selectedID = nil
@@ -1779,15 +1807,30 @@ struct ReaderView: View {
             backgroundColor: resolvedStyle.background,
             textColor: resolvedStyle.foreground,
             backgroundImage: activeBackgroundImage,
-            tips: epubTipConfiguration,
+            // 编辑页眉页脚时组件由编辑层画（可以拖动），页面上先不画，免得出现两份。
+            tips: tipEditor.editing ? EPUBTipConfiguration(font: epubTipConfiguration.font) : epubTipConfiguration,
             headerPadding: UIEdgeInsets(top: headerPaddingTop, left: headerPaddingLeft, bottom: headerPaddingBottom, right: headerPaddingRight),
             footerPadding: UIEdgeInsets(top: footerPaddingTop, left: footerPaddingLeft, bottom: footerPaddingBottom, right: footerPaddingRight),
             underlineMode: underlineMode,
             textTransform: EPUBTextTransformCache.transformer(book: book, rules: model.usesReplaceRules ? replaceRules.rules : [],
-                                                              converter: chineseConverterType),
+                                                              converter: chineseConverterType, editRevision: epubEditRevision),
             highlightKey: "\(highlightRules.revision)|\(highlightRules.enabled)|\(resolvedStyle.isDark)|\(resolvedStyle.foreground.description)",
-            swipeUpExit: swipeUpExit
+            swipeUpExit: swipeUpExit,
+            headingStyle: epubHeadingStyle,
+            fontTransform: EPUBHighlightFontTransform.make()
         )
+    }
+
+    /// 「章节标题样式」换算成 EPUB 标题样式（简单样式的位置、字号增量、加粗、颜色、上下间距）；没打开时按原书。
+    private var epubHeadingStyle: EPUBHeadingStyle? {
+        guard epubTitleStyle else { return nil }
+        var rgba: [Double]?
+        if !titleColorHex.isEmpty, let color = UIColor(readerHex: titleColorHex) {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            if color.getRed(&r, green: &g, blue: &b, alpha: &a) { rgba = [Double(r), Double(g), Double(b), Double(a)] }
+        }
+        return EPUBHeadingStyle(alignment: titleMode == 1 ? 1 : 0, sizeDelta: titleSize, bold: titleBold, color: rgba,
+                                topSpacing: titleTopSpacing, bottomSpacing: titleBottomSpacing)
     }
 
     /// EPUB 页眉页脚：和文字阅读页同一套组件设置（组件布局，或关掉组件布局时的「页眉左 / 中 / 右」经典位置）。
@@ -1834,6 +1877,10 @@ struct ReaderView: View {
             onSwipeUp: swipeUpExit ? { leaveReader() } : nil,
             decorations: { [foreground = resolvedStyle.foreground] text in
                 EPUBHighlightSpans.make(text: text, foreground: foreground)
+            },
+            onLongPressText: { word, paragraph in
+                // 长按快速替换：和文字阅读页同一个面板，保存后规则立即作用在 EPUB 上（引擎按新规则重新排版、位置不变）。
+                quickReplacePick = ReaderTextPick(word: word, paragraph: paragraph)
             }
         )
     }
@@ -2001,6 +2048,11 @@ struct ReaderView: View {
                     contentEditError = nil
                     showsContentEditor = true
                 }
+            }))
+        } else {
+            // 原书排版：编辑的是引擎显示的这一章文字，改动作为覆盖层保存（不改书的文件，可以恢复原文）。
+            items.append(ReaderBookActionItem("square.and.pencil", "编辑正文", action: {
+                afterBookActions { openEPUBContentEditor() }
             }))
         }
         items.append(ReaderBookActionItem(isAutoReading ? "stop.circle" : "play.circle", isAutoReading ? "停止自动阅读" : "自动阅读", action: {
@@ -2264,14 +2316,8 @@ struct ReaderView: View {
         case .spacing:
             break
         case .headerFooter:
-            if usesOriginalEPUB {
-                // 原书排版的页眉页脚由引擎画在每一页里，没有可拖动的编辑层：打开页眉页脚设置页（改动立即作用在页面上）。
-                showsReaderMenu = false
-                quickStyleDestination = .headerFooter
-            } else {
-                // 参考应用：页眉页脚在阅读页里原地编辑（拖动摆放组件）。
-                enterTipEditor()
-            }
+            // 参考应用：页眉页脚在阅读页里原地编辑（拖动摆放组件）；原书排版也用同一个编辑层，改动立即画到页面上。
+            enterTipEditor()
         default:
             showsReaderMenu = false
             quickStyleDestination = action
@@ -2326,9 +2372,10 @@ struct ReaderView: View {
                     .lineLimit(1)
                 Spacer(minLength: 8)
                 Group {
-                    if pageAnimation == 3 || usesOriginalEPUB {
+                    if pageAnimation == 3 {
                         Text(fraction, format: .percent.precision(.fractionLength(0)))
                     } else {
+                        // 原书排版也显示本章（本文件）的页码，和书源书籍一致。
                         Text("\(scrubFraction == nil ? currentPage : previewPage)/\(pages)")
                     }
                 }
@@ -2643,11 +2690,31 @@ struct ReaderView: View {
             }
         }
         }
+        if usesOriginalEPUB {
+            AppearanceGroup("正文", prominent: true) {
+                Button {
+                    closeSettingsPanels()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { openEPUBContentEditor() }
+                } label: { AppearanceRowLabel(title: "编辑本章正文", icon: "square.and.pencil") }
+                .buttonStyle(.plain)
+                let editedPath = epubBridge.reader?.editableContent?.path
+                let hasEdits = epubEditRevision >= 0 && editedPath.map { EPUBEditStore.hasEdits(bookUrl: book.bookUrl, path: $0) } == true
+                Button {
+                    closeSettingsPanels()
+                    restoreEPUBOriginalContent(path: editedPath)
+                } label: { AppearanceRowLabel(title: "恢复本章原文", icon: "arrow.uturn.backward") }
+                .buttonStyle(.plain)
+                .disabled(!hasEdits)
+                .opacity(hasEdits ? 1 : 0.45)
+                ReaderSettingsFootnote(text: "EPUB 的正文编辑保存在本机，按章覆盖显示，不改书的文件。")
+            }
+        }
         if isLocalEPUB {
             AppearanceGroup("EPUB", prominent: true) {
                 AppearanceToggleRow(title: "保留书里的样式", isOn: $epubPublisherStyles)
                 AppearanceToggleRow(title: "竖排", isOn: $epubVerticalText)
-                ReaderSettingsFootnote(text: "EPUB 使用自研排版引擎：图片、章首插图、注音、标题样式按原书显示；字号、字重、字体、行距、段距、段落空行、缩进、对齐、边距、主题、页眉页脚、文字底线、简繁转换、替换净化、正则高亮和翻页方式用阅读设置里的。关闭「保留书里的样式」后对齐、缩进也统一用你的设置。章节标题样式、段评气泡只作用于文字阅读；高亮规则里的字体 / 字号在 EPUB 里不生效（只上色）。")
+                AppearanceToggleRow(title: "标题使用「章节标题样式」", isOn: $epubTitleStyle)
+                ReaderSettingsFootnote(text: "EPUB 使用自研排版引擎：图片、表格、矢量图、章首插图、注音、着重号按原书显示；字号、字重、字体、行距、段距、段落空行、缩进、对齐、边距、主题、页眉页脚、文字底线、简繁转换、替换净化（含 @js 规则、可跨格式匹配）、正则高亮（含字体字号、渐变文字）和翻页方式用阅读设置里的。打开「标题使用章节标题样式」后，书里的章节标题按「章节标题样式」的简单样式（位置、字号增量、加粗、颜色、上下间距）显示。段评气泡来自书源，本地 EPUB 没有。")
             }
         }
         AppearanceGroup("操作", prominent: true) {
@@ -2827,6 +2894,10 @@ struct ReaderView: View {
         case 6: speech.nextSegment()
         case 7: addBookmark()
         case 8:
+            if usesOriginalEPUB {
+                openEPUBContentEditor()
+                return
+            }
             guard model.canEditContent else { return }
             showsReaderMenu = false
             editedContent = model.content
@@ -2864,6 +2935,13 @@ struct ReaderView: View {
     private var contentEditor: some View {
         ReadingNavigationStack {
             VStack(spacing: 0) {
+                if usesOriginalEPUB {
+                    Text("改动只保存在本机、不改书的文件；图片显示为 ￼，保留即可。点「恢复原文」去掉本章的全部改动。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal)
+                        .padding(.top, 8)
+                }
                 TextEditor(text: $editedContent)
                     .font(.body.monospaced())
                     .padding(8)
@@ -2882,7 +2960,7 @@ struct ReaderView: View {
                     Button("取消") { showsContentEditor = false }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button("重置") { refreshEditorFromSource() }
+                    Button(usesOriginalEPUB ? "恢复原文" : "重置") { refreshEditorFromSource() }
                     Button("保存") { saveEditedContent() }
                         .disabled(editedContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
@@ -2911,6 +2989,10 @@ struct ReaderView: View {
 
     private func refreshEditorFromSource() {
         contentEditError = nil
+        if usesOriginalEPUB {
+            restoreEPUBOriginalContent()
+            return
+        }
         Task {
             await model.load(rules: replaceRules.rules, forceRefresh: true, prefetchNextChapter: pageAnimation != 3)
             editedContent = model.content
@@ -2920,8 +3002,46 @@ struct ReaderView: View {
         }
     }
 
+    /// 原书排版的编辑正文：打开当前 spine 显示的文字（图片显示为 ￼，保留即可）。
+    private func openEPUBContentEditor() {
+        guard let content = epubBridge.reader?.editableContent else { return }
+        showsReaderMenu = false
+        epubEditPath = content.path
+        editedContent = content.text
+        contentEditError = nil
+        showsContentEditor = true
+    }
+
+    /// 保存 EPUB 正文编辑：和编辑前的文字比出改动，记进覆盖层；引擎按改动重新排版（格式、图片保留，阅读位置不变）。
+    private func saveEPUBEditedContent() {
+        guard let path = epubEditPath, let reader = epubBridge.reader, let current = reader.editableContent, current.path == path else {
+            contentEditError = "当前章节已变化，请重新打开编辑"
+            return
+        }
+        let edits = EPUBTextDiff.edits(from: current.text, to: editedContent)
+        if !edits.isEmpty {
+            EPUBEditStore.append(edits, bookUrl: book.bookUrl, path: path)
+            epubEditRevision = UserDefaults.standard.integer(forKey: EPUBEditStore.revisionKey)
+            showReaderNotice("已保存本章修改")
+        }
+        showsContentEditor = false
+    }
+
+    /// 本章恢复原文（去掉编辑正文的全部改动）。
+    private func restoreEPUBOriginalContent(path: String? = nil) {
+        guard let path = path ?? epubEditPath ?? epubBridge.reader?.editableContent?.path else { return }
+        EPUBEditStore.clear(bookUrl: book.bookUrl, path: path)
+        epubEditRevision = UserDefaults.standard.integer(forKey: EPUBEditStore.revisionKey)
+        showsContentEditor = false
+        showReaderNotice("已恢复本章原文")
+    }
+
     private func saveEditedContent() {
         contentEditError = nil
+        if usesOriginalEPUB {
+            saveEPUBEditedContent()
+            return
+        }
         Task {
             do {
                 try await model.saveEditedContent(editedContent)

@@ -1083,7 +1083,8 @@ enum ReaderHighlighter {
         return (name as NSString).deletingPathExtension
     }
 
-    static func font(for rule: ReaderHighlightRule, base: UIFont) -> UIFont {
+    /// 不依赖主线程：EPUB 后台排版时也用它算高亮规则的字体。
+    nonisolated static func font(for rule: ReaderHighlightRule, base: UIFont) -> UIFont {
         let size = CGFloat(rule.fontSize ?? Double(base.pointSize))
         let weights: [UIFont.Weight] = [.ultraLight, .thin, .light, .regular, .medium, .semibold, .bold, .heavy, .black]
         let weight = rule.fontWeight.map { weights[min(max($0, 1), 9) - 1] }

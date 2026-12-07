@@ -59,6 +59,10 @@ struct EPUBDecorationSpan {
     var underline: UIColor?
     var strike: UIColor?
     var dashed = false
+    /// 波浪线（高亮规则 CSS text-decoration-style: wavy）。
+    var wavy = false
+    /// 渐变文字（高亮规则 CSS color: linear-gradient(...)）：从匹配的第一个字渐变到最后一个字。
+    var gradient: (angle: CGFloat, colors: [UIColor])?
 }
 
 /// 一整页（背景 + 页眉 + 正文 + 页脚）画在同一个视图里，翻页时整页一起动，页眉页脚不会单独闪。
@@ -240,7 +244,7 @@ final class EPUBPageView: UIView {
     private func drawFullPageImage(_ run: EPUBImageRun, context: CGContext) {
         let scale = window?.screen.scale ?? UIScreen.main.scale
         let maxPixel = Int(max(bounds.width, bounds.height) * scale * (run.fill ? 1.25 : 1))
-        guard let image = publication?.image(at: run.path, maxPixel: max(maxPixel, 64)) else { return }
+        guard let image = Self.cgImage(for: run, publication: publication, maxPixel: max(maxPixel, 64)) else { return }
         let size = CGSize(width: image.width, height: image.height)
         guard size.width > 0, size.height > 0 else { return }
         let factor = run.fill ? max(bounds.width / size.width, bounds.height / size.height)
@@ -298,7 +302,7 @@ final class EPUBPageView: UIView {
             }
             for run in runs {
                 let attributes = CTRunGetAttributes(run) as NSDictionary
-                if attributes[EPUBAttribute.image.rawValue] != nil { continue }
+                if attributes[EPUBAttribute.image.rawValue] != nil || attributes[EPUBAttribute.tableRow.rawValue] != nil { continue }
                 let stringRange = CTRunGetStringRange(run)
                 let runX0 = CTLineGetOffsetForStringIndex(item.line, stringRange.location, nil)
                 let runX1 = CTLineGetOffsetForStringIndex(item.line, stringRange.location + stringRange.length, nil)
@@ -310,31 +314,185 @@ final class EPUBPageView: UIView {
                 context.setFillColor(themeColor)
                 context.setStrokeColor(themeColor)
                 context.textPosition = CGPoint(x: item.x, y: baselineY)
-                if spans.contains(where: { $0.color != nil }), attributes[colorKey] == nil {
+                let colored = spans.contains(where: { $0.color != nil }) && attributes[colorKey] == nil
+                if colored {
                     drawRun(run, coloredBy: spans, themeColor: themeColor, context: context)
                 } else {
                     CTRunDraw(run, context, CFRange(location: 0, length: 0))
                 }
+                if let offset = attributes[EPUBAttribute.syntheticBold.rawValue] as? NSNumber, offset.doubleValue > 0 {
+                    // 伪粗体：字体没有粗体字形时错开一点再画一遍（参考 Yuedu-reader 的 SyntheticBoldPass，自行实现）。
+                    context.textPosition = CGPoint(x: item.x + CGFloat(offset.doubleValue), y: baselineY)
+                    context.setFillColor(attributes[colorKey].map { $0 as! CGColor } ?? themeColor)
+                    if colored {
+                        drawRun(run, coloredBy: spans, themeColor: themeColor, context: context)
+                    } else {
+                        CTRunDraw(run, context, CFRange(location: 0, length: 0))
+                    }
+                    context.textPosition = CGPoint(x: item.x, y: baselineY)
+                }
+                let decorationStyle = (attributes[EPUBAttribute.decorationStyle.rawValue] as? NSNumber)?.intValue ?? 0
                 if let style = attributes[underlineKey] as? NSNumber, style.intValue != 0 {
-                    // CTRunDraw 不画下划线：自己画。
-                    let range = CTRunGetStringRange(run)
-                    let x0 = CTLineGetOffsetForStringIndex(item.line, range.location, nil)
-                    let x1 = CTLineGetOffsetForStringIndex(item.line, range.location + range.length, nil)
+                    // CTRunDraw 不画下划线：自己画（书里的 text-decoration-style：双线、点线、虚线、波浪线）。
                     let runColor = attributes[colorKey].map { $0 as! CGColor } ?? themeColor
-                    context.setFillColor(runColor)
-                    context.fill(CGRect(x: item.x + x0, y: baselineY - max(item.descent * 0.55, 1.5), width: max(x1 - x0, 0), height: 0.8))
+                    Self.strokeDecoration(from: item.x + runX0, to: item.x + runX1, y: baselineY - max(item.descent * 0.55, 1.5),
+                                          color: runColor, style: decorationStyle, downward: true, context: context)
                 }
                 if attributes[EPUBAttribute.strike.rawValue] != nil {
                     // CSS text-decoration: line-through（CTRunDraw 不画删除线）。
                     let runColor = attributes[colorKey].map { $0 as! CGColor } ?? themeColor
-                    context.setFillColor(runColor)
-                    context.fill(CGRect(x: item.x + runX0, y: baselineY + item.ascent * 0.32, width: max(runX1 - runX0, 0), height: 0.8))
+                    Self.strokeDecoration(from: item.x + runX0, to: item.x + runX1, y: baselineY + item.ascent * 0.32,
+                                          color: runColor, style: decorationStyle, downward: false, context: context)
                 }
             }
         }
         drawLineDecorations(spans, lines: lines, height: height, themeColor: appearance.text, context: context)
+        if spans.contains(where: { $0.gradient != nil }) { drawGradientText(spans, lines: lines, height: height, context: context) }
         context.setFillColor(themeColor)
         drawImages(Self.imageRuns(lines: lines, height: height), context: context)
+        drawTableRows(lines: lines, height: height, themeColor: themeColor, context: context)
+        context.restoreGState()
+    }
+
+    /// 线条：0 实线、1 双线、2 点线、3 虚线、4 波浪线（CoreText 坐标，y 是线的位置）。
+    static func strokeDecoration(from x0: CGFloat, to x1: CGFloat, y: CGFloat, color: CGColor, style: Int, downward: Bool,
+                                 context: CGContext, thickness: CGFloat = 0.8) {
+        guard x1 - x0 > 0.5 else { return }
+        context.setFillColor(color)
+        switch style {
+        case 1:
+            let gap: CGFloat = downward ? -2 : 2
+            context.fill(CGRect(x: x0, y: y, width: x1 - x0, height: thickness))
+            context.fill(CGRect(x: x0, y: y + gap, width: x1 - x0, height: thickness))
+        case 2, 3:
+            let dash: CGFloat = style == 2 ? 1.2 : 3.5
+            let step: CGFloat = style == 2 ? 2.6 : 5.5
+            var x = x0
+            while x < x1 {
+                context.fill(CGRect(x: x, y: y, width: min(dash, x1 - x), height: max(thickness, style == 2 ? 1.2 : thickness)))
+                x += step
+            }
+        case 4:
+            let path = ReaderHighlightDrawing.wave(from: x0, to: x1, y: y, amplitude: 1.1)
+            context.saveGState()
+            context.addPath(path)
+            context.setStrokeColor(color)
+            context.setLineWidth(max(thickness, 0.9))
+            context.setLineCap(.round)
+            context.strokePath()
+            context.restoreGState()
+        default:
+            context.fill(CGRect(x: x0, y: y, width: x1 - x0, height: thickness))
+        }
+    }
+
+    /// 高亮规则的渐变文字：字形轮廓做裁剪，在里面画渐变；颜色从匹配的第一个字连续变到最后一个字（跨行也连续）。
+    private func drawGradientText(_ spans: [EPUBDecorationSpan], lines: [EPUBLaidLine], height: CGFloat, context: CGContext) {
+        for span in spans {
+            guard let gradient = span.gradient, span.range.length > 0 else { continue }
+            for item in lines {
+                let part = NSIntersectionRange(item.range, span.range)
+                guard part.length > 0, let runs = CTLineGetGlyphRuns(item.line) as? [CTRun] else { continue }
+                let baselineY = height - item.baseline
+                let path = CGMutablePath()
+                for run in runs {
+                    let count = CTRunGetGlyphCount(run)
+                    guard count > 0 else { continue }
+                    let attributes = CTRunGetAttributes(run) as NSDictionary
+                    guard attributes[EPUBAttribute.image.rawValue] == nil,
+                          let fontValue = attributes[kCTFontAttributeName as String] else { continue }
+                    let font = fontValue as! CTFont
+                    var glyphs = [CGGlyph](repeating: 0, count: count)
+                    var positions = [CGPoint](repeating: .zero, count: count)
+                    var indices = [CFIndex](repeating: 0, count: count)
+                    CTRunGetGlyphs(run, CFRange(location: 0, length: 0), &glyphs)
+                    CTRunGetPositions(run, CFRange(location: 0, length: 0), &positions)
+                    CTRunGetStringIndices(run, CFRange(location: 0, length: 0), &indices)
+                    for index in 0..<count where NSLocationInRange(indices[index], part) {
+                        var transform = CGAffineTransform(translationX: item.x + positions[index].x, y: baselineY + positions[index].y)
+                        if let outline = CTFontCreatePathForGlyph(font, glyphs[index], &transform) { path.addPath(outline) }
+                    }
+                }
+                guard !path.isEmpty, let box = Self.box(of: part, in: item) else { continue }
+                // 行内坐标（y 向下）换成 CoreText 坐标（y 向上）。
+                var rect = CGRect(x: box.minX, y: height - box.maxY, width: box.width, height: box.height).union(path.boundingBoxOfPath)
+                let f0 = CGFloat(part.location - span.range.location) / CGFloat(span.range.length)
+                let f1 = CGFloat(NSMaxRange(part) - span.range.location) / CGFloat(span.range.length)
+                let horizontal = abs(sin(gradient.angle * .pi / 180)) > 0.7
+                if horizontal, f1 - f0 > 0.01, f1 - f0 < 0.999 {
+                    // 这一行只是整个匹配的一段：把渐变拉长到整个匹配的长度，只露出这一段对应的颜色。
+                    let full = rect.width / (f1 - f0)
+                    rect = CGRect(x: rect.minX - full * f0, y: rect.minY, width: full, height: rect.height)
+                }
+                context.saveGState()
+                context.addPath(path)
+                context.clip()
+                // CoreText 坐标 y 向上：角度上下翻转。
+                ReaderHighlightDrawing.drawGradient(colors: gradient.colors, angle: 180 - gradient.angle, in: rect, context: context)
+                context.restoreGState()
+            }
+        }
+    }
+
+    /// 表格行：单元格底色、文字（CTFrame）、单元格里的图片、网格线。
+    private func drawTableRows(lines: [EPUBLaidLine], height: CGFloat, themeColor: CGColor, context: CGContext) {
+        let key = EPUBAttribute.tableRow.rawValue
+        for item in lines {
+            guard let runs = CTLineGetGlyphRuns(item.line) as? [CTRun] else { continue }
+            for run in runs {
+                guard let row = (CTRunGetAttributes(run) as NSDictionary)[key] as? EPUBTableRow else { continue }
+                let x = item.x + CTLineGetOffsetForStringIndex(item.line, CTRunGetStringRange(run).location, nil)
+                let bottom = height - item.baseline
+                Self.draw(row, at: CGPoint(x: x, y: bottom), themeColor: themeColor, publication: publication, context: context)
+            }
+        }
+    }
+
+    /// 画一行表格（CoreText 坐标，origin 是这一行的左下角）。
+    static func draw(_ row: EPUBTableRow, at origin: CGPoint, themeColor: CGColor, publication: EPUBPublication?, context: CGContext) {
+        context.saveGState()
+        let rowRect = CGRect(x: origin.x, y: origin.y, width: row.width, height: row.height)
+        context.clip(to: rowRect.insetBy(dx: -1, dy: -1))
+        for cell in row.cells {
+            let cellRect = CGRect(x: origin.x + cell.x, y: origin.y, width: cell.width, height: row.height)
+            if let background = cell.background {
+                context.setFillColor(background)
+                context.fill(cellRect)
+            } else if cell.header, row.bordered {
+                context.setFillColor(themeColor.copy(alpha: 0.06) ?? themeColor)
+                context.fill(cellRect)
+            }
+        }
+        let scale = UIScreen.main.scale
+        for cell in row.cells where cell.text.length > 0 {
+            let textRect = CGRect(x: origin.x + cell.x + row.padding, y: origin.y + row.padding,
+                                  width: max(cell.width - row.padding * 2, 4), height: max(row.height - row.padding * 2, 4))
+            let framesetter = CTFramesetterCreateWithAttributedString(cell.text as CFAttributedString)
+            let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), CGPath(rect: textRect, transform: nil), nil)
+            context.textMatrix = .identity
+            context.setFillColor(themeColor)
+            context.setStrokeColor(themeColor)
+            CTFrameDraw(frame, context)
+            for (image, rect) in imageRuns(in: frame) where !image.fullPage {
+                let target = rect.offsetBy(dx: textRect.minX, dy: textRect.minY)
+                if let picture = cgImage(for: image, publication: publication, maxPixel: max(Int(max(target.width, target.height) * scale), 32)) {
+                    context.interpolationQuality = .high
+                    context.draw(picture, in: target)
+                }
+            }
+        }
+        if row.bordered {
+            let color = row.borderColor ?? themeColor.copy(alpha: 0.45) ?? themeColor
+            context.setFillColor(color)
+            let line: CGFloat = 0.6
+            // 每行画自己的下边和左右竖线；第一行再画上边。
+            context.fill(CGRect(x: rowRect.minX, y: rowRect.minY, width: rowRect.width, height: line))
+            if row.isFirst { context.fill(CGRect(x: rowRect.minX, y: rowRect.maxY - line, width: rowRect.width, height: line)) }
+            context.fill(CGRect(x: rowRect.minX, y: rowRect.minY, width: line, height: rowRect.height))
+            for cell in row.cells {
+                context.fill(CGRect(x: origin.x + cell.x + cell.width - line, y: rowRect.minY, width: line, height: rowRect.height))
+            }
+        }
         context.restoreGState()
     }
 
@@ -418,36 +576,190 @@ final class EPUBPageView: UIView {
                 guard part.length > 0, let box = Self.box(of: part, in: item) else { continue }
                 let baselineY = height - item.baseline
                 if let color = span.underline {
-                    stroke(from: box.minX, to: box.maxX, y: baselineY - max(item.descent * 0.55, 1.5), color: color, dashed: span.dashed)
+                    if span.wavy {
+                        Self.strokeDecoration(from: box.minX, to: box.maxX, y: baselineY - max(item.descent * 0.6, 2), color: color.cgColor,
+                                              style: 4, downward: true, context: context)
+                    } else {
+                        stroke(from: box.minX, to: box.maxX, y: baselineY - max(item.descent * 0.55, 1.5), color: color, dashed: span.dashed)
+                    }
                 }
                 if let color = span.strike {
-                    stroke(from: box.minX, to: box.maxX, y: baselineY + item.ascent * 0.32, color: color, dashed: span.dashed)
+                    if span.wavy {
+                        Self.strokeDecoration(from: box.minX, to: box.maxX, y: baselineY + item.ascent * 0.32, color: color.cgColor,
+                                              style: 4, downward: false, context: context)
+                    } else {
+                        stroke(from: box.minX, to: box.maxX, y: baselineY + item.ascent * 0.32, color: color, dashed: span.dashed)
+                    }
                 }
             }
         }
     }
 
+    /// 竖排：CTFrame 整页绘制；朗读高亮、正则高亮（文字颜色、底色、下划线 / 删除线、波浪线）、
+    /// 书里的行内底色和删除线、文字底线都按竖排的列位置另外画（列从上往下，下划线画在字的右边）。
     private func drawFrame(_ frame: CTFrame, at origin: CGPoint, height: CGFloat, context: CGContext) {
+        let frameRange = CTFrameGetStringRange(frame)
+        let pageRange = NSRange(location: frameRange.location, length: max(frameRange.length, 0))
+        let spans = decorations.filter { NSIntersectionRange($0.range, pageRange).length > 0 }
+        let themeColor = appearance.text.cgColor
+        // CoreText 坐标的框换成 UIKit 坐标（底色、背景图按 UIKit 方向画）。
+        func uikit(_ rect: CGRect) -> CGRect {
+            CGRect(x: origin.x + rect.minX, y: origin.y + height - rect.maxY, width: rect.width, height: rect.height)
+        }
+        if let highlight, highlight.length > 0 {
+            context.setFillColor(highlightColor.cgColor)
+            for box in Self.verticalBoxes(of: highlight, in: frame) { context.fill(uikit(box).insetBy(dx: -1, dy: -1)) }
+        }
+        if let string = layout?.content.attributedString, NSMaxRange(pageRange) <= string.length {
+            string.enumerateAttribute(EPUBAttribute.background, in: pageRange, options: []) { value, range, _ in
+                guard let value else { return }
+                context.setFillColor(value as! CGColor)
+                for box in Self.verticalBoxes(of: range, in: frame) { context.fill(uikit(box)) }
+            }
+        }
+        for span in spans {
+            guard let drawing = span.drawing, drawing.drawsBackground else { continue }
+            for box in Self.verticalBoxes(of: span.range, in: frame) { drawing.drawBackground(in: uikit(box), context: context) }
+        }
         context.saveGState()
         context.translateBy(x: origin.x, y: origin.y + height)
         context.scaleBy(x: 1, y: -1)
         context.textMatrix = .identity
-        context.setFillColor(appearance.text.cgColor)
-        context.setStrokeColor(appearance.text.cgColor)
-        CTFrameDraw(frame, context)
+        context.setFillColor(themeColor)
+        context.setStrokeColor(themeColor)
+        // 正则高亮的文字颜色：用加了颜色的文字重新排同一页（颜色不改变排版，行和列完全一样）。
+        let drawn = spans.contains(where: { $0.color != nil }) ? (coloredFrame(for: frame, spans: spans) ?? frame) : frame
+        CTFrameDraw(drawn, context)
+        func stroke(_ box: CGRect, at x: CGFloat, color: CGColor, style: Int) {
+            // 竖排的线是竖线：在 (x, box.minY…box.maxY) 画。波浪线按旋转后的坐标画。
+            if style == 4 {
+                context.saveGState()
+                context.translateBy(x: x, y: box.maxY)
+                context.rotate(by: -.pi / 2)
+                Self.strokeDecoration(from: 0, to: box.height, y: 0, color: color, style: 4, downward: true, context: context)
+                context.restoreGState()
+                return
+            }
+            context.setFillColor(color)
+            if style == 3 || style == 2 {
+                var y = box.minY
+                while y < box.maxY {
+                    context.fill(CGRect(x: x, y: y, width: 0.9, height: min(style == 2 ? 1.2 : 3.5, box.maxY - y)))
+                    y += style == 2 ? 2.6 : 5.5
+                }
+            } else {
+                context.fill(CGRect(x: x, y: box.minY, width: 0.8, height: box.height))
+            }
+        }
+        if let string = layout?.content.attributedString, NSMaxRange(pageRange) <= string.length {
+            string.enumerateAttribute(EPUBAttribute.strike, in: pageRange, options: []) { value, range, _ in
+                guard value != nil else { return }
+                let color = (string.attribute(Self.foregroundKey, at: range.location, effectiveRange: nil)).map { $0 as! CGColor } ?? themeColor
+                for box in Self.verticalBoxes(of: range, in: frame) { stroke(box, at: box.midX - 0.4, color: color, style: 0) }
+            }
+        }
+        for span in spans {
+            for box in Self.verticalBoxes(of: span.range, in: frame) {
+                if let color = span.underline {
+                    stroke(box, at: box.maxX + 1.5, color: color.cgColor, style: span.wavy ? 4 : (span.dashed ? 3 : 0))
+                }
+                if let color = span.strike {
+                    stroke(box, at: box.midX - 0.4, color: color.cgColor, style: span.wavy ? 4 : (span.dashed ? 3 : 0))
+                }
+            }
+        }
+        if appearance.underlineMode != 0, let lines = CTFrameGetLines(frame) as? [CTLine] {
+            // 文字底线：竖排画在每一列的左边。
+            let color = appearance.text.withAlphaComponent(0.45).cgColor
+            for line in lines {
+                let range = CTLineGetStringRange(line)
+                guard range.length > 0 else { continue }
+                for box in Self.verticalBoxes(of: NSRange(location: range.location, length: range.length), in: frame) {
+                    stroke(box, at: box.minX - 1.5, color: color, style: appearance.underlineMode == 2 ? 3 : 0)
+                }
+            }
+        }
+        context.setFillColor(themeColor)
         drawImages(Self.imageRuns(in: frame), context: context)
         context.restoreGState()
+    }
+
+    /// 竖排一段文字在每一列里的框（CoreText 坐标，原点在正文区左下角）：
+    /// 直排的字以列的基线为中线，宽度是字的上伸 + 下伸；沿列往下按字的偏移量。
+    static func verticalBoxes(of range: NSRange, in frame: CTFrame) -> [CGRect] {
+        guard range.length > 0, let lines = CTFrameGetLines(frame) as? [CTLine], !lines.isEmpty else { return [] }
+        var origins = [CGPoint](repeating: .zero, count: lines.count)
+        CTFrameGetLineOrigins(frame, CFRange(location: 0, length: 0), &origins)
+        var boxes: [CGRect] = []
+        for (index, line) in lines.enumerated() {
+            let lineRange = CTLineGetStringRange(line)
+            let part = NSIntersectionRange(NSRange(location: lineRange.location, length: lineRange.length), range)
+            guard part.length > 0 else { continue }
+            let o0 = CTLineGetOffsetForStringIndex(line, part.location, nil)
+            var o1 = CTLineGetOffsetForStringIndex(line, NSMaxRange(part), nil)
+            if NSMaxRange(part) >= lineRange.location + lineRange.length {
+                var ascent: CGFloat = 0, descent: CGFloat = 0
+                let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, nil)) - CGFloat(CTLineGetTrailingWhitespaceWidth(line))
+                o1 = max(o1, width)
+            }
+            guard abs(o1 - o0) > 0.5 else { continue }
+            var ascent: CGFloat = 0, descent: CGFloat = 0
+            _ = CTLineGetTypographicBounds(line, &ascent, &descent, nil)
+            let half = max((ascent + descent) / 2, 2)
+            let origin = origins[index]
+            boxes.append(CGRect(x: origin.x - half, y: origin.y - max(o0, o1), width: half * 2, height: abs(o1 - o0)))
+        }
+        return boxes
+    }
+
+    static let foregroundKey = NSAttributedString.Key(kCTForegroundColorAttributeName as String)
+    static let foregroundFromContextKey = NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String)
+
+    /// 竖排：给正则高亮的文字加上颜色后重新排同一页的 CTFrame（同一章同一组高亮只建一次 framesetter）。
+    private static var coloredFramesetters: [(key: String, framesetter: CTFramesetter)] = []
+
+    private func coloredFrame(for frame: CTFrame, spans: [EPUBDecorationSpan]) -> CTFrame? {
+        guard let layout else { return nil }
+        let key = "\(ObjectIdentifier(layout.content).hashValue)|\(decorations.count)|\(decorations.first?.range.location ?? -1)|\(appearance.text.description)"
+        var framesetter = Self.coloredFramesetters.first(where: { $0.key == key })?.framesetter
+        if framesetter == nil {
+            let string = NSMutableAttributedString(attributedString: layout.content.attributedString)
+            for span in decorations {
+                guard let color = span.color, NSMaxRange(span.range) <= string.length else { continue }
+                // 书里自带颜色的字保持原色（和横排一样只给使用主题颜色的字上色）。
+                string.enumerateAttribute(Self.foregroundKey, in: span.range, options: []) { value, part, _ in
+                    guard value == nil else { return }
+                    string.removeAttribute(Self.foregroundFromContextKey, range: part)
+                    string.addAttribute(Self.foregroundKey, value: color.cgColor, range: part)
+                }
+            }
+            let created = CTFramesetterCreateWithAttributedString(string as CFAttributedString)
+            Self.coloredFramesetters.append((key, created))
+            if Self.coloredFramesetters.count > 3 { Self.coloredFramesetters.removeFirst() }
+            framesetter = created
+        }
+        guard let framesetter else { return nil }
+        let range = CTFrameGetStringRange(frame)
+        let path = CTFrameGetPath(frame)
+        let attributes = [kCTFrameProgressionAttributeName: NSNumber(value: CTFrameProgression.rightToLeft.rawValue)] as CFDictionary
+        return CTFramesetterCreateFrame(framesetter, range, path, attributes)
     }
 
     private func drawImages(_ items: [(EPUBImageRun, CGRect)], context: CGContext) {
         let scale = window?.screen.scale ?? UIScreen.main.scale
         for (run, rect) in items where !run.fullPage {
             let maxPixel = Int(max(rect.width, rect.height) * scale)
-            guard let image = publication?.image(at: run.path, maxPixel: max(maxPixel, 32)) else { continue }
+            guard let image = Self.cgImage(for: run, publication: publication, maxPixel: max(maxPixel, 32)) else { continue }
             // CoreText 坐标（y 向上）里直接画 CGImage 正好是正的。
             context.interpolationQuality = .high
             context.draw(image, in: rect)
         }
+    }
+
+    /// 图片文件或正文里的 <svg>（没有 publication 时，<svg> 直接画）。
+    static func cgImage(for run: EPUBImageRun, publication: EPUBPublication?, maxPixel: Int) -> CGImage? {
+        if let publication { return publication.image(for: run, maxPixel: maxPixel) }
+        return run.svgSource.flatMap { EPUBSVGRenderer.render($0, maxPixel: maxPixel) }
     }
 
     /// 横排页里的图片和它们在 CoreText 坐标（y 向上，原点在正文区左下角）里的位置。
@@ -531,25 +843,56 @@ final class EPUBPageView: UIView {
         for (image, imageRect) in Self.imageRuns(in: frame) where imageRect.insetBy(dx: -6, dy: -6).contains(local) {
             return Hit(link: nil, image: image)
         }
-        guard let lines = CTFrameGetLines(frame) as? [CTLine], !lines.isEmpty else { return Hit() }
-        var origins = [CGPoint](repeating: .zero, count: lines.count)
-        CTFrameGetLineOrigins(frame, CFRange(location: 0, length: 0), &origins)
-        for (index, line) in lines.enumerated() {
-            var ascent: CGFloat = 0
-            var descent: CGFloat = 0
-            let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, nil))
-            let origin = origins[index]
-            let box = CGRect(x: origin.x, y: origin.y - descent - 4, width: width, height: ascent + descent + 8)
-            guard box.contains(local) else { continue }
-            let stringIndex = CTLineGetStringIndexForPosition(line, CGPoint(x: local.x - origin.x, y: 0))
+        if let stringIndex = Self.verticalIndex(at: local, in: frame) {
             for candidate in [stringIndex, stringIndex - 1] where candidate >= 0 && candidate < string.length {
                 if let link = string.attribute(EPUBAttribute.link, at: candidate, effectiveRange: nil) as? EPUBLinkTarget {
                     return Hit(link: link, image: nil)
                 }
             }
-            return Hit()
         }
         return Hit()
+    }
+
+    /// 竖排：点落在哪一列、列里第几个字（CoreText 坐标）。列以基线为中线，沿列往下数偏移。
+    static func verticalIndex(at local: CGPoint, in frame: CTFrame) -> Int? {
+        guard let lines = CTFrameGetLines(frame) as? [CTLine], !lines.isEmpty else { return nil }
+        var origins = [CGPoint](repeating: .zero, count: lines.count)
+        CTFrameGetLineOrigins(frame, CFRange(location: 0, length: 0), &origins)
+        for (index, line) in lines.enumerated() {
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            let length = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, nil))
+            let origin = origins[index]
+            let half = max((ascent + descent) / 2, 4)
+            let box = CGRect(x: origin.x - half - 4, y: origin.y - length - 4, width: half * 2 + 8, height: length + 8)
+            guard box.contains(local) else { continue }
+            return CTLineGetStringIndexForPosition(line, CGPoint(x: origin.y - local.y, y: 0))
+        }
+        return nil
+    }
+
+    /// 页面坐标上的点按在哪个字上（长按替换用）：本章文字里的偏移；没按在字上返回 nil。
+    func characterIndex(at point: CGPoint) -> Int? {
+        guard let page, page.fullPageImage == nil, let layout else { return nil }
+        let rect = part == .contentOnly
+            ? CGRect(x: geometry.contentRect.minX, y: 0, width: geometry.contentRect.width, height: geometry.contentRect.height)
+            : geometry.contentRect
+        let local = CGPoint(x: point.x - rect.minX, y: rect.height - (point.y - rect.minY))
+        let length = layout.content.length
+        if let frame = page.frame {
+            guard let index = Self.verticalIndex(at: local, in: frame) else { return nil }
+            return min(max(index, 0), max(length - 1, 0))
+        }
+        for item in page.lines {
+            let baselineY = rect.height - item.baseline
+            let box = CGRect(x: item.x - 4, y: baselineY - item.descent - 4, width: item.width + 8, height: item.ascent + item.descent + 8)
+            guard box.contains(local), item.range.length > 0 else { continue }
+            var index = CTLineGetStringIndexForPosition(item.line, CGPoint(x: local.x - item.x, y: 0))
+            // 取手指下面的那个字（光标位置在字的右半边时往前退一个）。
+            if index > item.range.location, CTLineGetOffsetForStringIndex(item.line, index, nil) > local.x - item.x { index -= 1 }
+            return min(max(index, item.range.location), NSMaxRange(item.range) - 1)
+        }
+        return nil
     }
 }
 
@@ -575,8 +918,8 @@ final class EPUBPageHostController: UIViewController {
 }
 
 /// 把阅读设置里的正则高亮规则（ReaderHighlightStore）用在 EPUB 引擎的文字上：
-/// 用同一套 ReaderHighlighter 在纯文字上跑一遍，再把结果（文字颜色、底色 / 背景图、下划线、删除线）换成引擎能画的范围。
-/// 字体、字号类的规则会改变排版，EPUB 里不生效（只上色）。
+/// 用同一套 ReaderHighlighter 在纯文字上跑一遍，再把结果（文字颜色、渐变文字、底色 / 背景图、下划线、删除线、波浪线）换成引擎能画的范围。
+/// 字体、字号、字重类的规则由 EPUBHighlightFontTransform 在分页前改好（分页按新字号算）。
 @MainActor
 enum EPUBHighlightSpans {
     static func make(text: String, foreground: UIColor) -> [EPUBDecorationSpan] {
@@ -598,28 +941,142 @@ enum EPUBHighlightSpans {
             if underlineStyle != 0 { span.underline = (attributes[.underlineColor] as? UIColor) ?? color ?? foreground }
             if strikeStyle != 0 { span.strike = (attributes[.strikethroughColor] as? UIColor) ?? color ?? foreground }
             span.dashed = ((underlineStyle | strikeStyle) & pattern) != 0
-            if let wavy = drawing?.wavyUnderline, span.underline == nil { span.underline = wavy }
-            if let wavy = drawing?.wavyStrike, span.strike == nil { span.strike = wavy }
+            if let wavy = drawing?.wavyUnderline, span.underline == nil {
+                span.underline = wavy
+                span.wavy = true
+            }
+            if let wavy = drawing?.wavyStrike, span.strike == nil {
+                span.strike = wavy
+                span.wavy = true
+            }
+            span.gradient = drawing?.textGradient
             spans.append(span)
         }
         return spans
     }
 }
 
-/// EPUB 的替换净化 / 繁简转换处理器缓存：规则和设置不变时复用同一个（正则只编译一次，排版缓存也能继续用）。
+/// EPUB 的替换净化 / 繁简转换 / 编辑正文处理器缓存：规则和设置不变时复用同一个（正则只编译一次，排版缓存也能继续用）。
 @MainActor
 enum EPUBTextTransformCache {
     private static var lastKey = ""
     private static var lastValue: EPUBTextTransformer?
 
-    static func transformer(book: Book, rules: [ReplaceRule], converter: Int) -> EPUBTextTransformer? {
-        var key = "\(book.name)|\(book.origin)|\(converter)"
+    static func transformer(book: Book, rules: [ReplaceRule], converter: Int, editRevision: Int = 0) -> EPUBTextTransformer? {
+        var key = "\(book.name)|\(book.origin)|\(converter)|\(editRevision)|\(book.bookUrl)"
         for rule in rules where rule.isEnabled && rule.scopeContent {
             key += "|\(rule.id):\(rule.sortOrder):\(rule.isRegex):\(rule.pattern)=>\(rule.replacement)@\(rule.scope ?? "")!\(rule.excludeScope ?? "")"
         }
         if key == lastKey { return lastValue }
         lastKey = key
-        lastValue = ContentSanitizer.epubTextTransformer(book: book, rules: rules, converter: converter)
+        let edits = EPUBEditStore.edits(bookUrl: book.bookUrl)
+        lastValue = ContentSanitizer.epubTextTransformer(book: book, rules: rules, converter: converter,
+                                                         edits: edits, editsKey: "\(editRevision)")
+        return lastValue
+    }
+}
+
+/// 「编辑正文」在 EPUB 里的改动：不改书的文件，按 spine 文件记下每次保存的改动（覆盖层），排版时套用；
+/// 存在 Application Support/Legado/EPUBEdits/<书的键>.json，可以按章恢复原文。
+@MainActor
+enum EPUBEditStore {
+    static let revisionKey = "epubEditRevision"
+    private static var cache: [String: [String: [[EPUBTextEdit]]]] = [:]
+
+    private static func file(bookUrl: String) -> URL {
+        let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Legado/EPUBEdits", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder.appendingPathComponent(EPUBInlineContent.key(bookUrl) + ".json")
+    }
+
+    static func edits(bookUrl: String) -> [String: [[EPUBTextEdit]]] {
+        if let cached = cache[bookUrl] { return cached }
+        let value = (try? Data(contentsOf: file(bookUrl: bookUrl)))
+            .flatMap { try? JSONDecoder().decode([String: [[EPUBTextEdit]]].self, from: $0) } ?? [:]
+        cache[bookUrl] = value
+        return value
+    }
+
+    static func hasEdits(bookUrl: String, path: String) -> Bool {
+        !(edits(bookUrl: bookUrl)[path] ?? []).isEmpty
+    }
+
+    /// 记下一次保存的改动（坐标是保存前显示的文字）。
+    static func append(_ group: [EPUBTextEdit], bookUrl: String, path: String) {
+        guard !group.isEmpty else { return }
+        var all = edits(bookUrl: bookUrl)
+        all[path, default: []].append(group)
+        save(all, bookUrl: bookUrl)
+    }
+
+    /// 本章恢复原文。
+    static func clear(bookUrl: String, path: String) {
+        var all = edits(bookUrl: bookUrl)
+        guard all.removeValue(forKey: path) != nil else { return }
+        save(all, bookUrl: bookUrl)
+    }
+
+    private static func save(_ all: [String: [[EPUBTextEdit]]], bookUrl: String) {
+        cache[bookUrl] = all
+        if all.isEmpty {
+            try? FileManager.default.removeItem(at: file(bookUrl: bookUrl))
+        } else if let data = try? JSONEncoder().encode(all) {
+            try? data.write(to: file(bookUrl: bookUrl), options: .atomic)
+        }
+        UserDefaults.standard.set(UserDefaults.standard.integer(forKey: revisionKey) &+ 1, forKey: revisionKey)
+    }
+}
+
+/// 正则高亮规则里的字体 / 字号 / 字重用在 EPUB 上：在分页之前改掉匹配文字的字体，分页按新字号算，
+/// 不会出现字变大后挤出页面或行距不对的情况（文字本身不变，阅读位置不受影响）。
+@MainActor
+enum EPUBHighlightFontTransform {
+    private static var lastKey = ""
+    private static var lastValue: EPUBAttributeTransformer?
+
+    /// 只按 NSRegularExpression 跑正则（线程安全），可以在后台排版线程里用。
+    private final class Compiled: @unchecked Sendable {
+        let items: [(rule: ReaderHighlightRule, expression: NSRegularExpression)]
+        init(_ items: [(rule: ReaderHighlightRule, expression: NSRegularExpression)]) { self.items = items }
+    }
+
+    static func make(store: ReaderHighlightStore = .shared) -> EPUBAttributeTransformer? {
+        let rules = store.enabled ? store.rules.filter { $0.enabled && ($0.fontName != nil || $0.fontSize != nil || $0.fontWeight != nil) } : []
+        let key = rules.map { "\($0.id):\($0.pattern):\($0.fontName ?? ""):\($0.fontSize ?? 0):\($0.fontWeight ?? 0):\($0.noCrossParagraph)" }
+            .joined(separator: "|")
+        if key == lastKey { return lastValue }
+        lastKey = key
+        let compiled = Compiled(rules.compactMap { rule in
+            (try? NSRegularExpression(pattern: rule.pattern)).map { (rule, $0) }
+        })
+        guard !compiled.items.isEmpty else {
+            lastValue = nil
+            return nil
+        }
+        let fontKey = NSAttributedString.Key(kCTFontAttributeName as String)
+        lastValue = EPUBAttributeTransformer(key: "hf|" + key) { string in
+            let text = string.string
+            let ns = text as NSString
+            let full = NSRange(location: 0, length: ns.length)
+            for (rule, expression) in compiled.items {
+                for match in expression.matches(in: text, range: full).prefix(20_000) where match.range.length > 0 {
+                    var target = match.range
+                    if rule.noCrossParagraph {
+                        let lineBreak = ns.rangeOfCharacter(from: .newlines, options: [], range: target)
+                        if lineBreak.location != NSNotFound { target.length = lineBreak.location - target.location }
+                    }
+                    guard target.length > 0 else { continue }
+                    string.enumerateAttributes(in: target, options: []) { attributes, part, _ in
+                        guard attributes[EPUBAttribute.image] == nil, attributes[EPUBAttribute.tableRow] == nil,
+                              let value = attributes[fontKey] else { return }
+                        let base = unsafeBitCast(value as AnyObject, to: UIFont.self)
+                        let font = ReaderHighlighter.font(for: rule, base: base)
+                        string.addAttribute(fontKey, value: font as CTFont, range: part)
+                    }
+                }
+            }
+        }
         return lastValue
     }
 }

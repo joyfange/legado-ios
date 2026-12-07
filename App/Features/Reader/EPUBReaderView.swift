@@ -22,6 +22,8 @@ struct EPUBOriginalPane: UIViewControllerRepresentable {
     var onSwipeUp: (() -> Void)? = nil
     /// 正则高亮：一个 spine 的文字 → 高亮范围。
     var decorations: ((String) -> [EPUBDecorationSpan])? = nil
+    /// 长按正文：按住的词、所在段落（弹出「替换文字」）。
+    var onLongPressText: ((String, String) -> Void)? = nil
 
     final class Coordinator {
         var lastRequested = -1
@@ -68,6 +70,7 @@ struct EPUBOriginalPane: UIViewControllerRepresentable {
         controller.clickActions = clickActions
         controller.onSwipeUp = onSwipeUp
         controller.decorationProvider = decorations
+        controller.onLongPressText = onLongPressText
         let bridge = bridge
         let onSave = onSave
         let onChapter = onChapter
@@ -136,10 +139,14 @@ struct EPUBPaneStyle: Equatable {
     var highlightKey = ""
     /// 「上滑退出阅读」。
     var swipeUpExit = false
+    /// 「章节标题样式」用在 EPUB 标题上（阅读设置里打开「EPUB 标题使用这里的样式」时）。
+    var headingStyle: EPUBHeadingStyle?
+    /// 正则高亮规则里的字体 / 字号 / 字重（分页前生效）。
+    var fontTransform: EPUBAttributeTransformer?
 
     /// 改了要重新分页的设置。
     var typesettingKey: String {
-        "\(fontSize)|\(fontName ?? "")|\(boldText)|\(lightText)|\(lineSpacing)|\(paragraphSpacing)|\(letterSpacing)|\(indentEm)|\(textAlignment)|\(publisherStyles)|\(vertical)|\(textTransform?.key ?? "")"
+        "\(fontSize)|\(fontName ?? "")|\(boldText)|\(lightText)|\(lineSpacing)|\(paragraphSpacing)|\(letterSpacing)|\(indentEm)|\(textAlignment)|\(publisherStyles)|\(vertical)|\(textTransform?.key ?? "")|\(String(describing: headingStyle))|\(fontTransform?.key ?? "")"
     }
 
     /// 改了正文区大小的设置。

@@ -398,6 +398,192 @@ struct EPUBEngineTests {
         #expect(content.attributedString.attribute(EPUBAttribute.strike, at: text.range(of: "甲").location, effectiveRange: nil) == nil)
     }
 
+    // MARK: - 替换净化、编辑正文、表格、矢量图、着重号、标题样式
+
+    /// 替换净化在整章纯文字上匹配：规则能跨过 <b> 等格式标签，剩下的文字保留原来的格式；锚点跟着换算。
+    @Test func replaceRulesMatchAcrossFormattingTagsAndKeepStyles() {
+        let replacer = EPUBContentReplacer(rules: [
+            EPUBContentReplacer.Rule(name: "广告", pattern: "本书由.{0,6}整理", replacement: "", isRegex: true, timeoutMilliseconds: 0),
+            EPUBContentReplacer.Rule(name: "错字", pattern: "甲乙", replacement: "甲乙丙", isRegex: false, timeoutMilliseconds: 0)
+        ], book: nil)
+        let transform = EPUBTextTransformer(key: "r", node: nil, replacer: replacer)
+        let html = "<p>本书由<b>某站</b>整理正文<b>加粗</b>甲乙</p><p id='after'>后一段</p>"
+        let content = EPUBContentBuilder.build(html: html, path: "r.xhtml",
+                                               typesetting: EPUBTypesetting(pageWidth: 320, pageHeight: 520, textTransform: transform))
+        let text = content.text as NSString
+        #expect(!content.text.contains("本书由"))
+        #expect(!content.text.contains("某站"))
+        #expect(content.text.contains("正文加粗甲乙丙"))
+        let bold = content.attributedString.attribute(NSAttributedString.Key(kCTFontAttributeName as String),
+                                                      at: text.range(of: "加粗").location, effectiveRange: nil)
+        #expect(CTFontGetSymbolicTraits(bold as! CTFont).contains(.traitBold), "替换后其余文字的格式不变")
+        #expect(content.anchors["after"] == text.range(of: "后一段").location, "锚点换算到替换后的文字")
+        // 原文偏移 ↔ 显示偏移
+        let shown = text.range(of: "后一段").location
+        let base = content.offsetMap.backward(shown)
+        #expect(base > shown)
+        #expect(content.offsetMap.forward(base) == shown)
+        #expect(replacer.applyPlain("本书由某站整理标题") == "标题")
+    }
+
+    @Test func offsetMapRoundTripsAcrossPasses() {
+        let map = EPUBOffsetMap(passes: [
+            [EPUBOffsetMap.Edit(location: 2, oldLength: 3, newLength: 0), EPUBOffsetMap.Edit(location: 10, oldLength: 1, newLength: 4)],
+            [EPUBOffsetMap.Edit(location: 0, oldLength: 0, newLength: 2)]
+        ])
+        // 第一轮：删掉 2..<5，把 10 换成 4 个字；第二轮：开头插入 2 个字。
+        #expect(map.forward(0) == 2)
+        #expect(map.forward(6) == 5)
+        #expect(map.forward(12) == 2 + 12 - 3 + 3)
+        for offset in [0, 1, 6, 9, 12, 20] { #expect(map.backward(map.forward(offset)) == offset) }
+        #expect(EPUBOffsetMap().isIdentity)
+    }
+
+    /// 编辑正文：比出改动、套回带格式的文字，格式和图片保留；原文位置变了也能按前文找回。
+    @Test func contentEditsApplyAsOverlayKeepingFormatting() {
+        let html = "<p>第一段<b>粗体</b>文字。</p><p>第二段有错别子。</p><p><img src='x.png'/></p><p>第三段。</p>"
+        let plain = EPUBContentBuilder.build(html: html, path: "e.xhtml", typesetting: EPUBTypesetting(pageWidth: 320, pageHeight: 520))
+        var edited = plain.text.replacingOccurrences(of: "错别子", with: "错别字")
+        edited = edited.replacingOccurrences(of: "第三段。", with: "第三段，改过了。")
+        let edits = EPUBTextDiff.edits(from: plain.text, to: edited)
+        #expect(edits.count == 2)
+        let transform = EPUBTextTransformer(key: "e1", node: nil, replacer: nil, edits: ["e.xhtml": [edits]])
+        let content = EPUBContentBuilder.build(html: html, path: "e.xhtml",
+                                               typesetting: EPUBTypesetting(pageWidth: 320, pageHeight: 520, textTransform: transform))
+        #expect(content.text == edited)
+        let text = content.text as NSString
+        let bold = content.attributedString.attribute(NSAttributedString.Key(kCTFontAttributeName as String),
+                                                      at: text.range(of: "粗体").location, effectiveRange: nil)
+        #expect(CTFontGetSymbolicTraits(bold as! CTFont).contains(.traitBold))
+        #expect(content.text.contains("\u{FFFC}"), "图片还在")
+        // 另一个 spine 不受影响。
+        let other = EPUBContentBuilder.build(html: html, path: "other.xhtml",
+                                             typesetting: EPUBTypesetting(pageWidth: 320, pageHeight: 520, textTransform: transform))
+        #expect(other.text == plain.text)
+        // 前面加了文字（原文位置变了）：按前文找回改动。
+        let shifted = EPUBTextEdit(location: 0, context: "第二段有", original: "错别子", replacement: "错别字")
+        let string = NSMutableAttributedString(string: "新加的开头。第二段有错别子。")
+        let pass = EPUBTextDiff.apply([shifted], to: string)
+        #expect(string.string == "新加的开头。第二段有错别字。")
+        #expect(pass.count == 1)
+    }
+
+    /// 表格：每行一个占位字符，单元格按列排好；放不下时按比例压缩；表格文字可以朗读。
+    @Test func tablesBecomeGridRows() throws {
+        let html = """
+        <html><head><style>table { border: 1px solid #333; } td.num { background-color: #ffcc66; }</style></head><body>
+        <p>表格前</p><table id="t"><caption>人物表</caption><tr><th>姓名</th><th>介绍</th></tr>
+        <tr><td>甲</td><td>一段很长很长的介绍文字，会在单元格里自动换行，一段很长很长的介绍文字，会在单元格里自动换行。</td></tr>
+        <tr><td class="num" colspan="2">合并的一行</td></tr></table><p>表格后</p></body></html>
+        """
+        let typesetting = EPUBTypesetting(fontSize: 18, pageWidth: 320, pageHeight: 520)
+        let content = EPUBContentBuilder.build(html: html, path: "t.xhtml", typesetting: typesetting)
+        var rows: [EPUBTableRow] = []
+        content.attributedString.enumerateAttribute(EPUBAttribute.tableRow, in: NSRange(location: 0, length: content.length), options: []) { value, _, _ in
+            if let row = value as? EPUBTableRow { rows.append(row) }
+        }
+        #expect(rows.count == 3)
+        #expect(content.text.contains("人物表"))
+        #expect(content.text.contains("表格前") && content.text.contains("表格后"))
+        #expect(!content.text.contains("姓名"), "单元格的文字画在网格里")
+        #expect(rows.allSatisfy { $0.bordered })
+        #expect(rows[0].cells.count == 2 && rows[0].cells.allSatisfy(\.header))
+        #expect(abs(rows[0].width - 320) < 0.5)
+        #expect(rows[1].height > rows[0].height, "长单元格换行，行更高")
+        #expect(rows[2].cells.count == 1 && abs(rows[2].cells[0].width - rows[2].width) < 0.5, "跨列单元格占满整行")
+        #expect(rows[2].cells[0].background != nil)
+        #expect(rows[1].plainText.hasPrefix("甲"))
+        #expect(content.anchors["t"] != nil)
+        let layout = EPUBPaginator.layout(content: content, typesetting: typesetting)
+        #expect(!layout.pages.isEmpty)
+    }
+
+    /// 正文里直接写的 <svg>：当成图片，画得出来。
+    @Test func inlineSVGIsRenderedAsImage() throws {
+        let html = "<p>花饰：</p><svg xmlns='http://www.w3.org/2000/svg' width='120' height='40' viewBox='0 0 60 20'><path d='M0 10 C 10 0, 20 20, 30 10 S 50 0, 60 10' stroke='#a33' fill='none' stroke-width='2'/><circle cx='30' cy='10' r='4' fill='#a33'/></svg><p>后文</p>"
+        let content = EPUBContentBuilder.build(html: html, path: "s.xhtml", typesetting: EPUBTypesetting(pageWidth: 320, pageHeight: 520))
+        var run: EPUBImageRun?
+        content.attributedString.enumerateAttribute(EPUBAttribute.image, in: NSRange(location: 0, length: content.length), options: []) { value, _, _ in
+            if let value = value as? EPUBImageRun { run = value }
+        }
+        let image = try #require(run)
+        #expect(image.svgSource != nil)
+        #expect(abs(image.size.width - 120) < 1 && abs(image.size.height - 40) < 1)
+        let bitmap = try #require(EPUBSVGRenderer.render(image.svgSource!, maxPixel: 240))
+        #expect(bitmap.width == 240 && bitmap.height == 80)
+        // 画出来的不是空白。
+        let data = try #require(bitmap.dataProvider?.data as Data?)
+        #expect(data.contains { $0 != 0 })
+        #expect(EPUBSVGRenderer.path(from: "M10 10 h 20 v 20 H 10 Z m 5 5 l 3 3 A 5 5 0 0 1 30 30") != nil)
+    }
+
+    /// CSS text-emphasis：每个字挂一个着重号注音；标点不加。
+    @Test func textEmphasisAddsMarks() {
+        let html = "<html><head><style>.em { text-emphasis: dot; text-emphasis-position: under; }</style></head><body><p>普通<span class='em'>着重，</span></p></body></html>"
+        let content = EPUBContentBuilder.build(html: html, path: "m.xhtml", typesetting: EPUBTypesetting(pageWidth: 320, pageHeight: 520))
+        let text = content.text as NSString
+        let ruby = NSAttributedString.Key(kCTRubyAnnotationAttributeName as String)
+        #expect(content.attributedString.attribute(ruby, at: text.range(of: "着").location, effectiveRange: nil) != nil)
+        #expect(content.attributedString.attribute(ruby, at: text.range(of: "重").location, effectiveRange: nil) != nil)
+        #expect(content.attributedString.attribute(ruby, at: text.range(of: "，").location, effectiveRange: nil) == nil)
+        #expect(content.attributedString.attribute(ruby, at: text.range(of: "普").location, effectiveRange: nil) == nil)
+    }
+
+    /// 「章节标题样式」覆盖书里的标题：字号 = 正文字号 + 增量、颜色、对齐。
+    @Test func headingStyleOverridesBookHeadings() {
+        let html = "<html><head><style>h1 { font-size: 2em; color: #00aa00; text-align: right; }</style></head><body><h1>第一章</h1><p>正文。</p></body></html>"
+        let heading = EPUBHeadingStyle(alignment: 1, sizeDelta: 6, bold: false, color: [0.8, 0.1, 0.1, 1], topSpacing: 12, bottomSpacing: 8)
+        let content = EPUBContentBuilder.build(html: html, path: "h.xhtml",
+                                               typesetting: EPUBTypesetting(fontSize: 18, pageWidth: 320, pageHeight: 520, headingStyle: heading))
+        let fontKey = NSAttributedString.Key(kCTFontAttributeName as String)
+        let font = content.attributedString.attribute(fontKey, at: 0, effectiveRange: nil) as! CTFont
+        #expect(abs(CTFontGetSize(font) - 24) < 0.01)
+        #expect(!CTFontGetSymbolicTraits(font).contains(.traitBold))
+        let paragraph = content.attributedString.attribute(NSAttributedString.Key(kCTParagraphStyleAttributeName as String), at: 0, effectiveRange: nil)
+        var alignment = CTTextAlignment.natural
+        _ = CTParagraphStyleGetValueForSpecifier(paragraph as! CTParagraphStyle, .alignment, MemoryLayout<CTTextAlignment>.size, &alignment)
+        #expect(alignment == .center)
+        let color = content.attributedString.attribute(NSAttributedString.Key(kCTForegroundColorAttributeName as String), at: 0, effectiveRange: nil)
+        #expect(color != nil)
+        // 不打开时按原书。
+        let original = EPUBContentBuilder.build(html: html, path: "h.xhtml", typesetting: EPUBTypesetting(fontSize: 18, pageWidth: 320, pageHeight: 520))
+        let originalFont = original.attributedString.attribute(fontKey, at: 0, effectiveRange: nil) as! CTFont
+        #expect(abs(CTFontGetSize(originalFont) - 36) < 0.01)
+    }
+
+    /// 排版前的属性调整（高亮规则的字体字号）在分页前生效；文字不变。
+    @Test func attributeTransformRunsBeforePagination() {
+        let fontKey = NSAttributedString.Key(kCTFontAttributeName as String)
+        let transform = EPUBAttributeTransformer(key: "big") { string in
+            let range = (string.string as NSString).range(of: "大字")
+            guard range.location != NSNotFound else { return }
+            string.addAttribute(fontKey, value: CTFontCreateWithName("Helvetica" as CFString, 40, nil), range: range)
+        }
+        let typesetting = EPUBTypesetting(fontSize: 18, pageWidth: 320, pageHeight: 520, attributeTransform: transform)
+        let content = EPUBContentBuilder.build(html: "<p>普通大字普通</p>", path: "a.xhtml", typesetting: typesetting)
+        let location = (content.text as NSString).range(of: "大字").location
+        let font = content.attributedString.attribute(fontKey, at: location, effectiveRange: nil) as! CTFont
+        #expect(abs(CTFontGetSize(font) - 40) < 0.01)
+        #expect(typesetting != EPUBTypesetting(fontSize: 18, pageWidth: 320, pageHeight: 520), "调整参与排版缓存比较")
+    }
+
+    /// 逻辑属性 margin-inline-start 换成左边距。
+    @Test func logicalMarginsMapToPhysical() {
+        let html = "<html><head><style>p.q { margin-inline-start: 2em; }</style></head><body><p class='q'>缩进</p></body></html>"
+        let content = EPUBContentBuilder.build(html: html, path: "l.xhtml", typesetting: EPUBTypesetting(fontSize: 18, pageWidth: 320, pageHeight: 520))
+        let paragraph = content.attributedString.attribute(NSAttributedString.Key(kCTParagraphStyleAttributeName as String), at: 0, effectiveRange: nil)
+        var head: CGFloat = 0
+        _ = CTParagraphStyleGetValueForSpecifier(paragraph as! CTParagraphStyle, .headIndent, MemoryLayout<CGFloat>.size, &head)
+        #expect(abs(head - 36) < 0.5)
+    }
+
+    /// 阅读位置带原文偏移；旧格式（没有 base）照常读。
+    @Test func readingPositionKeepsBaseOffset() {
+        let position = EPUBReadingPosition(spine: 2, offset: 40, base: 55)
+        #expect(EPUBReadingPosition(json: position.json) == position)
+        #expect(EPUBReadingPosition(json: #"{"engine":"native","spine":2,"offset":10}"#)?.base == nil)
+    }
+
     // MARK: - 测试书
 
     private func longChapter() -> String {
