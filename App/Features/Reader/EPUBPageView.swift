@@ -599,25 +599,16 @@ final class EPUBPageView: UIView {
         }
     }
 
-    /// 用指定颜色画 run 里的一段字形（位置相对于 context.textPosition，和 CTRunDraw 一致）。
+    /// 用指定颜色画 run 里的一段字形：先把这段字形当作裁剪区域（和 CTRunDraw 同一位置），再整块填充高亮色。
+    /// CTRunDraw 总用 run 自己的颜色，按字形自己算位置容易和原来的排版错开，所以借文字裁剪模式换色。
     private func drawGlyphs(of run: CTRun, range: CFRange, color: CGColor, context: CGContext) {
-        guard range.length > 0,
-              let font = (CTRunGetAttributes(run) as NSDictionary)[kCTFontAttributeName as String] else {
-            CTRunDraw(run, context, range)
-            return
-        }
-        var glyphs = [CGGlyph](repeating: 0, count: range.length)
-        var positions = [CGPoint](repeating: .zero, count: range.length)
-        CTRunGetGlyphs(run, range, &glyphs)
-        CTRunGetPositions(run, range, &positions)
-        let origin = context.textPosition
-        for index in positions.indices {
-            positions[index].x += origin.x
-            positions[index].y += origin.y
-        }
+        guard range.length > 0 else { return }
         context.saveGState()
+        context.setTextDrawingMode(.clip)
+        CTRunDraw(run, context, range)
+        context.setTextDrawingMode(.fill)
         context.setFillColor(color)
-        CTFontDrawGlyphs(font as! CTFont, glyphs, positions, range.length, context)
+        context.fill(context.boundingBoxOfClipPath)
         context.restoreGState()
     }
 
