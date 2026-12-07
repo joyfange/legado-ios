@@ -103,10 +103,11 @@ struct LocalFileManagementTests {
         let unsupported = root.appendingPathComponent("unsupported.pdf")
         try Data("pdf".utf8).write(to: unsupported)
         await model.importLocalFiles([source, unsupported, source])
-        #expect(model.books.count == 3)
+        // 同一文件重复导入会识别为书架上已有的同一本书，不再产生重复条目
+        #expect(model.books.count == 1)
         #expect(model.books.first == original)
         #expect(model.errorMessage?.contains("unsupported.pdf") == true)
-        #expect(try await model.localFiles.list().count == 3)
+        #expect(try await model.localFiles.list().count == 1)
     }
 
     @Test func missingFileFromOldContainerCanBeRemovedFromShelf() async throws {
