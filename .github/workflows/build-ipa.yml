@@ -1,0 +1,49 @@
+name: 打包 IPA（未签名）
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["reader-improvements"]
+
+concurrency:
+  group: ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    name: 构建未签名 IPA
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: 选择 Xcode
+        run: |
+          XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          [ -n "$XC" ] && sudo xcode-select -s "$XC"
+          xcodebuild -version
+      - name: 构建（Release，真机，不签名）
+        run: |
+          set -o pipefail
+          xcodebuild -project Legado.xcodeproj -scheme Legado -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath DerivedData \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log | grep -E "(error:|\*\* BUILD)" | tail -n 80
+      - name: 打包
+        run: |
+          APP=$(ls -d DerivedData/Build/Products/Release-iphoneos/*.app | head -1)
+          echo "app: $APP"
+          rm -rf Payload && mkdir Payload && cp -R "$APP" Payload/
+          SHA=$(git rev-parse --short HEAD)
+          zip -qry "legado-ios-${SHA}-unsigned.ipa" Payload
+          ls -la *.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: legado-ios-unsigned-ipa
+          path: "*.ipa"
+          retention-days: 14
+      - name: 构建日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
