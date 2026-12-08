@@ -302,8 +302,11 @@ final class EPUBPageView: UIView {
     static func strokeBorder(_ side: EPUBBorderSide, from a: CGPoint, to b: CGPoint, inward: CGVector, theme: CGColor, context: CGContext,
                              page: CGColor? = nil) {
         var color = side.color ?? theme
-        // 书里的边框色和页面底色太接近（深色主题下的深蓝线、浅色主题下的白线）：改用主题文字色，看得见又不刺眼。
+        // 边框保留书里写的颜色；和页面底色太接近时：
+        // · 白色 / 近白的线在浅色页面上本来就是「看不见的分隔」（书是按白纸写的），不画，不再画成一条主题色粗条；
+        // · 其余（深色主题下的黑线、深蓝线）改用主题文字色，看得见又不刺眼。
         if let page, side.color != nil, abs(luminance(color) - luminance(page)) < 0.22 {
+            if luminance(color) > 0.9 { return }
             color = theme.copy(alpha: 0.6) ?? theme
         }
         let w = max(side.width, 0.5)

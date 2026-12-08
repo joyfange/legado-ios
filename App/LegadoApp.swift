@@ -99,18 +99,9 @@ struct LegadoApp: App {
                     default: break
                     }
                 }
-                // 打开文件 / 链接有两条路：SwiftUI 的 onOpenURL，以及场景代理（从微信、Telegram 的分享面板
-                // 「用其他应用打开」时，有时只走场景代理，onOpenURL 不触发——之前选了本应用却导入不进来）。
-                // 两条都交给 handleOpened，按地址去重，同一个文件只导入一次。
+                // 从 Telegram、微信、文件等「用其他应用打开 / 分享」送来的文件和链接（参考 Yuedu-reader：只走 onOpenURL，
+                // 冷启动送来的也会在界面出现后交到这里）。之前另外挂的场景代理、改写 SwiftUI 场景代理方法的钩子都去掉了。
                 .onOpenURL { url in Task { await handleOpened(url) } }
-                // 从别的应用打开文件时交给现有窗口处理，不另开一个新窗口（新窗口里收不到）。
-                .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
-                .onReceive(NotificationCenter.default.publisher(for: OpenedURLInbox.notification)) { _ in
-                    Task { for url in OpenedURLInbox.drain() { await handleOpened(url) } }
-                }
-                .task {
-                    for url in OpenedURLInbox.drain() { await handleOpened(url) }
-                }
         }
     }
 }
@@ -119,8 +110,6 @@ struct LegadoApp: App {
 extension LegadoApp {
     /// 看文件开头判断是不是书：EPUB 是 zip 且第一项是 mimetype=application/epub+zip；TXT 按能否解成文字判断。
     nonisolated static func sniffBookKind(_ url: URL) -> String? {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         let head = (try? handle.read(upToCount: 4096)) ?? Data()
@@ -138,44 +127,51 @@ extension LegadoApp {
         return String(data: head, encoding: gb18030) != nil ? "txt" : nil
     }
 
+    /// 别的应用送来的书先复制到本应用临时目录（参考 Yuedu-reader 的 SharedImportQueueDrainer）：
+    /// · 在后台线程读：文件可能在「文件」App 的云盘里还没下载，主线程上等下载会卡住、被系统看门狗杀掉；
+    /// · 用 NSFileCoordinator 读：别的应用 / 文件提供方正在写时也能拿到完整的文件；
+    /// · 扩展名不对（Telegram 的缓存名等）按内容判断成 epub / txt，复制时改成正确扩展名。
+    /// 不是书时返回 nil（交给主题 / 书源导入）。调用方在这期间保持安全作用域访问。
+    nonisolated static func stageIncomingBook(_ url: URL) -> URL? {
+        var staged: URL?
+        var coordinationError: NSError?
+        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: url, options: [], error: &coordinationError) { readable in
+            let ext = readable.pathExtension.lowercased()
+            let kind = ["epub", "txt"].contains(ext) ? ext : sniffBookKind(readable)
+            guard let kind else { return }
+            let folder = FileManager.default.temporaryDirectory
+                .appendingPathComponent("IncomingBooks", isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            var name = url.deletingPathExtension().lastPathComponent
+            if name.isEmpty || name.hasPrefix(".") { name = "导入的书" }
+            let target = folder.appendingPathComponent(name + "." + kind)
+            do {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try FileManager.default.copyItem(at: readable, to: target)
+                staged = target
+            } catch {
+                try? FileManager.default.removeItem(at: folder)
+            }
+        }
+        return staged
+    }
+
     @MainActor
     func handleOpened(_ url: URL) async {
         LegadoCrashLog.mark("收到打开请求 \(url.isFileURL ? url.lastPathComponent : (url.scheme ?? ""))")
         guard OpenedURLInbox.claim(url) else { return }
-        var url = url
-        // 有的应用送来的文件没有扩展名或扩展名不对（例如 Telegram 的缓存名）：按内容判断是不是 EPUB / TXT，
-        // 是的话复制一份改成正确扩展名再导入，不再当成书源链接处理掉。
-        if url.isFileURL, !["epub", "txt"].contains(url.pathExtension.lowercased()),
-           !ThemeFileCodec.recognizes(url), let kind = Self.sniffBookKind(url) {
+        if url.isFileURL {
+            // 整个导入期间保持安全作用域访问（原地打开的文件、文件提供方里的文件都需要），导入完才释放。
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            let name = url.deletingPathExtension().lastPathComponent
-            let copy = FileManager.default.temporaryDirectory
-                .appendingPathComponent((name.isEmpty ? "导入的书" : name) + "." + kind)
-            try? FileManager.default.removeItem(at: copy)
-            if (try? FileManager.default.copyItem(at: url, to: copy)) != nil {
-                LegadoCrashLog.mark("按内容识别为 \(kind)：\(url.lastPathComponent)")
-                url = copy
+            if !ThemeFileCodec.recognizes(url) {
+                let staged = await Task.detached(priority: .userInitiated) { Self.stageIncomingBook(url) }.value
+                if let staged {
+                    await importIncomingBook(staged, original: url)
+                    return
+                }
+                LegadoCrashLog.mark("不是书：\(url.lastPathComponent)")
             }
-        }
-        if url.isFileURL && ["epub", "txt"].contains(url.pathExtension.lowercased()) {
-            if !bookLibrary.hasLoaded { await bookLibrary.load() }
-            bookLibrary.clearError()
-            await bookLibrary.importPickedLocalFiles([LocalBookImportFile(url: url)])
-            let failed = bookLibrary.errorMessage != nil
-            LegadoCrashLog.mark(failed ? "导入失败 \(bookLibrary.errorMessage ?? "")" : "导入成功 \(url.lastPathComponent)")
-            sourceLibrary.notice = .init(kind: failed ? .error : .success,
-                                         title: failed ? "导入失败" : "《\(url.deletingPathExtension().lastPathComponent)》已加入书架",
-                                         detail: bookLibrary.errorMessage ?? "可以在书架里打开阅读")
-            // 系统放进本应用 Documents / tmp Inbox 的副本已经复制进书库，删掉，避免堆积、下次又导入一遍。
-            if !failed {
-                let path = url.standardizedFileURL.resolvingSymlinksInPath().path
-                let owned = [FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
-                             FileManager.default.temporaryDirectory]
-                    .compactMap { $0?.standardizedFileURL.resolvingSymlinksInPath().path }
-                if owned.contains(where: { path.hasPrefix($0) }) { try? FileManager.default.removeItem(at: url) }
-            }
-            return
         }
         // 主题文件（.mjtheme，或旧版主题 JSON）：先预览再导入。
         if url.isFileURL, ThemeFileCodec.recognizes(url) {
@@ -192,27 +188,35 @@ extension LegadoApp {
             }
         } else { await sourceLibrary.handleDeepLink(url) }
     }
+
+    @MainActor
+    private func importIncomingBook(_ staged: URL, original: URL) async {
+        defer { try? FileManager.default.removeItem(at: staged.deletingLastPathComponent()) }
+        if !bookLibrary.hasLoaded { await bookLibrary.load() }
+        bookLibrary.clearError()
+        await bookLibrary.importPickedLocalFiles([LocalBookImportFile(url: staged)])
+        let failed = bookLibrary.errorMessage != nil
+        let title = staged.deletingPathExtension().lastPathComponent
+        LegadoCrashLog.mark(failed ? "导入失败 \(bookLibrary.errorMessage ?? "")" : "导入成功 \(staged.lastPathComponent)")
+        sourceLibrary.notice = .init(kind: failed ? .error : .success,
+                                     title: failed ? "导入失败" : "《\(title)》已加入书架",
+                                     detail: bookLibrary.errorMessage ?? "可以在书架里打开阅读")
+        // 系统放进本应用 Documents / tmp Inbox 的副本已经复制进书库，删掉，避免堆积、下次又导入一遍（别的应用里的原文件不动）。
+        guard !failed else { return }
+        let path = original.standardizedFileURL.resolvingSymlinksInPath().path
+        let inboxes = [FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
+                       FileManager.default.temporaryDirectory]
+            .compactMap { $0?.standardizedFileURL.resolvingSymlinksInPath().path }
+        if inboxes.contains(where: { path.hasPrefix($0) }) { try? FileManager.default.removeItem(at: original) }
+    }
 }
 
 /// 场景代理收到的地址先放在这里，界面准备好后取走；同一地址几秒内只处理一次。
 @MainActor
 enum OpenedURLInbox {
-    static let notification = Notification.Name("legado.openedURL")
-    private static var pending: [URL] = []
     private static var recent: [String: Date] = [:]
     /// 正在导入的文件：「回到前台自动导入」看到它就跳过，避免两边同时导入同一个文件。
     static var inFlight: Set<String> = []
-
-    static func post(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        pending += urls
-        NotificationCenter.default.post(name: notification, object: nil)
-    }
-
-    static func drain() -> [URL] {
-        defer { pending = [] }
-        return pending
-    }
 
     static func claim(_ url: URL) -> Bool {
         let key = url.standardizedFileURL.absoluteString
@@ -226,22 +230,6 @@ enum OpenedURLInbox {
             inFlight.remove(url.standardizedFileURL.path)
         }
         return true
-    }
-}
-
-final class LegadoSceneDelegate: NSObject, UIWindowSceneDelegate {
-    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
-        let urls = connectionOptions.urlContexts.map(\.url)
-        LegadoCrashLog.mark("场景连接 代理=\(scene.delegate.map { String(describing: type(of: $0)) } ?? "无") 文件数=\(urls.count)")
-        if let delegate = scene.delegate, let cls = object_getClass(delegate) { SceneURLHook.install(on: cls) }
-        if !urls.isEmpty { LegadoCrashLog.mark("启动时带文件 \(urls.map(\.lastPathComponent).joined(separator: ","))") }
-        Task { @MainActor in OpenedURLInbox.post(urls) }
-    }
-
-    func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
-        let urls = URLContexts.map(\.url)
-        LegadoCrashLog.mark("场景收到文件 \(urls.map(\.lastPathComponent).joined(separator: ","))")
-        Task { @MainActor in OpenedURLInbox.post(urls) }
     }
 }
 
@@ -303,19 +291,11 @@ extension LegadoApp {
 final class LegadoAppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         LegadoCrashLog.install()
-        SceneURLHook.install()
         // 手机上旧版存下的「反向竖屏」会让打开书时闪退，换成竖向。
         if UIDevice.current.userInterfaceIdiom == .phone, UserDefaults.standard.string(forKey: "screenOrientation") == "4" {
             UserDefaults.standard.set("1", forKey: "screenOrientation")
         }
         return true
-    }
-
-    func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession,
-                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
-        let configuration = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
-        configuration.delegateClass = LegadoSceneDelegate.self
-        return configuration
     }
 
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
@@ -729,75 +709,3 @@ struct ThemeOpenPreviewSheet: View {
     }
 }
 
-
-/// SwiftUI 用自己的场景代理（AppSceneDelegate），我们在 configurationForConnecting 里给的代理类不会生效
-/// （运行轨迹里「场景连接 代理=AppSceneDelegate」）。从 Telegram、微信「用其他应用打开」送来的文件
-/// 只交给它，再由它转给 onOpenURL；中间任何一环没接上，文件就丢了。
-/// 这里直接在 SwiftUI 的场景代理上挂钩：系统一送来文件就记进运行轨迹并放进待导入队列，再照常交给 SwiftUI。
-enum SceneURLHook {
-    nonisolated(unsafe) private static var installed = false
-
-    static func install() {
-        guard !installed else { return }
-        installed = true
-        let names = ["SwiftUI.AppSceneDelegate", "_TtC7SwiftUI16AppSceneDelegate", "_TtC7SwiftUIP33_AppSceneDelegate"]
-        guard let cls = names.lazy.compactMap({ NSClassFromString($0) }).first else {
-            LegadoCrashLog.mark("场景挂钩：启动时没找到 SwiftUI 场景代理，等场景连接时再挂")
-            return
-        }
-        install(on: cls)
-    }
-
-    nonisolated(unsafe) private static var hookedClasses: Set<ObjectIdentifier> = []
-
-    /// 场景连接时按实际的代理类型再挂一次（类名对不上时的兜底）。
-    static func install(on cls: AnyClass) {
-        guard !hookedClasses.contains(ObjectIdentifier(cls)) else { return }
-        hookedClasses.insert(ObjectIdentifier(cls))
-        hookOpenURLContexts(cls)
-        hookWillConnect(cls)
-        LegadoCrashLog.mark("场景挂钩已安装 \(NSStringFromClass(cls))")
-    }
-
-    private static func hookOpenURLContexts(_ cls: AnyClass) {
-        let selector = NSSelectorFromString("scene:openURLContexts:")
-        typealias Original = @convention(c) (AnyObject, Selector, UIScene, NSSet) -> Void
-        let method = class_getInstanceMethod(cls, selector)
-        let original = method.map { unsafeBitCast(method_getImplementation($0), to: Original.self) }
-        let block: @convention(block) (AnyObject, UIScene, NSSet) -> Void = { target, scene, contexts in
-            nonisolated(unsafe) let received = contexts
-            MainActor.assumeIsolated {
-                let urls = received.compactMap { ($0 as? UIOpenURLContext)?.url }
-                LegadoCrashLog.mark("系统送来文件 \(urls.map(\.lastPathComponent).joined(separator: ","))")
-                OpenedURLInbox.post(urls)
-            }
-            original?(target, selector, scene, contexts)
-        }
-        let implementation = imp_implementationWithBlock(block)
-        if let method {
-            method_setImplementation(method, implementation)
-        } else {
-            class_addMethod(cls, selector, implementation, "v@:@@")
-        }
-    }
-
-    private static func hookWillConnect(_ cls: AnyClass) {
-        let selector = NSSelectorFromString("scene:willConnectToSession:options:")
-        guard let method = class_getInstanceMethod(cls, selector) else { return }
-        typealias Original = @convention(c) (AnyObject, Selector, UIScene, UISceneSession, UIScene.ConnectionOptions) -> Void
-        let original = unsafeBitCast(method_getImplementation(method), to: Original.self)
-        let block: @convention(block) (AnyObject, UIScene, UISceneSession, UIScene.ConnectionOptions) -> Void = { target, scene, session, options in
-            nonisolated(unsafe) let received = options
-            MainActor.assumeIsolated {
-                let urls = received.urlContexts.map(\.url)
-                LegadoCrashLog.mark("场景连接（系统） 文件数=\(urls.count) \(urls.map(\.lastPathComponent).joined(separator: ","))")
-                if !urls.isEmpty {
-                    // 界面还没准备好：稍后由界面的 .task 取走。
-                    OpenedURLInbox.post(urls)
-                }
-            }
-            original(target, selector, scene, session, options)
-        }
-        method_setImplementation(method, imp_implementationWithBlock(block))
-    }
-}

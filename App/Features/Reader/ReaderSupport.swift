@@ -166,6 +166,15 @@ enum ReaderEdgeSwipePolicy {
         guard let frame = frames[bookURL], bounds.intersects(frame) else { return nil }
         return frame
     }
+
+    /// 动画里那本书合上时的样子：书架上是封面就是这一块；仿真书架上立着的书只露出窄窄的书脊，
+    /// 就以书脊为中心、同样高度、按封面比例（3:4）画一本正面朝外的书——像把书从架上抽出来转向你再翻开，
+    /// 不会把封面压扁成一条。
+    static func bookFrame(for spineOrCover: CGRect) -> CGRect {
+        guard spineOrCover.height > 0, spineOrCover.width / spineOrCover.height < 0.5 else { return spineOrCover }
+        let width = spineOrCover.height * 0.72
+        return CGRect(x: spineOrCover.midX - width / 2, y: spineOrCover.minY, width: width, height: spineOrCover.height)
+    }
 }
 
 extension View {
@@ -245,7 +254,8 @@ enum ReaderBookTransitionMath {
         lerp(closed, open, phase(p, 0.02, 0.45))
     }
 
-    static func unfold(_ p: CGFloat) -> CGFloat { phase(p, 0.14, 0.90) }
+    /// 封面一离开书架就开始翻（之前 0.14 才开始翻，前一小段只有封面单独放大，看着像先弹出一张封面再打开）。
+    static func unfold(_ p: CGFloat) -> CGFloat { phase(p, 0.03, 0.86) }
     static func coverAngle(_ p: CGFloat) -> CGFloat { maxCoverRotation * unfold(p) }
     static func coverOpacity(_ p: CGFloat) -> CGFloat { 1 - phase(p, 0.84, 0.97) }
 
@@ -262,7 +272,8 @@ enum ReaderBookTransitionMath {
     }
 
     static func shadowOpacity(_ p: CGFloat) -> CGFloat {
-        clamp(0.18 + 0.20 * phase(p, 0, 0.25) - 0.38 * phase(p, 0.40, 1))
+        // 在书架上（p = 0）没有投影：之前一开始就有一圈投影，点开时封面四周像多了一道边框。
+        clamp(0.32 * phase(p, 0.02, 0.25) - 0.32 * phase(p, 0.40, 1))
     }
 
     static func backdropAlpha(_ p: CGFloat) -> CGFloat { phase(p, 0.04, 0.72) }
@@ -471,22 +482,6 @@ enum ReaderBookTransitionMath {
         return UIGraphicsImageRenderer(size: image.size).image { _ in image.draw(at: .zero) }.cgImage
     }
 
-    /// 屏幕上某一点的颜色（拿书架封面旁边的底色，盖住截图里的封面）。
-    static func color(at point: CGPoint, in view: UIView) -> UIColor? {
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        let image = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1), format: format).image { _ in
-            view.drawHierarchy(in: CGRect(origin: CGPoint(x: -point.x, y: -point.y), size: view.bounds.size), afterScreenUpdates: false)
-        }
-        guard let cg = image.cgImage, let data = cg.dataProvider?.data, let bytes = CFDataGetBytePtr(data),
-              CFDataGetLength(data) >= 4 else { return nil }
-        let info = cg.bitmapInfo.rawValue & CGBitmapInfo.alphaInfoMask.rawValue
-        let littleEndian = cg.bitmapInfo.contains(.byteOrder32Little)
-        let (r, g, b): (UInt8, UInt8, UInt8) = littleEndian ? (bytes[2], bytes[1], bytes[0])
-            : (info == CGImageAlphaInfo.premultipliedFirst.rawValue || info == CGImageAlphaInfo.first.rawValue || info == CGImageAlphaInfo.noneSkipFirst.rawValue)
-                ? (bytes[1], bytes[2], bytes[3]) : (bytes[0], bytes[1], bytes[2])
-        return UIColor(red: CGFloat(r) / 255, green: CGFloat(g) / 255, blue: CGFloat(b) / 255, alpha: 1)
-    }
 }
 
 /// 打开书（参考 Yuedu-reader 的 ReaderCardTransitionAnimator）：阅读页先不带动画地呈现在下面，
@@ -499,7 +494,8 @@ enum ReaderBookTransitionMath {
 
     /// 能播就播并返回 true（调用方随后不带动画地呈现阅读页）；书不在书架上可见时返回 false。
     @discardableResult
-    static func open(bookURL: String, coverAddress: String?, paperColor: UIColor, paperImage: UIImage?) -> Bool {
+    static func open(bookURL: String, coverAddress: String?, paperColor: UIColor, paperImage: UIImage?,
+                     present: @escaping @MainActor () -> Void) -> Bool {
         guard !UIAccessibility.isReduceMotionEnabled,
               let keyWindow = keyWindow(),
               let scene = keyWindow.windowScene,
@@ -511,19 +507,6 @@ enum ReaderBookTransitionMath {
         let bounds = keyWindow.bounds
         let cover = ReaderBookCoverImage.image(for: coverAddress) ?? ReaderBookCoverImage.snapshot(of: closed, in: keyWindow)
 
-        // 书架截图（封面那块用旁边的底色抹掉：动画里的那本书就是它），盖住下面正在呈现的阅读页。
-        let shelfFormat = UIGraphicsImageRendererFormat()
-        shelfFormat.scale = UIScreen.main.scale
-        let patch = ReaderBookCoverImage.color(at: CGPoint(x: max(closed.minX - 3, 0), y: closed.minY + 4), in: keyWindow)
-        let shelf = UIGraphicsImageRenderer(bounds: bounds, format: shelfFormat).image { context in
-            keyWindow.drawHierarchy(in: bounds, afterScreenUpdates: false)
-            if let patch {
-                patch.setFill()
-                UIBezierPath(roundedRect: closed.insetBy(dx: -1, dy: -1),
-                             cornerRadius: ReaderBookCoverImage.cornerRadius(for: closed)).fill()
-            }
-        }
-
         let overlay = UIWindow(windowScene: scene)
         overlay.frame = bounds
         overlay.windowLevel = .normal + 1
@@ -531,52 +514,80 @@ enum ReaderBookTransitionMath {
         let root = ReaderBookOverlayController()
         root.statusBarStyleSource = keyWindow.rootViewController
         overlay.rootViewController = root
-        let shelfView = UIImageView(image: shelf)
-        shelfView.frame = bounds
-        root.view.addSubview(shelfView)
-        // 等阅读页准备好之前，封面原地不动地盖在书架上（和书架上的一模一样，看不出停顿）。
-        let waitingCover = UIView(frame: closed)
-        waitingCover.layer.cornerRadius = ReaderBookCoverImage.cornerRadius(for: closed)
-        waitingCover.layer.cornerCurve = .continuous
-        waitingCover.layer.masksToBounds = true
-        waitingCover.layer.contents = cover?.cgImage
-        waitingCover.layer.contentsGravity = .resizeAspectFill
-        if cover == nil { waitingCover.backgroundColor = UIColor(red: 0.14, green: 0.15, blue: 0.16, alpha: 1) }
-        root.view.addSubview(waitingCover)
+        // 点下去立刻开始（之前先等阅读页排好再翻，点了之后会停顿半秒多）。书页先是阅读页的纸，
+        // 阅读页排好第一页后把正文截图叠到纸上（随书一起缩放），翻开时就能看到正文。
+        let paper = paperView(bounds.size, paperColor, paperImage)
+        let book = ReaderCloseTargets.bookFrame(for: closed)
+        let stage = ReaderBookStage(bounds: bounds, closedFrame: book,
+                                    closedRadius: ReaderBookCoverImage.cornerRadius(for: book),
+                                    openFrame: bounds, openRadius: 0,
+                                    page: paper, pageSize: bounds.size, cover: cover,
+                                    backdropColor: paperColor, backdropMaxAlpha: 1)
+        root.view.addSubview(stage.root)
+        stage.apply(0)
+        // 这一层先只有停在书架原位的那本书（和书架上的一模一样），其余透明、露出真实的书架。
         overlay.isHidden = false
         window = overlay
-
+        self.stage = stage
+        // 书架上的这本书藏起来（仿真书架上它后面的书、层板都还在），下一轮刷新后把这样的书架截下来垫在动画下面，
+        // 再呈现阅读页（不带动画，盖在截图下面）。不再用一块底色去抹封面（会在封面四周留出一圈边框）。
+        ReaderBookTransitionState.shared.hiddenBookURL = bookURL
         Task { @MainActor in
-            // 阅读页出现（装上合书手势）后再等两帧让第一页画出来；最多等约 0.6 秒，读得慢就用纸色的过渡页当书页。
+            // 等一帧，让书架按「藏起这本书」刷新完再截。
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            guard token == generation, window === overlay else { return }
+            if let shelf = keyWindow.snapshotView(afterScreenUpdates: true) {
+                shelf.frame = bounds
+                root.view.insertSubview(shelf, at: 0)
+            }
+            present()
+            start(stage: stage, paper: paper, overlay: overlay, keyWindow: keyWindow, token: token)
+        }
+        return true
+    }
+
+    private static func start(stage: ReaderBookStage, paper: UIView, overlay: UIWindow, keyWindow: UIWindow, token: Int) {
+        let gate = OpenGate()
+        stage.play(from: 0, to: 1) {
+            gate.animationDone = true
+            reveal(gate, overlay: overlay, token: token)
+        }
+        Task { @MainActor in
+            // 等阅读页出现（装上合书手势）后再等几帧让第一页画出来；读得慢时书停在翻开的纸上等它（最多约 3 秒），
+            // 不再先露出空白的过渡页、返回箭头和加载圈。
             var waited = 0
-            while waited < 20, ReaderBookCloser.active?.isHostOnScreen != true {
+            while waited < 100, ReaderBookCloser.active?.isHostOnScreen != true {
                 try? await Task.sleep(nanoseconds: 30_000_000)
                 waited += 1
             }
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            try? await Task.sleep(nanoseconds: 90_000_000)
             guard token == generation, window === overlay else { return }
-            let presented = topPresentedView(in: keyWindow)
-            let page: UIView = presented?.snapshotView(afterScreenUpdates: true) ?? paperView(bounds.size, paperColor, paperImage)
-            let stage = ReaderBookStage(bounds: bounds, closedFrame: closed,
-                                        closedRadius: ReaderBookCoverImage.cornerRadius(for: closed),
-                                        openFrame: bounds, openRadius: 0,
-                                        page: page, pageSize: bounds.size, cover: cover,
-                                        backdropColor: paperColor, backdropMaxAlpha: 1)
-            root.view.addSubview(stage.root)
-            stage.apply(0)
-            waitingCover.removeFromSuperview()
-            self.stage = stage
-            stage.play(from: 0, to: 1) {
-                guard token == generation else { return }
-                // 书页已经铺满整屏，就是下面的阅读页：直接拿掉这一层（稍微淡一下，防止这期间正文刚换过）。
-                UIView.animate(withDuration: 0.12, delay: 0, options: [.curveEaseOut]) {
-                    overlay.alpha = 0
-                } completion: { _ in
-                    if window === overlay { finish() }
-                }
+            if ReaderBookCloser.active?.isHostOnScreen == true,
+               let snapshot = topPresentedView(in: keyWindow)?.snapshotView(afterScreenUpdates: true) {
+                snapshot.frame = paper.bounds
+                snapshot.alpha = 0
+                paper.addSubview(snapshot)
+                UIView.animate(withDuration: 0.16) { snapshot.alpha = 1 }
             }
+            gate.contentShown = true
+            reveal(gate, overlay: overlay, token: token)
         }
-        return true
+    }
+
+    /// 动画播完、正文也截好了才拿掉动画层。
+    @MainActor private final class OpenGate {
+        var contentShown = false
+        var animationDone = false
+    }
+
+    private static func reveal(_ gate: OpenGate, overlay: UIWindow, token: Int) {
+        guard token == generation, window === overlay, gate.contentShown, gate.animationDone else { return }
+        // 书页已经铺满整屏，就是下面的阅读页：拿掉这一层（稍微淡一下）。
+        UIView.animate(withDuration: 0.14, delay: 0, options: [.curveEaseOut]) {
+            overlay.alpha = 0
+        } completion: { _ in
+            if window === overlay { finish() }
+        }
     }
 
     private static func paperView(_ size: CGSize, _ color: UIColor, _ image: UIImage?) -> UIView {
@@ -601,6 +612,7 @@ enum ReaderBookTransitionMath {
     }
 
     static func finish() {
+        if window != nil { ReaderBookTransitionState.shared.hiddenBookURL = nil }
         stage?.cancel()
         stage = nil
         window?.isHidden = true
@@ -860,7 +872,7 @@ struct ReaderEdgeSwipeDismiss: UIViewControllerRepresentable {
             let bounds = window.bounds
             let startRadius = hostView.layer.cornerRadius * hostView.transform.a
             let dim = self.dim
-            let targetFrame = ReaderCloseTargets.frame(for: bookURL, in: bounds)
+            let targetFrame = ReaderCloseTargets.frame(for: bookURL, in: bounds).map(ReaderCloseTargets.bookFrame)
             guard let target = targetFrame, !UIAccessibility.isReduceMotionEnabled else {
                 spinAway(pageSnapshot, from: start, radius: startRadius, window: window, bounds: bounds)
                 return

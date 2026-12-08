@@ -533,14 +533,13 @@ private struct BookshelfView: View {
                 // 开书动画（参考 Yuedu-reader）：书架上的封面翻开、放大成整页；阅读页在动画下面不带动画地呈现，
                 // 不再从底部滑上来。书不在书架上可见（继续阅读卡片等）时照旧滑上来。
                 let paper = ReaderOpeningPlaceholder.paper()
-                if ReaderBookOpener.open(bookURL: book.bookUrl, coverAddress: book.displayCoverUrl,
-                                         paperColor: paper.color, paperImage: paper.image) {
+                let opened = ReaderBookOpener.open(bookURL: book.bookUrl, coverAddress: book.displayCoverUrl,
+                                                   paperColor: paper.color, paperImage: paper.image) {
                     var transaction = Transaction()
                     transaction.disablesAnimations = true
                     withTransaction(transaction) { audioDestination = book }
-                } else {
-                    audioDestination = book
                 }
+                if !opened { audioDestination = book }
                 return
             }
             shelfDestination = request

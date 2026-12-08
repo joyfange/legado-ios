@@ -983,7 +983,7 @@ public enum EPUBContentBuilder {
                 guard let style = styles[index], style >= 0 else { return nil }
                 let width = widths[index] ?? 3
                 guard width > 0.05 else { return nil }
-                return EPUBBorderSide(width: CGFloat(min(width, 40)), style: style, color: colors[index].flatMap { Self.color($0) })
+                return EPUBBorderSide(width: CGFloat(min(width, 40)), style: style, color: colors[index].flatMap { Self.exactColor($0) })
             }
         }
 
