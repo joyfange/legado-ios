@@ -88,6 +88,8 @@ struct ReaderView: View {
     @State private var speechFollowSuspended = false
     /// 跟读自己发起的跳转目标（文字排版）：落到这一页不算用户翻页。
     @State private var speechFollowJumpTarget: Int?
+    /// 系统语音正在读的那一句（普通排版逐句高亮）；在线语音没有逐字回调时为 nil，高亮整段。
+    @State private var speechSentenceRange: NSRange?
     /// 原书排版：这个阅读页已经接上正在进行的朗读（高亮、跟读）。
     @State private var epubSpeechAttached = false
     /// 刚开始 / 重新开始朗读的一小段时间里，阅读位置的变化是开始朗读自己造成的，不算用户翻页。
@@ -463,6 +465,7 @@ struct ReaderView: View {
                 speech.onRemoteStop = nil
             }
             // 正在朗读：不停，交给应用级会话在后台接着读（锁屏、全局播放条可以控制、回到书里）。
+            readAloud.savesProgressWhileAttached = false
             readAloud.readerDisappeared(
                 bookUrl: book.bookUrl,
                 pageEnd: readAloudByPage && !usesOriginalEPUB && readerPageRanges.indices.contains(speechPageIndex)
@@ -668,7 +671,11 @@ struct ReaderView: View {
         .onChange(of: readerPosition) { position in
             noteTextSpeechFollowPosition(position)
         }
+        .onChange(of: speechFollowSuspended) { suspended in
+            readAloud.savesProgressWhileAttached = suspended && isReadingThisBookAloud
+        }
         .onChange(of: speech.currentSegmentIndex) { index in
+            speechSentenceRange = nil
             // 后台在读别的书：不拿那本书的段落来高亮、翻这本书的页。
             guard isReadingThisBookAloud else { return }
             if usesOriginalEPUB {
@@ -1177,6 +1184,10 @@ struct ReaderView: View {
         let index = speech.currentSegmentIndex
         guard model.paragraphs.indices.contains(index) else { return nil }
         let paragraph = model.paragraphs[index]
+        if let sentence = speechSentenceRange, sentence.location >= paragraph.id,
+           NSMaxRange(sentence) <= paragraph.id + paragraph.text.utf16.count {
+            return sentence
+        }
         if speechUI.firstSegmentParagraph == index, let start = speechUI.firstSegmentStart,
            start > paragraph.id, start < paragraph.id + paragraph.text.utf16.count {
             return NSRange(location: start, length: paragraph.id + paragraph.text.utf16.count - start)
@@ -1903,6 +1914,7 @@ struct ReaderView: View {
             },
             onImage: { url in previewImage = ReaderPreviewImage(url: url) },
             onSave: { [weak library] chapter, json in
+                if speechFollowSuspended, isReadingThisBookAloud { return }
                 let current = book
                 Task { await library?.updateProgress(for: current, chapter: chapter, epubLocation: json) }
             },
@@ -3404,6 +3416,8 @@ struct ReaderView: View {
 
 
     private func saveProgress(immediate: Bool = false) {
+        // 朗读中翻到别处在看：进度由朗读会话按读到的段落存（App 被关掉再打开还在朗读那里），这里不存翻到的页。
+        if speechFollowSuspended, isReadingThisBookAloud { return }
         if usesOriginalEPUB {
             // 原书排版：存引擎里的精确位置，不用文字页的字符位置（否则会把原书排版的位置冲掉）。
             let currentBook = book
@@ -3623,7 +3637,12 @@ struct ReaderView: View {
             speakPage(at: pageIndex, from: explicitPosition ?? readerPageRanges[pageIndex].location)
             return
         }
-        let position = explicitPosition ?? speechStartPosition
+        var position = explicitPosition ?? speechStartPosition
+        // 上次在这本书朗读到的段落就在这一页上（比如 App 被关掉后重新打开）：从那一段接着读，不从页首重读。
+        if explicitPosition == nil, let resume = ReadAloudResumeStore.load(bookUrl: book.bookUrl),
+           resume.chapter == model.currentIndex, resume.position > position, isTextPositionVisible(resume.position) {
+            position = resume.position
+        }
         let start = model.paragraphs.lastIndex(where: { $0.id <= position }) ?? 0
         var lines = model.paragraphs.indices.contains(start) ? model.paragraphs[start...].map(\.text) : []
         speechUI.firstSegmentStart = nil
@@ -3770,6 +3789,12 @@ struct ReaderView: View {
         }
         wireEPUBSpeechFollow(reader)
         var start = position ?? reader.currentPageStart
+        // 上次在这本书朗读到的段落就在当前这一页上：从那一段接着读，不从页首重读。
+        if position == nil, let resume = ReadAloudResumeStore.load(bookUrl: book.bookUrl),
+           resume.chapter == start.spine, resume.position > start.offset,
+           reader.isOnCurrentPage(spine: resume.chapter, offset: resume.position) {
+            start = EPUBReadingPosition(spine: resume.chapter, offset: resume.position)
+        }
         var paragraphs = reader.speechParagraphs(from: start)
         // 当前文件没有可读的文字（封面、插图页）：从下一个有文字的文件开始。
         if paragraphs.isEmpty, let next = reader.nextReadableSpine(after: start.spine) {
@@ -3930,16 +3955,61 @@ struct ReaderView: View {
 
     /// 系统语音逐词回调：长段落读到下一页时翻页。
     private func followEPUBSpokenRange(index: Int, range: NSRange, spoken: String) {
-        guard usesOriginalEPUB, epubSpeech.paragraphs.indices.contains(index), let reader = epubBridge.reader else { return }
+        guard isReadingThisBookAloud else { return }
+        guard usesOriginalEPUB else {
+            highlightTextSentence(index: index, range: range, spoken: spoken)
+            return
+        }
+        guard epubSpeech.paragraphs.indices.contains(index), let reader = epubBridge.reader else { return }
         let paragraph = epubSpeech.paragraphs[index]
-        let source = paragraph.text as NSString
-        // 朗读文字是清理过的段落（去掉首尾空白），按开头几个字找回它在原段落里的起点。
+        let local = Self.spokenLocation(in: paragraph.text, spoken: spoken, range: range)
+        let offset = paragraph.range.location + min(local, max(paragraph.range.length - 1, 0))
+        // 逐句高亮（参考 Yuedu-reader）：系统语音读到哪一句就只高亮那一句。
+        if speechHighlightEnabled {
+            let sentence = Self.sentenceRange(in: paragraph.text, at: local)
+            reader.setSpeechHighlight(spine: epubSpeech.spine,
+                                      range: NSRange(location: paragraph.range.location + sentence.location, length: sentence.length))
+        }
+        reader.follow(spine: epubSpeech.spine, offset: offset)
+    }
+
+    /// 普通排版：系统语音读到哪一句就高亮那一句（只在换句时刷新，不是每个字都刷新阅读页）。
+    private func highlightTextSentence(index: Int, range: NSRange, spoken: String) {
+        guard speechHighlightEnabled, !readAloudByPage, model.paragraphs.indices.contains(index) else { return }
+        let paragraph = model.paragraphs[index]
+        let local = Self.spokenLocation(in: paragraph.text, spoken: spoken, range: range)
+        let sentence = Self.sentenceRange(in: paragraph.text, at: local)
+        let absolute = NSRange(location: paragraph.id + sentence.location, length: sentence.length)
+        if speechSentenceRange != absolute { speechSentenceRange = absolute }
+    }
+
+    /// 朗读文字是清理过的段落（去掉首尾空白、从段中开始时只是后半段）：按开头几个字找回它在原段落里的起点。
+    static func spokenLocation(in text: String, spoken: String, range: NSRange) -> Int {
+        let source = text as NSString
         let spokenText = spoken as NSString
         let probe = spokenText.substring(to: min(6, spokenText.length))
         let found = probe.isEmpty ? NSNotFound : source.range(of: probe).location
         let base = found == NSNotFound ? 0 : found
-        let offset = paragraph.range.location + min(base + range.location, max(paragraph.range.length - 1, 0))
-        reader.follow(spine: epubSpeech.spine, offset: offset)
+        return min(base + range.location, max(source.length - 1, 0))
+    }
+
+    /// 包含这个位置的那一句（以。！？!?…；和换行断句，句末的引号、括号算在这一句里）。
+    static func sentenceRange(in text: String, at location: Int) -> NSRange {
+        let source = text as NSString
+        let length = source.length
+        guard length > 0 else { return NSRange(location: 0, length: 0) }
+        let enders: Set<unichar> = Set("。！？!?…；;\n".utf16)
+        let closers: Set<unichar> = Set("”’」』）)】》\"'".utf16)
+        let at = min(max(location, 0), length - 1)
+        var start = at
+        while start > 0, !enders.contains(source.character(at: start - 1)) { start -= 1 }
+        // 前一句末尾的引号、括号不算这一句。
+        while start < at, closers.contains(source.character(at: start)) { start += 1 }
+        var end = at
+        while end < length, !enders.contains(source.character(at: end)) { end += 1 }
+        while end < length, enders.contains(source.character(at: end)) { end += 1 }
+        while end < length, closers.contains(source.character(at: end)) { end += 1 }
+        return NSRange(location: start, length: max(end - start, 1))
     }
 
     private func continueEPUBSpeechToNextSpine() {

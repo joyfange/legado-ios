@@ -106,10 +106,12 @@ public enum EPUBPaginator {
             } else if typesetting.vertical, isTableOnly(string, text: text, range: segment) {
                 if tableTypesetter == nil { tableTypesetter = CTTypesetterCreateWithAttributedString(string as CFAttributedString) }
                 if let tableTypesetter {
-                    pages += layoutLines(string: string, text: text, typesetter: tableTypesetter, segment: segment, size: size)
+                    pages += layoutLines(string: string, text: text, typesetter: tableTypesetter, segment: segment, size: size,
+                                         publisherStyles: typesetting.publisherStyles)
                 }
             } else if let typesetter {
-                pages += layoutLines(string: string, text: text, typesetter: typesetter, segment: segment, size: size)
+                pages += layoutLines(string: string, text: text, typesetter: typesetter, segment: segment, size: size,
+                                     publisherStyles: typesetting.publisherStyles)
             } else if let framesetter {
                 pages += layoutFrames(text: text, framesetter: framesetter, segment: segment, size: size, isLastSegment: segmentEnd == length && pages.isEmpty)
             }
@@ -180,7 +182,7 @@ public enum EPUBPaginator {
     }
 
     static func layoutLines(string: NSAttributedString, text: NSString, typesetter: CTTypesetter,
-                            segment: NSRange, size: CGSize) -> [EPUBPage] {
+                            segment: NSRange, size: CGSize, publisherStyles: Bool = true) -> [EPUBPage] {
         var pages: [EPUBPage] = []
         var lines: [EPUBLaidLine] = []
         var pageStart = segment.location
@@ -265,7 +267,8 @@ public enum EPUBPaginator {
             for (index, item) in paragraphLines.enumerated() {
                 let needed = index == 0 && keepHeight <= size.height ? max(item.ascent + item.descent, keepHeight) : item.ascent + item.descent
                 // 页首留白（章首上边距、框的上边框）不能把这一行 / 这组表格行挤出页面。
-                let rawLeading = firstPageOfSegment ? min(pendingSpacing, size.height * 0.3) : boxTopRoom(string, at: paragraphStart)
+                // 章首上边距只在「使用书籍样式」时保留（关掉书籍样式时和以前一样从页顶开始，分页不变）。
+                let rawLeading = firstPageOfSegment && publisherStyles ? min(pendingSpacing, size.height * 0.3) : boxTopRoom(string, at: paragraphStart)
                 let leading = min(rawLeading, max(size.height - needed, 0))
                 let spacingAbove = index == 0 ? (lines.isEmpty ? leading : pendingSpacing) : metrics.lineSpacing
                 var top = y + spacingAbove

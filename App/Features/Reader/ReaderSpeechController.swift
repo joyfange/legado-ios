@@ -248,6 +248,8 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     private var followsSystemRate = true
     private var speechRate = 5
     private var readByPage = false
+    /// 按页朗读（片段序号是页内的，不是段落序号）。
+    var readsByPage: Bool { readByPage }
     private var streamsHTTPAudio = true
     private var voiceIdentifier = ""
     private var continuesAcrossChapters = false
@@ -1036,6 +1038,15 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
                 if !rest.isEmpty { systemSegments[systemSegmentIndex] = rest }
             }
             changeSystemSegment(to: systemSegmentIndex)
+        } else if httpEngine != nil, isSpeaking, httpSegments.indices.contains(httpSegmentIndex) {
+            // 在线朗读（参考 Yuedu-reader 的 HTTPTTSEngine.updateRate）：立刻按新语速重新取这一段，
+            // 预取的音频语速不对了，从下一段起重新预取。
+            httpPrefetchTasks.forEach { $0.cancel() }
+            httpPrefetchTasks.removeAll()
+            prefetchedThrough = httpSegmentIndex
+            stopCurrentHTTPPlayback()
+            playCurrentHTTPSegment()
+            prefetchHTTPSegments(from: httpSegmentIndex + 1)
         }
         updateNowPlaying()
     }
@@ -1440,6 +1451,21 @@ enum ReaderSpeechTextCleaner {
 
     static let skipPromotionsKey = "speech.skipPromotions"
     static let blockWordsKey = "speech.blockWords"
+    static let pronunciationsKey = "speech.pronunciations"
+
+    /// 用户的读音修正（参考 Yuedu-reader 的 TTSPronunciation）：每行「原文=读法」，朗读时把原文换成读法，正文显示不变。
+    /// 多音字、生僻字、人名地名读错时用，例：「长孙=掌孙」「单于=缠于」「OK=欧开」。
+    static var pronunciations: [(word: String, reading: String)] {
+        (UserDefaults.standard.string(forKey: pronunciationsKey) ?? "")
+            .components(separatedBy: .newlines)
+            .compactMap { line in
+                let parts = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+                guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return nil }
+                return (parts[0], parts[1])
+            }
+            // 长的先换，免得短词把长词拆开。
+            .sorted { $0.0.count > $1.0.count }
+    }
 
     /// 用户的朗读屏蔽词（每行一条；regex: 开头为正则）。
     static var blockWords: [String] {
@@ -1490,6 +1516,9 @@ enum ReaderSpeechTextCleaner {
             } else {
                 text = text.replacingOccurrences(of: word, with: "")
             }
+        }
+        for item in pronunciations {
+            text = text.replacingOccurrences(of: item.word, with: item.reading)
         }
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return "" }
@@ -1554,6 +1583,26 @@ final class ReadAloudSession: ObservableObject {
     private var artworkKey = ""
     private var lastSavedAt = Date.distantPast
     private var segmentObserver: AnyCancellable?
+    /// 阅读页开着、但用户翻到别处在看（暂停跟读）时：阅读页不存它翻到的页，由会话按朗读读到的段落存进度，
+    /// 关掉 App 再打开还是停在朗读读到的地方。
+    var savesProgressWhileAttached = false {
+        didSet { if savesProgressWhileAttached && !oldValue { saveProgress(force: true) } }
+    }
+
+    /// 记下每本书朗读读到的段落（App 被关掉后，再点朗读从这一段接着读，而不是从页首重读）。
+    private func rememberNarration() {
+        guard let book, speech.isActive else { return }
+        let index = speech.currentSegmentIndex
+        switch mode {
+        case .text:
+            guard let model = textModel, model.paragraphs.indices.contains(index), !speech.readsByPage else { return }
+            ReadAloudResumeStore.save(bookUrl: book.bookUrl, chapter: model.currentIndex, position: model.paragraphs[index].id)
+        case .epub:
+            guard epub.paragraphs.indices.contains(index) else { return }
+            ReadAloudResumeStore.save(bookUrl: book.bookUrl, chapter: epub.spine, position: epub.paragraphs[index].range.location)
+        }
+    }
+
     /// 阅读页处理「读完一章 / 一页」（原书排版翻页跟读、按页朗读）；返回 false 时会话自己取下一章。
     var readerFinishHandler: (() -> Bool)?
     /// 按页朗读时关掉阅读页：这一页读完后从这里接着读本章剩下的部分（按页朗读的片段序号不是段落序号）。
@@ -1568,7 +1617,10 @@ final class ReadAloudSession: ObservableObject {
         speech.onFinished = { [weak self] in self?.handleFinished() }
         speech.onStopped = { [weak self] in self?.handleStopped() }
         segmentObserver = speech.$currentSegmentIndex.dropFirst().sink { [weak self] _ in
-            Task { @MainActor in self?.saveProgress(force: false) }
+            Task { @MainActor in
+                self?.rememberNarration()
+                self?.saveProgress(force: false)
+            }
         }
     }
 
@@ -1815,7 +1867,7 @@ final class ReadAloudSession: ObservableObject {
 
     /// 后台朗读时按读到的段落保存进度（每隔几秒一次；换章、关掉阅读页、停止时立即保存），重新打开书就停在这里。
     private func saveProgress(force: Bool) {
-        guard isDetached, let book, let library else { return }
+        guard isDetached || savesProgressWhileAttached, let book, let library else { return }
         // 按页朗读：片段序号不是段落序号，阅读页关掉时已经存了这一页，不用段落位置覆盖。
         if mode == .text, pageResumePosition != nil { return }
         guard force || Date().timeIntervalSince(lastSavedAt) > 8 else { return }
@@ -2058,5 +2110,21 @@ struct ReadAloudMiniPlayer: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
         .accessibilityIdentifier("readAloud.miniPlayer")
+    }
+}
+
+
+/// 每本书朗读读到哪里（普通排版：章节序号 + 字符位置；原书排版：spine + 偏移）。存在 UserDefaults，App 关掉后还在。
+enum ReadAloudResumeStore {
+    private static func key(_ bookUrl: String) -> String { "readAloud.resume." + bookUrl }
+
+    static func save(bookUrl: String, chapter: Int, position: Int) {
+        guard !bookUrl.isEmpty else { return }
+        UserDefaults.standard.set([chapter, position], forKey: key(bookUrl))
+    }
+
+    static func load(bookUrl: String) -> (chapter: Int, position: Int)? {
+        guard let values = UserDefaults.standard.array(forKey: key(bookUrl)) as? [Int], values.count == 2 else { return nil }
+        return (values[0], values[1])
     }
 }

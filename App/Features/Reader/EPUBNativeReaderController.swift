@@ -1116,6 +1116,12 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
         jump(to: EPUBReadingPosition(spine: position.spine, offset: layout.pages[target.page].range.location))
     }
 
+    /// 这个位置在不在当前显示的这一页上。
+    func isOnCurrentPage(spine: Int, offset: Int) -> Bool {
+        guard spine == current.spine, let layout = layouts[spine] else { return false }
+        return layout.pageIndex(forOffset: offset) == current.page
+    }
+
     /// 朗读停止 / 换书：清掉跟读状态。
     func endSpeechFollow() {
         speechFollowPosition = nil

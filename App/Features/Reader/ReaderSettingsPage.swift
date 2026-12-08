@@ -1409,7 +1409,15 @@ private struct ReaderSpeechSettingsTab: View {
                                    chevron: true)
             }
             .buttonStyle(.plain)
-            ReaderSettingsFootnote(text: "只影响朗读，不改变正文显示。段评标记、插图地址始终不读；开启后还会跳过「请收藏本站」这类推广短句和网址。屏蔽词里的句子朗读时直接略过。")
+            SwiftUI.NavigationLink {
+                ReaderSpeechPronunciationView()
+            } label: {
+                AppearanceRowLabel(title: "读音修正", icon: "character.bubble",
+                                   value: ReaderSpeechTextCleaner.pronunciations.isEmpty ? "未设置" : "\(ReaderSpeechTextCleaner.pronunciations.count) 条",
+                                   chevron: true)
+            }
+            .buttonStyle(.plain)
+            ReaderSettingsFootnote(text: "只影响朗读，不改变正文显示。段评标记、插图地址始终不读；开启后还会跳过「请收藏本站」这类推广短句和网址。屏蔽词里的句子朗读时直接略过；读音修正把读错的字词换成正确读法再读。")
         }
         AppearanceGroup("朗读方式", prominent: true) {
             AppearanceToggleRow(title: "按页朗读", isOn: $readAloudByPage)
@@ -2374,6 +2382,38 @@ struct ReaderSpeechBlockWordsView: View {
         }
         .readingThemedListBackground()
         .navigationTitle("朗读屏蔽词")
+        .toolbar {
+            ToolbarItem(placement: .keyboard) {
+                HStack { Spacer(); Button("完成") { focused = false } }
+            }
+        }
+    }
+}
+
+
+/// 读音修正：每行「原文=读法」，朗读时替换（多音字、人名地名读错时用）。
+struct ReaderSpeechPronunciationView: View {
+    @AppStorage(ReaderSpeechTextCleaner.pronunciationsKey) private var raw = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        List {
+            Section {
+                TextEditor(text: $raw)
+                    .focused($focused)
+                    .frame(minHeight: 220)
+                    .font(AppFontStyle.body.themed)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+            } header: {
+                Text("每行一条：原文=读法")
+            } footer: {
+                Text("朗读时把左边的字词换成右边的读法，正文显示不变。例：长孙=掌孙、单于=缠于、重庆=虫庆。系统语音和在线语音都生效，下一段起生效。")
+            }
+            .readingRowBackground()
+        }
+        .readingThemedListBackground()
+        .navigationTitle("读音修正")
         .toolbar {
             ToolbarItem(placement: .keyboard) {
                 HStack { Spacer(); Button("完成") { focused = false } }

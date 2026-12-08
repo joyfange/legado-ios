@@ -274,27 +274,38 @@ final class EPUBPageView: UIView {
             }
             if startsHere, let side = box.top {
                 Self.strokeBorder(side, from: CGPoint(x: rect.minX, y: rect.minY), to: CGPoint(x: rect.maxX, y: rect.minY),
-                                  inward: CGVector(dx: 0, dy: 1), theme: theme, context: context)
+                                  inward: CGVector(dx: 0, dy: 1), theme: theme, context: context, page: appearance.background.cgColor)
             }
             if endsHere, let side = box.bottom {
                 Self.strokeBorder(side, from: CGPoint(x: rect.minX, y: rect.maxY), to: CGPoint(x: rect.maxX, y: rect.maxY),
-                                  inward: CGVector(dx: 0, dy: -1), theme: theme, context: context)
+                                  inward: CGVector(dx: 0, dy: -1), theme: theme, context: context, page: appearance.background.cgColor)
             }
             if let side = box.leftSide {
                 Self.strokeBorder(side, from: CGPoint(x: rect.minX, y: rect.minY), to: CGPoint(x: rect.minX, y: rect.maxY),
-                                  inward: CGVector(dx: 1, dy: 0), theme: theme, context: context)
+                                  inward: CGVector(dx: 1, dy: 0), theme: theme, context: context, page: appearance.background.cgColor)
             }
             if let side = box.rightSide {
                 Self.strokeBorder(side, from: CGPoint(x: rect.maxX, y: rect.minY), to: CGPoint(x: rect.maxX, y: rect.maxY),
-                                  inward: CGVector(dx: -1, dy: 0), theme: theme, context: context)
+                                  inward: CGVector(dx: -1, dy: 0), theme: theme, context: context, page: appearance.background.cgColor)
             }
         }
     }
 
+    static func luminance(_ color: CGColor) -> CGFloat {
+        guard let c = color.converted(to: CGColorSpaceCreateDeviceRGB(), intent: .defaultIntent, options: nil)?.components,
+              c.count >= 3 else { return color.components?.first ?? 0 }
+        return 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
+    }
+
     /// 一条边框线：从 a 到 b，往 inward 方向占 side.width 的宽度（实线、双线、点线、虚线）。
     /// 坐标系无所谓 y 向上还是向下（横排页的 <hr> 在 CoreText 坐标里也用它画）。
-    static func strokeBorder(_ side: EPUBBorderSide, from a: CGPoint, to b: CGPoint, inward: CGVector, theme: CGColor, context: CGContext) {
-        let color = side.color ?? theme
+    static func strokeBorder(_ side: EPUBBorderSide, from a: CGPoint, to b: CGPoint, inward: CGVector, theme: CGColor, context: CGContext,
+                             page: CGColor? = nil) {
+        var color = side.color ?? theme
+        // 书里的边框色和页面底色太接近（深色主题下的深蓝线、浅色主题下的白线）：改用主题文字色，看得见又不刺眼。
+        if let page, side.color != nil, abs(luminance(color) - luminance(page)) < 0.22 {
+            color = theme.copy(alpha: 0.6) ?? theme
+        }
         let w = max(side.width, 0.5)
         let horizontal = abs(b.x - a.x) >= abs(b.y - a.y)
         // 线带的矩形（从边缘往里 w）。
