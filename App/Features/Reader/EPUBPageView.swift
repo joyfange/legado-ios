@@ -129,6 +129,7 @@ final class EPUBPageView: UIView {
             drawFullPageImage(image, context: context)
             return
         }
+        if part == .full { drawChapterBackgroundImage(context) }
         if part == .full { drawChrome() }
         let origin = part == .contentOnly ? CGPoint(x: geometry.contentRect.minX, y: 0) : geometry.contentRect.origin
         if let frame = page.frame {
@@ -147,6 +148,170 @@ final class EPUBPageView: UIView {
             image.draw(in: CGRect(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2,
                                   width: size.width, height: size.height))
         }
+    }
+
+    /// 书里给有文字的页面设的背景图（body { background: url(...) no-repeat bottom right; background-size: auto 55% }）：
+    /// 这一章每页都在文字下面画（参考 Yuedu-reader 原版排版把 body 背景铺在整页上的效果，自行实现）。
+    private func drawChapterBackgroundImage(_ context: CGContext) {
+        guard let background = layout?.content.pageBackground, let publication else { return }
+        let scale = window?.screen.scale ?? UIScreen.main.scale
+        guard let image = publication.image(at: background.path, maxPixel: Int(max(bounds.width, bounds.height) * scale)),
+              image.width > 0, image.height > 0 else { return }
+        let natural = CGSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
+        let target = background.rect(in: bounds, imageSize: natural)
+        guard target.width > 1, target.height > 1 else { return }
+        context.saveGState()
+        context.clip(to: bounds)
+        context.interpolationQuality = .high
+        if background.repeats {
+            var y = target.minY
+            while y > bounds.minY { y -= target.height }
+            while y < bounds.maxY {
+                var x = target.minX
+                while x > bounds.minX { x -= target.width }
+                while x < bounds.maxX {
+                    UIImage(cgImage: image).draw(in: CGRect(x: x, y: y, width: target.width, height: target.height))
+                    x += target.width
+                }
+                y += target.height
+            }
+        } else {
+            UIImage(cgImage: image).draw(in: target)
+        }
+        context.restoreGState()
+    }
+
+    /// 书里块级元素的底色和边框（EPUBBlockBox）：按本页上这个块占的行画（UIKit 坐标，正文区原点 origin）。
+    /// 块从上一页延续过来时不画上边框，延续到下一页时不画下边框，像书页被切开一样。
+    private func drawBlockBoxes(_ lines: [EPUBLaidLine], origin: CGPoint, height: CGFloat, context: CGContext) {
+        guard let string = layout?.content.attributedString, let page, !lines.isEmpty else { return }
+        struct Extent { var box: EPUBBlockBox; var top: CGFloat; var bottom: CGFloat }
+        var extents: [ObjectIdentifier: Extent] = [:]
+        for line in lines {
+            let range = NSIntersectionRange(line.range, NSRange(location: 0, length: string.length))
+            guard range.length > 0 else { continue }
+            let top = line.baseline - line.ascent
+            let bottom = line.baseline + line.descent
+            string.enumerateAttribute(EPUBAttribute.blocks, in: range, options: []) { value, _, _ in
+                guard let boxes = value as? [EPUBBlockBox] else { return }
+                for box in boxes where box.drawsSomething {
+                    let key = ObjectIdentifier(box)
+                    if var extent = extents[key] {
+                        extent.top = min(extent.top, top)
+                        extent.bottom = max(extent.bottom, bottom)
+                        extents[key] = extent
+                    } else {
+                        extents[key] = Extent(box: box, top: top, bottom: bottom)
+                    }
+                }
+            }
+        }
+        guard !extents.isEmpty else { return }
+        let width = geometry.contentRect.width
+        let theme = appearance.text.cgColor
+        // 由里往外算每个盒子的上下边：外层盒子包住里层盒子（连同里层的内边距和边框），
+        // 例如内容简介的 div（粗线）包着 p（细线），粗线要画在细线外面。
+        struct Placed { var box: EPUBBlockBox; var top: CGFloat; var bottom: CGFloat; var startsHere: Bool; var endsHere: Bool }
+        var placed: [Placed] = []
+        for extent in extents.values.sorted(by: { $0.box.depth > $1.box.depth }) {
+            let box = extent.box
+            var contentTop = extent.top
+            var contentBottom = extent.bottom
+            for inner in placed where inner.box.depth > box.depth && box.range.location != NSNotFound
+                && NSIntersectionRange(inner.box.range, box.range).length == inner.box.range.length {
+                contentTop = min(contentTop, inner.top)
+                contentBottom = max(contentBottom, inner.bottom)
+            }
+            let startsHere = box.range.location == NSNotFound || box.range.location >= page.range.location
+            let endsHere = box.range.location == NSNotFound || NSMaxRange(box.range) <= NSMaxRange(page.range)
+            let top = startsHere ? contentTop - box.paddingTop - (box.top?.width ?? 0) : min(contentTop, 0)
+            let bottom = endsHere ? contentBottom + box.paddingBottom + (box.bottom?.width ?? 0) : max(contentBottom, height)
+            placed.append(Placed(box: box, top: top, bottom: bottom, startsHere: startsHere, endsHere: endsHere))
+        }
+        for item in placed.sorted(by: { $0.box.depth < $1.box.depth }) {
+            let box = item.box
+            let startsHere = item.startsHere
+            let endsHere = item.endsHere
+            let top = item.top
+            let bottom = item.bottom
+            let x0 = min(max(box.left, 0), width)
+            let x1 = max(min(width - box.right, width), x0)
+            let rect = CGRect(x: origin.x + x0, y: origin.y + max(top, -geometry.contentRect.minY), width: x1 - x0,
+                              height: max(bottom - max(top, -geometry.contentRect.minY), 0))
+            guard rect.width > 0.5, rect.height > 0.5 else { continue }
+            let radius = min(box.cornerRadius, rect.height / 2, rect.width / 2)
+            if let background = box.background {
+                context.setFillColor(background)
+                if radius > 0.5 {
+                    context.addPath(UIBezierPath(roundedRect: rect, cornerRadius: radius).cgPath)
+                    context.fillPath()
+                } else {
+                    context.fill(rect)
+                }
+            }
+            if startsHere, let side = box.top {
+                Self.strokeBorder(side, from: CGPoint(x: rect.minX, y: rect.minY), to: CGPoint(x: rect.maxX, y: rect.minY),
+                                  inward: CGVector(dx: 0, dy: 1), theme: theme, context: context)
+            }
+            if endsHere, let side = box.bottom {
+                Self.strokeBorder(side, from: CGPoint(x: rect.minX, y: rect.maxY), to: CGPoint(x: rect.maxX, y: rect.maxY),
+                                  inward: CGVector(dx: 0, dy: -1), theme: theme, context: context)
+            }
+            if let side = box.leftSide {
+                Self.strokeBorder(side, from: CGPoint(x: rect.minX, y: rect.minY), to: CGPoint(x: rect.minX, y: rect.maxY),
+                                  inward: CGVector(dx: 1, dy: 0), theme: theme, context: context)
+            }
+            if let side = box.rightSide {
+                Self.strokeBorder(side, from: CGPoint(x: rect.maxX, y: rect.minY), to: CGPoint(x: rect.maxX, y: rect.maxY),
+                                  inward: CGVector(dx: -1, dy: 0), theme: theme, context: context)
+            }
+        }
+    }
+
+    /// 一条边框线：从 a 到 b，往 inward 方向占 side.width 的宽度（实线、双线、点线、虚线）。
+    /// 坐标系无所谓 y 向上还是向下（横排页的 <hr> 在 CoreText 坐标里也用它画）。
+    static func strokeBorder(_ side: EPUBBorderSide, from a: CGPoint, to b: CGPoint, inward: CGVector, theme: CGColor, context: CGContext) {
+        let color = side.color ?? theme
+        let w = max(side.width, 0.5)
+        let horizontal = abs(b.x - a.x) >= abs(b.y - a.y)
+        // 线带的矩形（从边缘往里 w）。
+        func band(offset: CGFloat, thickness: CGFloat) -> CGRect {
+            if horizontal {
+                let y = inward.dy >= 0 ? a.y + offset : a.y - offset - thickness
+                return CGRect(x: min(a.x, b.x), y: y, width: abs(b.x - a.x), height: thickness)
+            }
+            let x = inward.dx >= 0 ? a.x + offset : a.x - offset - thickness
+            return CGRect(x: x, y: min(a.y, b.y), width: thickness, height: abs(b.y - a.y))
+        }
+        context.saveGState()
+        context.setFillColor(color)
+        context.setStrokeColor(color)
+        switch side.style {
+        case 1 where w >= 2.5:
+            // 双线：两条各占三分之一，中间空三分之一。
+            let line = max(w / 3, 0.8)
+            context.fill(band(offset: 0, thickness: line))
+            context.fill(band(offset: w - line, thickness: line))
+        case 2, 3:
+            let rect = band(offset: 0, thickness: w)
+            let start = horizontal ? CGPoint(x: rect.minX, y: rect.midY) : CGPoint(x: rect.midX, y: rect.minY)
+            let end = horizontal ? CGPoint(x: rect.maxX, y: rect.midY) : CGPoint(x: rect.midX, y: rect.maxY)
+            context.setLineWidth(max(w, 0.8))
+            if side.style == 2 {
+                // 点线：圆点，间隔约等于点的大小。
+                context.setLineCap(.round)
+                context.setLineDash(phase: 0, lengths: [0.01, max(w, 0.8) * 2.4])
+            } else {
+                context.setLineCap(.butt)
+                context.setLineDash(phase: 0, lengths: [max(w * 3, 3), max(w * 2, 2.5)])
+            }
+            context.move(to: start)
+            context.addLine(to: end)
+            context.strokePath()
+        default:
+            context.fill(band(offset: 0, thickness: w))
+        }
+        context.restoreGState()
     }
 
     /// 页眉页脚：和文字阅读页同一套组件与摆放规则（ReaderTipBandLayout），组件之间互不重叠，长标题截短。
@@ -278,6 +443,7 @@ final class EPUBPageView: UIView {
             spans = decorations.filter { NSIntersectionRange($0.range, pageRange).length > 0 }
             spans = spansWithSpeechHighlight(spans, in: pageRange)
         }
+        drawBlockBoxes(lines, origin: origin, height: height, context: context)
         if !spans.isEmpty { drawDecorationBackgrounds(spans, lines: lines, origin: origin, context: context) }
         context.saveGState()
         context.translateBy(x: origin.x, y: origin.y + height)
@@ -287,6 +453,9 @@ final class EPUBPageView: UIView {
         let rubyKey = kCTRubyAnnotationAttributeName as String
         let underlineKey = kCTUnderlineStyleAttributeName as String
         let colorKey = kCTForegroundColorAttributeName as String
+        // 主题色的分隔线淡一些（和正文同色太重）；书里写了颜色的按原色。
+        let ruleThemeColor = appearance.text.withAlphaComponent(0.45).cgColor
+        var drawnRuleLines = Set<Int>()
         for item in lines {
             let baselineY = height - item.baseline
             guard let runs = CTLineGetGlyphRuns(item.line) as? [CTRun] else { continue }
@@ -301,13 +470,44 @@ final class EPUBPageView: UIView {
             for run in runs {
                 let attributes = CTRunGetAttributes(run) as NSDictionary
                 if attributes[EPUBAttribute.image.rawValue] != nil || attributes[EPUBAttribute.tableRow.rawValue] != nil { continue }
+                if let rule = attributes[EPUBAttribute.rule.rawValue] as? EPUBRule {
+                    // <hr>：不画「―――」这几个字，画一条贯穿整行的线（书里的粗细、颜色、点线 / 实线）。
+                    if !drawnRuleLines.contains(item.range.location) {
+                        drawnRuleLines.insert(item.range.location)
+                        let width = geometry.contentRect.width
+                        let x0 = min(max(rule.left, 0), width)
+                        let x1 = max(min(width - rule.right, width), x0)
+                        let y = baselineY + (item.ascent - item.descent) / 2 + rule.side.width / 2
+                        Self.strokeBorder(rule.side, from: CGPoint(x: x0, y: y), to: CGPoint(x: x1, y: y),
+                                          inward: CGVector(dx: 0, dy: -1), theme: ruleThemeColor, context: context)
+                    }
+                    continue
+                }
                 let stringRange = CTRunGetStringRange(run)
                 let runX0 = CTLineGetOffsetForStringIndex(item.line, stringRange.location, nil)
                 let runX1 = CTLineGetOffsetForStringIndex(item.line, stringRange.location + stringRange.length, nil)
                 if let background = attributes[EPUBAttribute.background.rawValue] {
-                    // 书里给行内文字的底色（CSS background-color）。
+                    // 书里给行内文字的底色（CSS background-color），带内边距、圆角的画成色块（章节序号「第一章」）。
                     context.setFillColor(background as! CGColor)
-                    context.fill(CGRect(x: item.x + runX0, y: baselineY - item.descent, width: max(runX1 - runX0, 0), height: item.ascent + item.descent))
+                    var rect = CGRect(x: item.x + runX0, y: baselineY - item.descent, width: max(runX1 - runX0, 0), height: item.ascent + item.descent)
+                    if let inline = attributes[EPUBAttribute.inlineBox.rawValue] as? EPUBInlineBox {
+                        // 字形实际高度（不含行距留白）上下各加内边距。
+                        let font = attributes[kCTFontAttributeName as String].map { $0 as! CTFont }
+                        let glyphAscent = font.map { CTFontGetAscent($0) } ?? item.ascent
+                        let glyphDescent = font.map { CTFontGetDescent($0) } ?? item.descent
+                        rect = CGRect(x: item.x + runX0 - inline.paddingX, y: baselineY - glyphDescent - inline.paddingY,
+                                      width: max(runX1 - runX0, 0) + inline.paddingX * 2,
+                                      height: glyphAscent + glyphDescent + inline.paddingY * 2)
+                        let radius = min(inline.cornerRadius, rect.height / 2, rect.width / 2)
+                        if radius > 0.3 {
+                            context.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
+                            context.fillPath()
+                        } else {
+                            context.fill(rect)
+                        }
+                    } else {
+                        context.fill(rect)
+                    }
                 }
                 context.setFillColor(themeColor)
                 context.setStrokeColor(themeColor)

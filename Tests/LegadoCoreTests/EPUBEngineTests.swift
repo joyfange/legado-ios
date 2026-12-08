@@ -388,6 +388,80 @@ struct EPUBEngineTests {
         #expect(link?.fragment == "note1")
     }
 
+    /// 原版排版的块级边框、底色、水平线、章节序号色块、页面背景图（阴间商人这类多看排版书）。
+    @Test func blockBordersRulesAndPageBackgroundAreKept() throws {
+        let css = """
+        h3 { margin: 1em 0 3em; color: brown; padding: 15px 12px 1em 5px; border-style: none none dotted none; border-color: brown; border-width: 0px 0px 1px 0px; }
+        .num { background-color: brown; border-radius: 2px; padding: 3px 0.5em; color: #FFF; font-size: small; }
+        div.foot { border-top: 5px solid #0d1d3c; border-bottom: 5px solid #0d1d3c; margin: 20% 0 0 0; padding: 3px 0; }
+        p.foot { border-top: 1px solid #0d1d3c; border-bottom: 1px solid #0d1d3c; padding: 7px 0; margin: 0; }
+        .oval { padding: 5px; margin: 0px 10% 0px 0px; border: 1px solid #20F2f0; background-color: rgba(92,92,73,0.6); }
+        hr { border: 0; background-color: #BEBEBE; height: 1.5px; }
+        .line { border: dotted #A2906A; border-width: 1px 0 0 0; }
+        .speci { background: #fff url(girl.png) no-repeat bottom right; background-size: auto 55%; }
+        """
+        let typesetting = EPUBTypesetting(pageWidth: 320, pageHeight: 520)
+        let chapter = EPUBContentBuilder.build(
+            html: "<html><head><style>\(css)</style></head><body><div><h3><span class=\"num\">第一章</span><br/> 绣花鞋</h3><p>正文。</p></div></body></html>",
+            path: "c.xhtml", typesetting: typesetting)
+        let text = chapter.text as NSString
+        let string = chapter.attributedString
+        // h3 的下边框：点线、褐色。
+        let titleBoxes = try #require(string.attribute(EPUBAttribute.blocks, at: text.range(of: "绣花鞋").location, effectiveRange: nil) as? [EPUBBlockBox])
+        let heading = try #require(titleBoxes.first { $0.bottom != nil })
+        #expect(heading.bottom?.style == 2)
+        #expect(heading.bottom?.color != nil)
+        #expect(heading.top == nil)
+        #expect(heading.range.location != NSNotFound)
+        // 正文不在 h3 的盒子里。
+        let bodyBoxes = string.attribute(EPUBAttribute.blocks, at: text.range(of: "正文").location, effectiveRange: nil) as? [EPUBBlockBox]
+        #expect(bodyBoxes?.contains { $0 === heading } != true)
+        // 章节序号：褐色块上的白字。
+        let numberLocation = text.range(of: "第一章").location
+        #expect(string.attribute(EPUBAttribute.background, at: numberLocation, effectiveRange: nil) != nil)
+        #expect(string.attribute(EPUBAttribute.inlineBox, at: numberLocation, effectiveRange: nil) is EPUBInlineBox)
+        let numberColor = string.attribute(NSAttributedString.Key(kCTForegroundColorAttributeName as String), at: numberLocation, effectiveRange: nil)
+        let components = try #require((numberColor.map { $0 as! CGColor })?.components)
+        #expect(components[0] > 0.95 && components[1] > 0.95 && components[2] > 0.95)
+
+        // 内容简介：外层 div 粗线包着 p 细线。
+        let intro = EPUBContentBuilder.build(
+            html: "<html><head><style>\(css)</style></head><body><div class=\"foot\"><p class=\"foot\">我是一个商人。</p></div></body></html>",
+            path: "i.xhtml", typesetting: typesetting)
+        let introBoxes = try #require(intro.attributedString.attribute(EPUBAttribute.blocks, at: 0, effectiveRange: nil) as? [EPUBBlockBox])
+        #expect(introBoxes.count == 2)
+        let widths = Set(introBoxes.compactMap { $0.top?.width })
+        #expect(widths == [1, 5])
+        let layout = EPUBPaginator.layout(content: intro, typesetting: typesetting)
+        // 章首的上边距（20%）和两层上边框、内边距都留出来了。
+        #expect((layout.pages.first?.lines.first?.baseline ?? 0) > 80)
+
+        // 制作说明：半透明底框、点线 hr、页面背景图在右下角、高 55%。
+        let notes = EPUBContentBuilder.build(
+            html: "<html><head><style>\(css)</style></head><body class=\"speci\"><div class=\"oval\"><p>说明。</p><hr class=\"line\"/><p>注。</p><hr/></div></body></html>",
+            path: "n.xhtml", typesetting: typesetting)
+        let notesText = notes.text as NSString
+        let oval = try #require((notes.attributedString.attribute(EPUBAttribute.blocks, at: 0, effectiveRange: nil) as? [EPUBBlockBox])?.first)
+        #expect(oval.background?.alpha ?? 1 < 0.7)
+        #expect(oval.leftSide != nil && oval.rightSide != nil)
+        #expect(oval.right > 20)
+        let rules = notesText.components(separatedBy: "\u{2015}\u{2015}\u{2015}").count - 1
+        #expect(rules == 2)
+        let firstRule = try #require(notes.attributedString.attribute(EPUBAttribute.rule, at: notesText.range(of: "\u{2015}").location, effectiveRange: nil) as? EPUBRule)
+        #expect(firstRule.side.style == 2)
+        let secondRuleLocation = notesText.range(of: "\u{2015}", options: .backwards).location
+        let secondRule = try #require(notes.attributedString.attribute(EPUBAttribute.rule, at: secondRuleLocation, effectiveRange: nil) as? EPUBRule)
+        #expect(secondRule.side.style == 0)
+        #expect(abs(secondRule.side.width - 1.5) < 0.01)
+        let background = try #require(notes.pageBackground)
+        #expect(background.path.hasSuffix("girl.png"))
+        #expect(background.alignX == 1 && background.alignY == 1)
+        #expect(background.heightFraction.map { abs($0 - 0.55) < 0.001 } == true)
+        #expect(background.widthFraction == nil)
+        // 文字和以前一样（位置不受影响）：hr 仍是「―――」。
+        #expect(notes.text.contains("说明。"))
+    }
+
     /// 书里的删除线、行内底色。
     @Test func lineThroughAndInlineBackgroundAreKept() {
         let html = "<html><head><style>.del { text-decoration: line-through; } .mark { background-color: #ffe066; }</style></head><body><p>甲<span class='del'>乙</span><span class='mark'>丙</span></p></body></html>"

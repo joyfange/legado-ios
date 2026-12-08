@@ -1566,6 +1566,8 @@ struct ReaderView: View {
         let automation = ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("-ui") }
         if !automation, !library.contains(book), book.origin != "local" {
             showsAddToShelfPrompt = true
+        } else if ReaderBookCloser.close() {
+            // 和左边缘右滑一样合上书：封面盖上这一页，再缩回书架上的封面（仿 Yuedu-reader）。
         } else {
             dismiss()
         }

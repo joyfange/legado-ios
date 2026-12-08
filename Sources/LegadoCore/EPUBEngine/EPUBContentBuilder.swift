@@ -242,6 +242,122 @@ public final class EPUBTableRow: NSObject, @unchecked Sendable {
     }
 }
 
+/// 书里 CSS 的一条边框线（border-top / border-bottom / border-left / border-right）。
+public struct EPUBBorderSide: @unchecked Sendable {
+    /// 线宽（pt）。
+    public let width: CGFloat
+    /// 0 实线、1 双线、2 点线、3 虚线。
+    public let style: Int
+    /// nil 用主题文字颜色（书里写的黑 / 白 / 灰这类中性色交给主题，夜间也看得清）。
+    public let color: CGColor?
+}
+
+/// 块级元素（div、p、h3…）的「盒子」：书里 CSS 给它的边框、底色和内边距。
+/// 作为属性挂在这个块里的每个字上（外层在前），绘制时按本页上这个块占的行画出背景和边框
+/// ——h3 下面的点线、内容简介上下的粗细双线、制作说明的半透明底框都是这样画出来的。
+/// 只改画法、不改文字，同一章在任何设置下生成的文字不变，阅读位置不受影响。
+public final class EPUBBlockBox: NSObject, @unchecked Sendable {
+    /// 嵌套深度（外层小）：先画外层，再画里层。
+    public let depth: Int
+    /// 盒子左右边缘离正文区左右边缘的距离（pt，含外层的边距）。
+    public let left: CGFloat
+    public let right: CGFloat
+    /// 文字到盒子上下边框之间的空白（padding-top / padding-bottom，pt）。
+    public let paddingTop: CGFloat
+    public let paddingBottom: CGFloat
+    public let top: EPUBBorderSide?
+    public let bottom: EPUBBorderSide?
+    public let leftSide: EPUBBorderSide?
+    public let rightSide: EPUBBorderSide?
+    public let background: CGColor?
+    public let cornerRadius: CGFloat
+    /// 这个块在本章文字里的范围（替换净化之后重新算过）。
+    public internal(set) var range = NSRange(location: NSNotFound, length: 0)
+
+    init(depth: Int, left: CGFloat, right: CGFloat, paddingTop: CGFloat, paddingBottom: CGFloat,
+         top: EPUBBorderSide?, bottom: EPUBBorderSide?, leftSide: EPUBBorderSide?, rightSide: EPUBBorderSide?,
+         background: CGColor?, cornerRadius: CGFloat) {
+        self.depth = depth
+        self.left = left
+        self.right = right
+        self.paddingTop = paddingTop
+        self.paddingBottom = paddingBottom
+        self.top = top
+        self.bottom = bottom
+        self.leftSide = leftSide
+        self.rightSide = rightSide
+        self.background = background
+        self.cornerRadius = cornerRadius
+    }
+
+    public var drawsSomething: Bool { top != nil || bottom != nil || leftSide != nil || rightSide != nil || background != nil }
+}
+
+/// <hr> 水平线：文字仍是「―――」（位置、朗读、搜索不变），横排绘制时不画这几个字，改画一条贯穿整行宽度的线。
+public final class EPUBRule: NSObject, @unchecked Sendable {
+    public let side: EPUBBorderSide
+    /// 线左右两端离正文区边缘的距离（pt）。
+    public let left: CGFloat
+    public let right: CGFloat
+
+    init(side: EPUBBorderSide, left: CGFloat, right: CGFloat) {
+        self.side = side
+        self.left = left
+        self.right = right
+    }
+}
+
+/// 有文字的页面上的背景图（body { background: url(...) no-repeat bottom right; background-size: auto 55% }）：
+/// 这一章的每一页都在文字下面画这张图（制作说明页右下角的插画）。
+public struct EPUBPageBackground: Sendable, Equatable {
+    public let path: String
+    /// 图在页面里的对齐位置（0 左 / 上，1 右 / 下）。
+    public let alignX: CGFloat
+    public let alignY: CGFloat
+    /// background-size：cover / contain 铺满；否则按宽、高（页面的比例，nil 表示 auto 按图片比例）。
+    public let cover: Bool
+    public let contain: Bool
+    public let widthFraction: CGFloat?
+    public let heightFraction: CGFloat?
+    public let repeats: Bool
+
+    /// 图在 bounds 里画的位置（图片原始大小 imageSize）。
+    public func rect(in bounds: CGRect, imageSize: CGSize) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0 else { return .zero }
+        var size: CGSize
+        if cover || contain {
+            let factor = cover ? max(bounds.width / imageSize.width, bounds.height / imageSize.height)
+                               : min(bounds.width / imageSize.width, bounds.height / imageSize.height)
+            size = CGSize(width: imageSize.width * factor, height: imageSize.height * factor)
+        } else {
+            switch (widthFraction, heightFraction) {
+            case let (w?, h?): size = CGSize(width: bounds.width * w, height: bounds.height * h)
+            case let (w?, nil): size = CGSize(width: bounds.width * w, height: bounds.width * w * imageSize.height / imageSize.width)
+            case let (nil, h?): size = CGSize(width: bounds.height * h * imageSize.width / imageSize.height, height: bounds.height * h)
+            default:
+                // auto：按图片原始大小（pt），太大就等比缩到放得下。
+                let factor = min(1, bounds.width / imageSize.width, bounds.height / imageSize.height)
+                size = CGSize(width: imageSize.width * factor, height: imageSize.height * factor)
+            }
+        }
+        return CGRect(x: bounds.minX + (bounds.width - size.width) * alignX, y: bounds.minY + (bounds.height - size.height) * alignY,
+                      width: size.width, height: size.height)
+    }
+}
+
+/// 行内底色块的内边距（pt）和圆角。
+public final class EPUBInlineBox: NSObject, @unchecked Sendable {
+    public let paddingX: CGFloat
+    public let paddingY: CGFloat
+    public let cornerRadius: CGFloat
+
+    init(paddingX: CGFloat, paddingY: CGFloat, cornerRadius: CGFloat) {
+        self.paddingX = paddingX
+        self.paddingY = paddingY
+        self.cornerRadius = cornerRadius
+    }
+}
+
 /// 正文里的链接。
 public final class EPUBLinkTarget: NSObject, @unchecked Sendable {
     public let path: String?
@@ -267,6 +383,12 @@ public enum EPUBAttribute {
     public static var strike: NSAttributedString.Key { NSAttributedString.Key("LegadoEPUBStrike") }
     /// 书里 CSS 给行内文字的 background-color（CGColor）。
     public static var background: NSAttributedString.Key { NSAttributedString.Key("LegadoEPUBBackground") }
+    /// 这个字所在的块级盒子（[EPUBBlockBox]，外层在前）：画块的背景和边框。
+    public static var blocks: NSAttributedString.Key { NSAttributedString.Key("LegadoEPUBBlocks") }
+    /// <hr> 水平线（EPUBRule）：横排时不画字，画一条线。
+    public static var rule: NSAttributedString.Key { NSAttributedString.Key("LegadoEPUBRule") }
+    /// 行内文字底色的内边距和圆角（EPUBInlineBox）：章节序号「第一章」那样的色块。
+    public static var inlineBox: NSAttributedString.Key { NSAttributedString.Key("LegadoEPUBInlineBox") }
     /// 表格的一行（EPUBTableRow）。
     public static var tableRow: NSAttributedString.Key { NSAttributedString.Key("LegadoEPUBTableRow") }
     /// 字体没有粗体字形时的「伪粗体」：再错开这么多 pt 画一遍（NSNumber）。
@@ -307,10 +429,13 @@ public final class EPUBChapterContent: @unchecked Sendable {
     public let editBaseMap: EPUBOffsetMap
     /// 编辑正文里找不到原位置、这次没有套用的改动数（原文或旧版本的规则变了）。
     public let unappliedEdits: Int
+    /// 有文字的页面上的背景图（每一页都画）；nil 没有。
+    public let pageBackground: EPUBPageBackground?
 
     init(spineIndex: Int, path: String, attributedString: NSAttributedString, anchors: [String: Int], breaks: [Int], title: String,
          offsetMap: EPUBOffsetMap = EPUBOffsetMap(), editBaseText: String? = nil, editBaseMap: EPUBOffsetMap = EPUBOffsetMap(),
-         unappliedEdits: Int = 0) {
+         unappliedEdits: Int = 0, pageBackground: EPUBPageBackground? = nil) {
+        self.pageBackground = pageBackground
         self.spineIndex = spineIndex
         self.path = path
         self.attributedString = attributedString
@@ -437,7 +562,8 @@ public enum EPUBContentBuilder {
         return EPUBChapterContent(spineIndex: spineIndex, path: path, attributedString: builder.result(),
                                   anchors: builder.anchors, breaks: builder.breaks.sorted(), title: builder.title,
                                   offsetMap: builder.offsetMap, editBaseText: builder.editBaseText,
-                                  editBaseMap: builder.editBaseMap, unappliedEdits: builder.unappliedEdits)
+                                  editBaseMap: builder.editBaseMap, unappliedEdits: builder.unappliedEdits,
+                                  pageBackground: builder.pageBackground)
     }
 
     /// 注释链接指向的文字（弹窗显示用）。
@@ -478,6 +604,8 @@ public enum EPUBContentBuilder {
         var emphasisUnder = false
         /// text-decoration-style：0 实线、1 双线、2 点线、3 虚线、4 波浪线。
         var decorationStyle = 0
+        /// 行内底色块的内边距和圆角（有 background-color 的 span）。
+        var inlineBox: EPUBInlineBox?
     }
 
     enum Display { case block, inline, none, listItem }
@@ -504,6 +632,10 @@ public enum EPUBContentBuilder {
         var sheet = EPUBStyleSheet()
         /// 第一个外部样式表的路径（背景图 url 相对它解析）。
         var sheetBasePath: String?
+        /// 有文字的页面上的背景图（body 的 background-image）。
+        var pageBackground: EPUBPageBackground?
+        /// 正在里面的、有边框或底色的块的层数。
+        private var boxDepth = 0
 
         // 段落状态
         private var inParagraph = false
@@ -586,6 +718,7 @@ public enum EPUBContentBuilder {
                             ascent: 1, descent: 0, width: 1, style: style, ownParagraph: true)
                 return
             }
+            if typesetting.publisherStyles { pageBackground = pageBackgroundSpec(body: body) }
             visitChildren(of: body, style: style, depth: 0)
             endParagraph()
             if output.length == 0 {
@@ -602,6 +735,8 @@ public enum EPUBContentBuilder {
                 endParagraph()
                 trimTrailingNewlines()
             }
+            // 替换净化、编辑正文之后，块的范围按最终文字重新算（画边框、底色时用）。
+            recomputeBoxRanges()
             // 正则高亮的字体 / 字号：分页前改好，分页按新字号算。
             typesetting.attributeTransform?.apply(output)
             if !typesetting.vertical { EPUBCJKRules.compressPunctuation(in: output, letterSpacing: typesetting.letterSpacing) }
@@ -685,6 +820,243 @@ public enum EPUBContentBuilder {
             return nil
         }
 
+        /// 有文字的页面：body / html 上的背景图（不是整页铺满的卷首图），连同位置和大小。
+        private func pageBackgroundSpec(body: Element) -> EPUBPageBackground? {
+            var candidates: [Element] = [body]
+            if let html = body.parent() { candidates.append(html) }
+            for element in candidates {
+                let tag = element.tagName().lowercased()
+                let declarations = declarations(for: element, tag: tag)
+                let shorthand = declarations["background"] ?? ""
+                let value = declarations["background-image"] ?? shorthand
+                guard let href = EPUBStyleSheet.urls(in: value).first,
+                      let ref = (element.hasAttr("style") ? nil : sheetBasePath.flatMap { EPUBPublication.resolve(href, relativeTo: $0) })
+                        ?? EPUBPublication.resolve(href, relativeTo: path)
+                else { continue }
+                guard publication == nil || publication!.contains(ref.path) else { continue }
+                // 位置：background-position，或 background 简写里的 left / right / top / bottom / center / 百分比。
+                let positionText = (declarations["background-position"] ?? Self.removingURLs(shorthand)).lowercased()
+                let position = Self.backgroundPosition(positionText)
+                let repeatText = (declarations["background-repeat"] ?? shorthand).lowercased()
+                let repeats = !(repeatText.contains("no-repeat")) && declarations["background-repeat"] != nil
+                let sizeText = (declarations["background-size"] ?? "").lowercased().trimmingCharacters(in: .whitespaces)
+                var widthFraction: CGFloat?
+                var heightFraction: CGFloat?
+                let parts = sizeText.split(whereSeparator: \.isWhitespace).map(String.init)
+                func fraction(_ token: String?, total: Double) -> CGFloat? {
+                    guard let token, token != "auto" else { return nil }
+                    if token.hasSuffix("%"), let number = Double(token.dropLast()) { return CGFloat(min(max(number, 1), 400) / 100) }
+                    if let em = EPUBCSSLength.em(token, fontSize: base), total > 0 {
+                        let points = token.hasSuffix("px") ? em * 16 : em * base
+                        return CGFloat(min(max(points / total, 0.01), 4))
+                    }
+                    return nil
+                }
+                if !sizeText.contains("cover"), !sizeText.contains("contain"), !parts.isEmpty {
+                    widthFraction = fraction(parts.first, total: typesetting.pageWidth)
+                    heightFraction = fraction(parts.count > 1 ? parts[1] : nil, total: typesetting.pageHeight)
+                }
+                return EPUBPageBackground(path: ref.path, alignX: position.x, alignY: position.y,
+                                          cover: sizeText.contains("cover"), contain: sizeText.contains("contain"),
+                                          widthFraction: widthFraction, heightFraction: heightFraction, repeats: repeats)
+            }
+            return nil
+        }
+
+        static func removingURLs(_ value: String) -> String {
+            guard let expression = try? NSRegularExpression(pattern: #"url\([^)]*\)"#, options: [.caseInsensitive]) else { return value }
+            return expression.stringByReplacingMatches(in: value, range: NSRange(location: 0, length: (value as NSString).length), withTemplate: " ")
+        }
+
+        /// background-position 的对齐位置（0～1）。只写一个方向时另一个方向居中（CSS 规定）。
+        static func backgroundPosition(_ text: String) -> (x: CGFloat, y: CGFloat) {
+            var x: CGFloat?
+            var y: CGFloat?
+            var numbers: [CGFloat] = []
+            for token in text.split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init) {
+                switch token {
+                case "left": x = 0
+                case "right": x = 1
+                case "top": y = 0
+                case "bottom": y = 1
+                case "center": numbers.append(-1)
+                default:
+                    if token.hasSuffix("%"), let number = Double(token.dropLast()) { numbers.append(CGFloat(min(max(number, 0), 100) / 100)) }
+                }
+            }
+            // 百分比、center 按书写顺序先给横向再给纵向。
+            for number in numbers {
+                if x == nil { x = number < 0 ? 0.5 : number } else if y == nil { y = number < 0 ? 0.5 : number }
+            }
+            if x == nil && y == nil { return (0, 0) }
+            return (x ?? 0.5, y ?? 0.5)
+        }
+
+        /// 按空白拆开 CSS 值，括号里的空白不拆（rgba(0, 0, 0, 0.5)）。
+        static func cssTokens(_ value: String) -> [String] {
+            var tokens: [String] = []
+            var current = ""
+            var depth = 0
+            for character in value {
+                if character == "(" { depth += 1 }
+                if character == ")" { depth = max(depth - 1, 0) }
+                if character.isWhitespace && depth == 0 {
+                    if !current.isEmpty { tokens.append(current); current = "" }
+                } else {
+                    current.append(character)
+                }
+            }
+            if !current.isEmpty { tokens.append(current) }
+            return tokens
+        }
+
+        /// 1～4 个值的简写按上、右、下、左展开。
+        static func fourSides(_ values: [String]) -> [String] {
+            switch values.count {
+            case 0: return []
+            case 1: return [values[0], values[0], values[0], values[0]]
+            case 2: return [values[0], values[1], values[0], values[1]]
+            case 3: return [values[0], values[1], values[2], values[1]]
+            default: return Array(values.prefix(4))
+            }
+        }
+
+        static let borderStyles: [String: Int] = ["solid": 0, "double": 1, "dotted": 2, "dashed": 3, "groove": 0, "ridge": 0,
+                                                  "inset": 0, "outset": 0, "none": -1, "hidden": -1]
+
+        /// CSS 长度换成 pt（px 按 1pt；em 按当前字号；thin / medium / thick）。
+        func lengthPoints(_ token: String, fontSize: Double) -> Double? {
+            let lower = token.lowercased()
+            switch lower {
+            case "thin": return 1
+            case "medium": return 3
+            case "thick": return 5
+            default: break
+            }
+            if lower.hasSuffix("px"), let number = Double(lower.dropLast(2)) { return number }
+            if lower.hasSuffix("pt"), let number = Double(lower.dropLast(2)) { return number * 4 / 3 }
+            if lower.hasSuffix("%") { return nil }
+            if let em = EPUBCSSLength.em(lower, fontSize: base) {
+                return lower.hasSuffix("em") || lower.hasSuffix("ex") || lower.hasSuffix("ch") ? em * fontSize : em * 16
+            }
+            return nil
+        }
+
+        /// 书里 CSS 的四条边框（上、右、下、左）；没有边框的边为 nil。
+        func borderSides(_ declarations: [String: String], fontSize: Double) -> [EPUBBorderSide?] {
+            var widths: [Double?] = [nil, nil, nil, nil]
+            var styles: [Int?] = [nil, nil, nil, nil]
+            var colors: [String?] = [nil, nil, nil, nil]
+            func absorb(_ value: String, sides: [Int]) {
+                for token in Self.cssTokens(value) {
+                    let lower = token.lowercased()
+                    if let style = Self.borderStyles[lower] {
+                        for side in sides { styles[side] = style }
+                    } else if let width = lengthPoints(lower, fontSize: fontSize) {
+                        for side in sides { widths[side] = width }
+                    } else {
+                        for side in sides { colors[side] = token }
+                    }
+                }
+            }
+            let names = ["top", "right", "bottom", "left"]
+            if let value = declarations["border"] { absorb(value, sides: [0, 1, 2, 3]) }
+            for (index, name) in names.enumerated() {
+                if let value = declarations["border-\(name)"] { absorb(value, sides: [index]) }
+            }
+            if let value = declarations["border-width"] {
+                for (index, token) in Self.fourSides(Self.cssTokens(value)).enumerated() { widths[index] = lengthPoints(token, fontSize: fontSize) ?? 0 }
+            }
+            if let value = declarations["border-style"] {
+                for (index, token) in Self.fourSides(Self.cssTokens(value)).enumerated() { styles[index] = Self.borderStyles[token.lowercased()] ?? 0 }
+            }
+            if let value = declarations["border-color"] {
+                for (index, token) in Self.fourSides(Self.cssTokens(value)).enumerated() { colors[index] = token }
+            }
+            for (index, name) in names.enumerated() {
+                if let value = declarations["border-\(name)-width"] { widths[index] = lengthPoints(value, fontSize: fontSize) ?? 0 }
+                if let value = declarations["border-\(name)-style"] { styles[index] = Self.borderStyles[value.lowercased()] ?? 0 }
+                if let value = declarations["border-\(name)-color"] { colors[index] = value }
+            }
+            return (0..<4).map { (index: Int) -> EPUBBorderSide? in
+                // 没写样式的边框不画（CSS 默认 border-style: none）。
+                guard let style = styles[index], style >= 0 else { return nil }
+                let width = widths[index] ?? 3
+                guard width > 0.05 else { return nil }
+                return EPUBBorderSide(width: CGFloat(min(width, 40)), style: style, color: colors[index].flatMap { Self.color($0) })
+            }
+        }
+
+        /// 块级元素的盒子：有边框或（非中性色的）底色才需要画。竖排不画（整页 CTFrameDraw，没有逐行位置）。
+        private func blockBox(_ declarations: [String: String], scale: Double, left: Double, right: Double) -> EPUBBlockBox? {
+            guard typesetting.publisherStyles, !typesetting.vertical else { return nil }
+            let fontSize = base * scale
+            let sides = borderSides(declarations, fontSize: fontSize)
+            var background: CGColor?
+            if let value = declarations["background-color"] {
+                background = Self.color(value)
+            } else if let shorthand = declarations["background"] {
+                background = Self.cssTokens(Self.removingURLs(shorthand)).lazy.compactMap { Self.color($0) }.first
+            }
+            guard sides.contains(where: { $0 != nil }) || background != nil else { return nil }
+            let radius = declarations["border-radius"].flatMap { Self.cssTokens($0).first }.flatMap { lengthPoints($0, fontSize: fontSize) } ?? 0
+            return EPUBBlockBox(depth: boxDepth, left: CGFloat(left), right: CGFloat(right),
+                                paddingTop: CGFloat(margin(declarations["padding-top"], scale: scale)),
+                                paddingBottom: CGFloat(margin(declarations["padding-bottom"], scale: scale)),
+                                top: sides[0], bottom: sides[2], leftSide: sides[3], rightSide: sides[1],
+                                background: background, cornerRadius: CGFloat(min(radius, 30)))
+        }
+
+        /// 给 range 里的字挂上块盒子（已有的盒子保留，外层的后挂上）。
+        private func attach(_ box: EPUBBlockBox, range: NSRange) {
+            guard range.length > 0 else { return }
+            var pieces: [(NSRange, [EPUBBlockBox])] = []
+            output.enumerateAttribute(EPUBAttribute.blocks, in: range, options: []) { value, subrange, _ in
+                pieces.append((subrange, (value as? [EPUBBlockBox]) ?? []))
+            }
+            for (subrange, existing) in pieces { output.addAttribute(EPUBAttribute.blocks, value: existing + [box], range: subrange) }
+        }
+
+        private func recomputeBoxRanges() {
+            guard output.length > 0 else { return }
+            var ranges: [ObjectIdentifier: (EPUBBlockBox, NSRange)] = [:]
+            output.enumerateAttribute(EPUBAttribute.blocks, in: NSRange(location: 0, length: output.length), options: []) { value, range, _ in
+                guard let boxes = value as? [EPUBBlockBox] else { return }
+                for box in boxes {
+                    let key = ObjectIdentifier(box)
+                    if let existing = ranges[key] { ranges[key] = (box, NSUnionRange(existing.1, range)) } else { ranges[key] = (box, range) }
+                }
+            }
+            for (box, range) in ranges.values { box.range = range }
+        }
+
+        /// <hr> 的线：border-top（或其他边框）优先，其次 background-color + height（hr { border: 0; background: #ccc; height: 1px }）。
+        private func horizontalRule(_ declarations: [String: String], style: Style) -> EPUBRule {
+            let fontSize = base * style.scale
+            var side = EPUBBorderSide(width: 1, style: 0, color: nil)
+            if typesetting.publisherStyles {
+                let sides = borderSides(declarations, fontSize: fontSize)
+                if let found = sides[0] ?? sides[2] {
+                    side = found
+                } else if let value = declarations["background-color"] ?? declarations["background"].flatMap({ Self.removingURLs($0) }),
+                          let color = Self.cssTokens(value).lazy.compactMap({ Self.color($0) }).first {
+                    let height = declarations["height"].flatMap { lengthPoints($0, fontSize: fontSize) } ?? 1
+                    side = EPUBBorderSide(width: CGFloat(min(max(height, 0.5), 12)), style: 0, color: color)
+                } else if let value = declarations["color"], let color = Self.color(value) {
+                    side = EPUBBorderSide(width: 1, style: 0, color: color)
+                }
+            }
+            var left = style.leftPt + margin(declarations["margin-left"], scale: style.scale)
+            var right = style.rightPt + margin(declarations["margin-right"], scale: style.scale)
+            if typesetting.publisherStyles, let width = declarations["width"]?.lowercased(), width.hasSuffix("%"),
+               let number = Double(width.dropLast()), number > 0, number < 100 {
+                let available = typesetting.pageWidth - left - right
+                let shrink = available * (1 - number / 100) / 2
+                left += shrink
+                right += shrink
+            }
+            return EPUBRule(side: side, left: CGFloat(max(left, 0)), right: CGFloat(max(right, 0)))
+        }
 
         // MARK: DOM 遍历
 
@@ -765,12 +1137,17 @@ public enum EPUBContentBuilder {
                 return
             case "hr":
                 endParagraph()
+                pendingMargin = max(pendingMargin, margin(declarations["margin-top"], scale: child.scale))
                 var line = child
                 line.alignment = .center
                 line.indentEm = 0
                 beginParagraph(style: line, kind: .heading)
-                output.append(NSAttributedString(string: "\u{2015}\u{2015}\u{2015}", attributes: textAttributes(line)))
+                // 文字仍是「―――」（位置、朗读不变）；横排绘制时画成贯穿整行的线（书里的颜色、粗细、点线 / 实线）。
+                var attributes = textAttributes(line)
+                attributes[EPUBAttribute.rule] = horizontalRule(declarations, style: child)
+                output.append(NSAttributedString(string: "\u{2015}\u{2015}\u{2015}", attributes: attributes))
                 endParagraph()
+                pendingMargin = max(pendingMargin, margin(declarations["margin-bottom"], scale: child.scale))
                 return
             default:
                 break
@@ -793,8 +1170,20 @@ public enum EPUBContentBuilder {
                         if points > 8 { blockStyle.containerWidth = min(points, child.containerWidth) }
                     }
                 }
-                blockStyle.leftPt += margin(declarations["margin-left"], scale: child.scale) + margin(declarations["padding-left"], scale: child.scale)
-                blockStyle.rightPt += margin(declarations["margin-right"], scale: child.scale) + margin(declarations["padding-right"], scale: child.scale)
+                let marginLeft = margin(declarations["margin-left"], scale: child.scale)
+                let marginRight = margin(declarations["margin-right"], scale: child.scale)
+                // 有边框 / 底色的块：盒子从外边距里面开始，文字再往里让出边框和内边距。
+                let box = blockBox(declarations, scale: child.scale, left: style.leftPt + marginLeft, right: style.rightPt + marginRight)
+                blockStyle.leftPt += marginLeft + margin(declarations["padding-left"], scale: child.scale)
+                blockStyle.rightPt += marginRight + margin(declarations["padding-right"], scale: child.scale)
+                if let box {
+                    blockStyle.leftPt += Double(box.leftSide?.width ?? 0)
+                    blockStyle.rightPt += Double(box.rightSide?.width ?? 0)
+                    // 上边框和上内边距占的高度：加在第一段之前的空白里。
+                    pendingMargin += Double(box.paddingTop + (box.top?.width ?? 0))
+                    boxDepth += 1
+                }
+                let boxStart = output.length
                 let isList = tag == "ol" || tag == "ul"
                 if isList {
                     listCounters.append(0)
@@ -818,6 +1207,12 @@ public enum EPUBContentBuilder {
                     pendingMargin = max(pendingMargin, heading.bottomSpacing)
                 } else {
                     pendingMargin = max(pendingMargin, margin(declarations["margin-bottom"], scale: child.scale))
+                }
+                if let box {
+                    boxDepth -= 1
+                    attach(box, range: NSRange(location: boxStart, length: output.length - boxStart))
+                    // 下内边距和下边框占的高度：加在下一段之前的空白里。
+                    pendingMargin += Double(box.paddingBottom + (box.bottom?.width ?? 0))
                 }
                 if breakAfter { breaks.insert(output.length) }
             } else {
@@ -1007,8 +1402,20 @@ public enum EPUBContentBuilder {
             }
             if typesetting.publisherStyles, !Self.blockTags.contains(tag),
                let value = declarations["background-color"] ?? declarations["background"].flatMap({ $0.contains("url(") ? nil : $0 }) {
-                // 行内文字的底色（着重、批注）：接近黑白的底色交给主题，不画。
-                style.background = Self.color(value.split(separator: " ").first.map(String.init) ?? value)
+                // 行内文字的底色（着重、批注、章节序号的色块）：接近黑白的底色交给主题，不画。
+                style.background = Self.cssTokens(value).lazy.compactMap { Self.color($0) }.first
+                if style.background != nil {
+                    let fontSize = base * style.scale
+                    let padX = max(margin(declarations["padding-left"], scale: style.scale), margin(declarations["padding-right"], scale: style.scale))
+                    let padY = max(margin(declarations["padding-top"], scale: style.scale), margin(declarations["padding-bottom"], scale: style.scale))
+                    let radius = declarations["border-radius"].flatMap { Self.cssTokens($0).first }.flatMap { lengthPoints($0, fontSize: fontSize) } ?? 0
+                    style.inlineBox = EPUBInlineBox(paddingX: CGFloat(min(padX, fontSize)), paddingY: CGFloat(min(padY, fontSize * 0.6)),
+                                                    cornerRadius: CGFloat(min(radius, fontSize / 2)))
+                    // 色块上的字：书里写的白字 / 黑字按原样画（交给主题的话，白字会变成深色，看不清）。
+                    if let color = declarations["color"], Self.color(color) == nil, let exact = Self.exactColor(color) {
+                        style.color = exact
+                    }
+                }
             }
             if let vertical = declarations["vertical-align"]?.lowercased() {
                 style.superscript = vertical == "super" || vertical == "top" ? 1 : (vertical == "sub" || vertical == "bottom" ? -1 : 0)
@@ -1054,38 +1461,64 @@ public enum EPUBContentBuilder {
 
         /// CSS 颜色。接近黑色 / 白色的颜色不用（交给主题的文字颜色，夜间主题才看得清）。
         static func color(_ value: String) -> CGColor? {
+            guard let (r, g, b, a) = rgba(value), a > 0.02 else { return nil }
+            let luminance = 0.299 * r + 0.587 * g + 0.114 * b
+            let saturation = max(r, g, b) - min(r, g, b)
+            guard saturation > 0.18 || (luminance > 0.25 && luminance < 0.75) else { return nil }
+            return CGColor(colorSpace: CGColorSpaceCreateDeviceRGB(), components: [CGFloat(r), CGFloat(g), CGFloat(b), CGFloat(a)])
+        }
+
+        /// 书里写的颜色原样使用（包括黑白灰）：色块上的字这种必须和底色配套的地方用。
+        static func exactColor(_ value: String) -> CGColor? {
+            guard let (r, g, b, a) = rgba(value) else { return nil }
+            return CGColor(colorSpace: CGColorSpaceCreateDeviceRGB(), components: [CGFloat(r), CGFloat(g), CGFloat(b), CGFloat(a)])
+        }
+
+        /// 颜色值 → RGBA（0～1）：颜色名、#rgb / #rgba / #rrggbb / #rrggbbaa、rgb() / rgba()。
+        static func rgba(_ value: String) -> (Double, Double, Double, Double)? {
             var text = value.trimmingCharacters(in: .whitespaces).lowercased()
-            var rgb: (Double, Double, Double)?
             let named: [String: (Double, Double, Double)] = [
                 "red": (1, 0, 0), "darkred": (0.55, 0, 0), "maroon": (0.5, 0, 0), "brown": (0.65, 0.16, 0.16),
                 "blue": (0, 0, 1), "navy": (0, 0, 0.5), "green": (0, 0.5, 0), "teal": (0, 0.5, 0.5),
                 "purple": (0.5, 0, 0.5), "orange": (1, 0.65, 0), "gray": (0.5, 0.5, 0.5), "grey": (0.5, 0.5, 0.5),
                 "crimson": (0.86, 0.08, 0.24), "firebrick": (0.7, 0.13, 0.13), "darkblue": (0, 0, 0.55),
-                "darkgreen": (0, 0.39, 0), "olive": (0.5, 0.5, 0), "chocolate": (0.82, 0.41, 0.12), "sienna": (0.63, 0.32, 0.18)
+                "darkgreen": (0, 0.39, 0), "olive": (0.5, 0.5, 0), "chocolate": (0.82, 0.41, 0.12), "sienna": (0.63, 0.32, 0.18),
+                "black": (0, 0, 0), "white": (1, 1, 1), "silver": (0.75, 0.75, 0.75), "gold": (1, 0.84, 0),
+                "pink": (1, 0.75, 0.8), "yellow": (1, 1, 0), "lime": (0, 1, 0), "aqua": (0, 1, 1), "cyan": (0, 1, 1),
+                "fuchsia": (1, 0, 1), "magenta": (1, 0, 1), "indigo": (0.29, 0, 0.51), "violet": (0.93, 0.51, 0.93),
+                "tomato": (1, 0.39, 0.28), "coral": (1, 0.5, 0.31), "salmon": (0.98, 0.5, 0.45), "tan": (0.82, 0.71, 0.55),
+                "darkgray": (0.66, 0.66, 0.66), "darkgrey": (0.66, 0.66, 0.66), "lightgray": (0.83, 0.83, 0.83),
+                "lightgrey": (0.83, 0.83, 0.83), "dimgray": (0.41, 0.41, 0.41), "dimgrey": (0.41, 0.41, 0.41),
+                "steelblue": (0.27, 0.51, 0.71), "royalblue": (0.25, 0.41, 0.88), "seagreen": (0.18, 0.55, 0.34),
+                "darkorange": (1, 0.55, 0), "orangered": (1, 0.27, 0), "goldenrod": (0.85, 0.65, 0.13), "peru": (0.8, 0.52, 0.25)
             ]
-            if let value = named[text] {
-                rgb = value
-            } else if text.hasPrefix("#") {
+            if let value = named[text] { return (value.0, value.1, value.2, 1) }
+            if text == "transparent" { return (0, 0, 0, 0) }
+            if text.hasPrefix("#") {
                 text.removeFirst()
-                if text.count == 3 { text = text.map { "\($0)\($0)" }.joined() }
-                if text.count >= 6, let number = UInt32(text.prefix(6), radix: 16) {
-                    rgb = (Double((number >> 16) & 0xFF) / 255, Double((number >> 8) & 0xFF) / 255, Double(number & 0xFF) / 255)
-                }
-            } else if text.hasPrefix("rgb") {
-                let numbers = text.drop { $0 != "(" }.dropFirst().prefix { $0 != ")" }
-                    .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-                if numbers.count >= 3 {
-                    func channel(_ value: String) -> Double {
-                        value.hasSuffix("%") ? (Double(value.dropLast()) ?? 0) / 100 : (Double(value) ?? 0) / 255
-                    }
-                    rgb = (channel(numbers[0]), channel(numbers[1]), channel(numbers[2]))
-                }
+                if text.count == 3 || text.count == 4 { text = text.map { "\($0)\($0)" }.joined() }
+                guard text.count >= 6, let number = UInt32(text.prefix(6), radix: 16) else { return nil }
+                var alpha = 1.0
+                if text.count >= 8, let a = UInt32(text.dropFirst(6).prefix(2), radix: 16) { alpha = Double(a) / 255 }
+                return (Double((number >> 16) & 0xFF) / 255, Double((number >> 8) & 0xFF) / 255, Double(number & 0xFF) / 255, alpha)
             }
-            guard let (r, g, b) = rgb else { return nil }
-            let luminance = 0.299 * r + 0.587 * g + 0.114 * b
-            let saturation = max(r, g, b) - min(r, g, b)
-            guard saturation > 0.18 || (luminance > 0.25 && luminance < 0.75) else { return nil }
-            return CGColor(colorSpace: CGColorSpaceCreateDeviceRGB(), components: [CGFloat(r), CGFloat(g), CGFloat(b), 1])
+            if text.hasPrefix("rgb") {
+                let numbers = text.drop { $0 != "(" }.dropFirst().prefix { $0 != ")" }
+                    .split(whereSeparator: { $0 == "," || $0 == "/" || $0 == " " }).map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                guard numbers.count >= 3 else { return nil }
+                func channel(_ value: String) -> Double {
+                    value.hasSuffix("%") ? (Double(value.dropLast()) ?? 0) / 100 : (Double(value) ?? 0) / 255
+                }
+                var alpha = 1.0
+                if numbers.count >= 4 {
+                    let raw = numbers[3]
+                    alpha = raw.hasSuffix("%") ? (Double(raw.dropLast()) ?? 100) / 100 : (Double(raw) ?? 1)
+                }
+                return (min(max(channel(numbers[0]), 0), 1), min(max(channel(numbers[1]), 0), 1),
+                        min(max(channel(numbers[2]), 0), 1), min(max(alpha, 0), 1))
+            }
+            return nil
         }
 
         /// 接近黑色 / 白色 / 灰色的有效颜色（交给主题文字颜色）。
@@ -1172,7 +1605,10 @@ public enum EPUBContentBuilder {
                     attributes[EPUBAttribute.syntheticBold] = NSNumber(value: Double(CTFontGetSize(ctFont as! CTFont)) * 0.045)
                 }
             }
-            if let background = style.background { attributes[EPUBAttribute.background] = background }
+            if let background = style.background {
+                attributes[EPUBAttribute.background] = background
+                if let inlineBox = style.inlineBox { attributes[EPUBAttribute.inlineBox] = inlineBox }
+            }
             if style.superscript != 0 { attributes[EPUBAttribute.superscript] = NSNumber(value: style.superscript) }
             if typesetting.vertical { attributes[EPUBAttribute.verticalForms] = true }
             return attributes

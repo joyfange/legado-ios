@@ -188,8 +188,13 @@ public enum EPUBPaginator {
         var pendingSpacing: CGFloat = 0
         let segmentEnd = NSMaxRange(segment)
 
+        /// 本段（segment）的第一页：书里给开头元素的上边距（div.foot { margin-top: 20% }、h1 { margin-top: 30% }）照样留出来，
+        /// 和原版排版一样；之后的页从页顶开始，只给在本页开头的块留出上边框和上内边距的位置。
+        var firstPageOfSegment = true
+
         func flush(endingAt end: Int) {
             guard !lines.isEmpty || end > pageStart else { return }
+            firstPageOfSegment = false
             let range = NSRange(location: pageStart, length: max(end - pageStart, 0))
             let used = lines.last.map { $0.baseline + $0.descent } ?? 0
             if !lines.isEmpty || !isBlank(text, range: range) {
@@ -258,7 +263,8 @@ public enum EPUBPaginator {
             // 表格里跨行合并的几行：整组放不下本页（而一页放得下）时整组挪到下一页。
             let keepHeight = (string.attribute(EPUBAttribute.tableRow, at: paragraphStart, effectiveRange: nil) as? EPUBTableRow)?.groupHeight ?? 0
             for (index, item) in paragraphLines.enumerated() {
-                let spacingAbove = index == 0 ? (lines.isEmpty ? 0 : pendingSpacing) : metrics.lineSpacing
+                let leading = firstPageOfSegment ? min(pendingSpacing, size.height * 0.3) : boxTopRoom(string, at: paragraphStart)
+                let spacingAbove = index == 0 ? (lines.isEmpty ? leading : pendingSpacing) : metrics.lineSpacing
                 var top = y + spacingAbove
                 let needed = index == 0 && keepHeight <= size.height ? max(item.ascent + item.descent, keepHeight) : item.ascent + item.descent
                 if top + needed > size.height + 0.5, !lines.isEmpty {
@@ -293,7 +299,7 @@ public enum EPUBPaginator {
                         pendingSpacing = 0
                         continue paragraphLoop
                     }
-                    top = 0
+                    top = index == 0 ? boxTopRoom(string, at: paragraphStart) : 0
                 }
                 let baseline = top + item.ascent
                 lines.append(EPUBLaidLine(line: item.line, range: item.range, x: item.x, baseline: baseline,
@@ -305,6 +311,13 @@ public enum EPUBPaginator {
         }
         flush(endingAt: segmentEnd)
         return pages
+    }
+
+    /// 从这一段开始的块（EPUBBlockBox）在页顶要留的高度：上内边距 + 上边框。
+    static func boxTopRoom(_ string: NSAttributedString, at location: Int) -> CGFloat {
+        guard location < string.length, let boxes = string.attribute(EPUBAttribute.blocks, at: location, effectiveRange: nil) as? [EPUBBlockBox] else { return 0 }
+        return min(boxes.filter { $0.range.location == location && $0.drawsSomething }
+            .reduce(0) { $0 + $1.paddingTop + ($1.top?.width ?? 0) }, 120)
     }
 
     private static func isHeading(_ string: NSAttributedString, at location: Int) -> Bool {

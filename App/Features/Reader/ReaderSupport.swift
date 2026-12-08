@@ -203,6 +203,14 @@ final class ReaderEdgeDismissPanGestureRecognizer: UIScreenEdgePanGestureRecogni
     }
 }
 
+/// 当前整页打开的阅读页的「合上书」控制器：返回按钮、上滑退出用它播放和边缘手势同样的合书动画。
+@MainActor enum ReaderBookCloser {
+    static weak var active: ReaderEdgeSwipeDismiss.Controller?
+
+    /// 播放合上书的动画并关掉阅读页；返回 false 表示合不了，调用方自己关。
+    static func close() -> Bool { active?.closeBook() ?? false }
+}
+
 /// 阅读页整页打开（书架、继续阅读、全局播放条都是全屏盖上来）时：从屏幕左边缘向右滑合上书。
 /// 拖动时整页跟着手指缩小、变圆角，后面露出书架；松手合上时这一页缩回书架上这本书的封面（像合上书一样
 /// 绕左边书脊转过去并淡出），不够远就弹回。被推入导航栈的阅读页不装它（那里是系统的边缘返回）。
@@ -268,11 +276,13 @@ struct ReaderEdgeSwipeDismiss: UIViewControllerRepresentable {
             host.view.addGestureRecognizer(gesture)
             pan = gesture
             self.host = host
+            ReaderBookCloser.active = self
         }
 
         func uninstall() {
             if let pan { pan.view?.removeGestureRecognizer(pan) }
             pan = nil
+            if ReaderBookCloser.active === self { ReaderBookCloser.active = nil }
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -367,26 +377,126 @@ struct ReaderEdgeSwipeDismiss: UIViewControllerRepresentable {
             }
         }
 
-        /// 合上：截下当前这一页，绕左边书脊转过去、缩到书架上这本书的封面处并淡出；然后不带动画地关掉阅读页。
+        /// 返回按钮 / 上滑退出也走「合上书」：书架垫到下面，再播放和边缘手势松手后同一段动画。
+        /// 返回 false 表示现在合不了（不是整页打开的阅读页、正在动画中），调用方按原来的方式关掉。
+        @discardableResult
+        func closeBook() -> Bool {
+            guard isEnabled, !isSettling, let host, host.presentedViewController == nil, host.view.window != nil else { return false }
+            beginInteraction(host: host)
+            finishClose()
+            return true
+        }
+
+        /// 合上（参考 Yuedu-reader 的开合书动画，自行实现）：
+        /// 1. 书架上这本书的封面以左边书脊为轴从侧面翻过来，盖在当前这一页上（封面合上）；
+        /// 2. 合好的书（封面）缩回书架上这本书的位置，和书架上的封面严丝合缝地重合。
+        /// 书不在书架上（找不到封面位置）时：这一页绕书脊转过去并淡出。最后不带动画地关掉阅读页。
         private func finishClose() {
             guard let host, let hostView = host.view, let window = hostView.window,
-                  let snapshot = hostView.snapshotView(afterScreenUpdates: false) else {
+                  let pageSnapshot = hostView.snapshotView(afterScreenUpdates: false) else {
                 close?()
                 return
             }
             isSettling = true
             let start = hostView.frame
             let bounds = window.bounds
-            let target = ReaderCloseTargets.frame(for: bookURL, in: bounds)
-                ?? CGRect(x: bounds.midX - bounds.width * 0.14, y: bounds.midY - bounds.width * 0.2,
-                          width: bounds.width * 0.28, height: bounds.width * 0.4)
+            let startRadius = hostView.layer.cornerRadius * hostView.transform.a
+            let dim = self.dim
+            let targetFrame = ReaderCloseTargets.frame(for: bookURL, in: bounds)
+            // 书架上的封面：书架已经垫在阅读页下面，直接截下封面那一块。
+            var coverSnapshot: UIView?
+            if let target = targetFrame, let presenterView = host.presentingViewController?.view, presenterView.window != nil {
+                presenterView.layoutIfNeeded()
+                let local = presenterView.convert(target, from: nil)
+                coverSnapshot = presenterView.resizableSnapshotView(from: local, afterScreenUpdates: true, withCapInsets: .zero)
+            }
+            guard let target = targetFrame, let cover = coverSnapshot else {
+                spinAway(pageSnapshot, from: start, radius: startRadius, window: window, bounds: bounds)
+                return
+            }
+
+            // 整本书：一个容器，里面是这一页（书页）和盖上来的封面。
+            let book = UIView(frame: start)
+            book.layer.cornerCurve = .continuous
+            book.layer.cornerRadius = startRadius
+            book.layer.masksToBounds = false
+            window.addSubview(book)
+            hostView.alpha = 0
+
+            let page = pageSnapshot
+            page.frame = book.bounds
+            page.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            page.layer.cornerCurve = .continuous
+            page.layer.cornerRadius = startRadius
+            page.layer.masksToBounds = true
+            book.addSubview(page)
+            // 封面翻过来时书页慢慢变暗（被封面的影子罩住）。
+            let shade = UIView(frame: book.bounds)
+            shade.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            shade.backgroundColor = .black
+            shade.alpha = 0
+            shade.layer.cornerCurve = .continuous
+            shade.layer.cornerRadius = startRadius
+            shade.layer.masksToBounds = true
+            book.addSubview(shade)
+
+            let coverHolder = UIView(frame: book.bounds)
+            coverHolder.layer.cornerCurve = .continuous
+            coverHolder.layer.cornerRadius = startRadius
+            coverHolder.layer.masksToBounds = true
+            coverHolder.layer.isDoubleSided = false
+            cover.frame = coverHolder.bounds
+            cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            coverHolder.addSubview(cover)
+            book.addSubview(coverHolder)
+            // 封面以左边（书脊）为轴：锚点挪到左边中点，位置不变。
+            coverHolder.layer.anchorPoint = CGPoint(x: 0, y: 0.5)
+            coverHolder.layer.position = CGPoint(x: 0, y: book.bounds.midY)
+            var perspective = CATransform3DIdentity
+            perspective.m34 = -1 / 1100
+            // 起点：封面立在书脊上（侧对着屏幕，看不见），往书页上合。
+            let open = CATransform3DRotate(perspective, -.pi / 2 + 0.02, 0, 1, 0)
+            coverHolder.layer.transform = open
+
+            let foldDuration = 0.34
+            let shrinkDuration = 0.42
+            Task { @MainActor [weak host] in
+                // 1. 封面合上
+                await animate(foldDuration, spring: false) {
+                    coverHolder.layer.transform = CATransform3DIdentity
+                    shade.alpha = 0.35
+                }
+                // 2. 合好的书缩回书架上的封面
+                let finalRadius: CGFloat = min(target.width, target.height) * 0.04
+                await animate(shrinkDuration, spring: true) {
+                    book.frame = target
+                    book.layer.cornerRadius = finalRadius
+                    page.layer.cornerRadius = finalRadius
+                    shade.layer.cornerRadius = finalRadius
+                    coverHolder.layer.cornerRadius = finalRadius
+                    // 锚点在左边：容器变小后封面的大小、位置跟着书脊走。
+                    coverHolder.bounds = CGRect(origin: .zero, size: target.size)
+                    coverHolder.layer.position = CGPoint(x: 0, y: target.height / 2)
+                    dim?.alpha = 0
+                }
+                book.removeFromSuperview()
+                cleanUp(removePresenter: false)
+                close?()
+                await restoreIfStillOpen(host)
+            }
+        }
+
+        /// 书不在书架上：这一页绕左边书脊转过去并淡出，缩到屏幕中间。
+        private func spinAway(_ snapshot: UIView, from start: CGRect, radius: CGFloat, window: UIWindow, bounds: CGRect) {
+            guard let hostView = host?.view else { close?(); return }
+            let target = CGRect(x: bounds.midX - bounds.width * 0.14, y: bounds.midY - bounds.width * 0.2,
+                                width: bounds.width * 0.28, height: bounds.width * 0.4)
             snapshot.frame = start
             snapshot.layer.cornerCurve = .continuous
-            snapshot.layer.cornerRadius = hostView.layer.cornerRadius * hostView.transform.a
+            snapshot.layer.cornerRadius = radius
             snapshot.layer.masksToBounds = true
             window.addSubview(snapshot)
             hostView.alpha = 0
-            // 以左边（书脊）为轴：先把锚点挪到左边中点，位置不变。
             snapshot.layer.anchorPoint = CGPoint(x: 0, y: 0.5)
             snapshot.layer.position = CGPoint(x: start.minX, y: start.midY)
             let duration = 0.46
@@ -417,15 +527,19 @@ struct ReaderEdgeSwipeDismiss: UIViewControllerRepresentable {
                 snapshot.removeFromSuperview()
                 cleanUp(removePresenter: false)
                 close?()
-                // 兜底：阅读页没被关掉（极少见），把它恢复原样，不能留一张看不见的页。
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
-                guard let host, host.presentingViewController != nil, host.view.window != nil else { return }
-                host.view.alpha = 1
-                host.view.transform = .identity
-                host.view.layer.cornerRadius = 0
-                host.view.layer.masksToBounds = false
-                isSettling = false
+                await restoreIfStillOpen(host)
             }
+        }
+
+        /// 兜底：阅读页没被关掉（极少见），把它恢复原样，不能留一张看不见的页。
+        private func restoreIfStillOpen(_ host: UIViewController?) async {
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard let host, host.presentingViewController != nil, host.view.window != nil else { return }
+            host.view.alpha = 1
+            host.view.transform = .identity
+            host.view.layer.cornerRadius = 0
+            host.view.layer.masksToBounds = false
+            isSettling = false
         }
 
         private func cleanUp(removePresenter: Bool) {
