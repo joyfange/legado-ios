@@ -530,7 +530,17 @@ private struct BookshelfView: View {
             if case .read = request, case .actions? = sheetRouter.sheet { return }
             // 打开书（参考应用）：阅读页 / 音频播放页整页从底部滑上来盖住书架，书架不动；关闭时滑下去。
             if case .read(let book) = request {
-                audioDestination = book
+                // 开书动画（参考 Yuedu-reader）：书架上的封面翻开、放大成整页；阅读页在动画下面不带动画地呈现，
+                // 不再从底部滑上来。书不在书架上可见（继续阅读卡片等）时照旧滑上来。
+                let paper = ReaderOpeningPlaceholder.paper()
+                if ReaderBookOpener.open(bookURL: book.bookUrl, coverAddress: book.displayCoverUrl,
+                                         paperColor: paper.color, paperImage: paper.image) {
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) { audioDestination = book }
+                } else {
+                    audioDestination = book
+                }
                 return
             }
             shelfDestination = request
@@ -1871,7 +1881,6 @@ private struct ReaderOpeningPlaceholder: View {
     @AppStorage("themeMode") private var themeMode = "0"
     @Environment(\.dismiss) private var dismiss
     @State private var showsSpinner = false
-    @State private var showsCover = false
     @State private var backgroundImage: UIImage?
     var book: Book? = nil
 
@@ -1890,38 +1899,31 @@ private struct ReaderOpeningPlaceholder: View {
         _backgroundImage = State(initialValue: url.flatMap { ReaderBackgroundStore.load(from: $0) })
     }
 
+    /// 开书动画里书页的纸色和背景图：和这一页（以及之后的阅读页）一致，动画结束淡出时不会换色。
+    @MainActor static func paper() -> (color: UIColor, image: UIImage?) {
+        let defaults = UserDefaults.standard
+        let themeMode = defaults.string(forKey: "themeMode") ?? "0"
+        let theme = defaults.string(forKey: "readerTheme") ?? "wechat"
+        let style: ReaderStylePreset = themeMode == "3" ? .eInk
+            : (ReaderStylePreset.boundToAppTheme(themeMode: themeMode) ?? ReaderStylePreset.resolve(theme))
+        let url = themeMode == "3" ? nil : ReaderCustomThemeImage.activeImageURL(for: ReaderStylePreset.resolve(theme))
+        return (style.background, url.flatMap { ReaderBackgroundStore.load(from: $0) })
+    }
+
     var body: some View {
         ZStack {
             Color(uiColor: style.background)
             if let backgroundImage {
                 Image(uiImage: backgroundImage).resizable().scaledToFill()
             }
-            if let book {
-                // 打开书籍的过渡（参考应用）：封面从略小淡入放大到中间，下面是书名和「正在打开」，
-                // 阅读页准备好后整页淡入替换，不再是空白 → 加载圈 → 正文的跳动。
-                VStack(spacing: 18) {
-                    BookCoverArtwork(title: book.name, author: book.author, remoteURL: book.displayCoverUrl,
-                                     width: 132, height: 184, cornerRadius: 10)
-                        .shadow(color: .black.opacity(0.22), radius: 18, y: 10)
-                    VStack(spacing: 6) {
-                        Text(book.name)
-                            .font(.headline)
-                            .lineLimit(1)
-                        HStack(spacing: 6) {
-                            if showsSpinner { ProgressView().controlSize(.small).tint(Color(uiColor: style.foreground)) }
-                            Text("正在打开…").font(.footnote)
-                        }
-                        .opacity(0.65)
-                    }
-                    .foregroundStyle(Color(uiColor: style.foreground))
-                    .padding(.horizontal, 40)
+            // 开书动画已经把封面翻开成这一页的纸；这里只是同色的纸，读得慢时中间浮出一个小加载圈（参考应用的「加载中」），
+            // 不再在中间弹出封面和「正在打开」（那会在动画之后又跳一下）。
+            if showsSpinner {
+                VStack(spacing: 8) {
+                    ProgressView().tint(Color(uiColor: style.foreground))
+                    Text("加载中").font(.caption).foregroundStyle(Color(uiColor: style.foreground).opacity(0.55))
                 }
-                .scaleEffect(showsCover ? 1 : 0.9)
-                .opacity(showsCover ? 1 : 0)
-            } else if showsSpinner {
-                ProgressView()
-                    .tint(Color(uiColor: style.foreground))
-                    .transition(.opacity)
+                .transition(.opacity)
             }
         }
         .clipped()
@@ -1947,9 +1949,7 @@ private struct ReaderOpeningPlaceholder: View {
         .task {
             LegadoCrashLog.mark("过渡页出现")
             // 读得快时只有阅读背景、直接淡入正文；超过约半秒才浮出封面和「正在打开」，避免一闪而过的跳动。
-            try? await Task.sleep(nanoseconds: 450_000_000)
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) { showsCover = true }
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            try? await Task.sleep(nanoseconds: 700_000_000)
             withAnimation(.easeIn(duration: 0.2)) { showsSpinner = true }
         }
     }

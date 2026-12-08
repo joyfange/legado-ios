@@ -150,6 +150,26 @@ final class EPUBPageView: UIView {
         }
     }
 
+    /// 深色主题：主题文字是浅色的。
+    private var isDarkAppearance: Bool {
+        var white: CGFloat = 0
+        var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
+        if appearance.text.getRed(&red, green: &green, blue: &blue, alpha: &alpha) {
+            return 0.299 * red + 0.587 * green + 0.114 * blue > 0.5
+        }
+        appearance.text.getWhite(&white, alpha: &alpha)
+        return white > 0.5
+    }
+
+    /// 深色主题下不画书里的浅色底色（浅底 + 浅字看不清）；深色底色（章节序号的色块等）照画。
+    private func usableBackground(_ color: CGColor) -> CGColor? {
+        guard isDarkAppearance,
+              let rgb = color.converted(to: CGColorSpaceCreateDeviceRGB(), intent: .defaultIntent, options: nil)?.components,
+              rgb.count >= 3 else { return color }
+        let luminance = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+        return luminance > 0.55 ? nil : color
+    }
+
     /// 书里给有文字的页面设的背景图（body { background: url(...) no-repeat bottom right; background-size: auto 55% }）：
     /// 这一章每页都在文字下面画（参考 Yuedu-reader 原版排版把 body 背景铺在整页上的效果，自行实现）。
     private func drawChapterBackgroundImage(_ context: CGContext) {
@@ -163,6 +183,8 @@ final class EPUBPageView: UIView {
         context.saveGState()
         context.clip(to: bounds)
         context.interpolationQuality = .high
+        // 深色主题（浅色字）：书里的背景图是给浅色纸配的，压淡画，文字才看得清。
+        if isDarkAppearance { context.setAlpha(0.25) }
         if background.repeats {
             var y = target.minY
             while y > bounds.minY { y -= target.height }
@@ -224,8 +246,9 @@ final class EPUBPageView: UIView {
             }
             let startsHere = box.range.location == NSNotFound || box.range.location >= page.range.location
             let endsHere = box.range.location == NSNotFound || NSMaxRange(box.range) <= NSMaxRange(page.range)
-            let top = startsHere ? contentTop - box.paddingTop - (box.top?.width ?? 0) : min(contentTop, 0)
-            let bottom = endsHere ? contentBottom + box.paddingBottom + (box.bottom?.width ?? 0) : max(contentBottom, height)
+            // 边框、内边距不超出正文区（落在页底的框不压到页脚 / 滚动模式的下一页上）。
+            let top = startsHere ? max(contentTop - box.paddingTop - (box.top?.width ?? 0), 0) : min(contentTop, 0)
+            let bottom = endsHere ? min(contentBottom + box.paddingBottom + (box.bottom?.width ?? 0), height) : max(contentBottom, height)
             placed.append(Placed(box: box, top: top, bottom: bottom, startsHere: startsHere, endsHere: endsHere))
         }
         for item in placed.sorted(by: { $0.box.depth < $1.box.depth }) {
@@ -240,7 +263,7 @@ final class EPUBPageView: UIView {
                               height: max(bottom - max(top, -geometry.contentRect.minY), 0))
             guard rect.width > 0.5, rect.height > 0.5 else { continue }
             let radius = min(box.cornerRadius, rect.height / 2, rect.width / 2)
-            if let background = box.background {
+            if let background = box.background.flatMap(usableBackground) {
                 context.setFillColor(background)
                 if radius > 0.5 {
                     context.addPath(UIBezierPath(roundedRect: rect, cornerRadius: radius).cgPath)
@@ -486,17 +509,22 @@ final class EPUBPageView: UIView {
                 let stringRange = CTRunGetStringRange(run)
                 let runX0 = CTLineGetOffsetForStringIndex(item.line, stringRange.location, nil)
                 let runX1 = CTLineGetOffsetForStringIndex(item.line, stringRange.location + stringRange.length, nil)
-                if let background = attributes[EPUBAttribute.background.rawValue] {
+                if let raw = attributes[EPUBAttribute.background.rawValue], let background = usableBackground(raw as! CGColor) {
                     // 书里给行内文字的底色（CSS background-color），带内边距、圆角的画成色块（章节序号「第一章」）。
-                    context.setFillColor(background as! CGColor)
+                    context.setFillColor(background)
                     var rect = CGRect(x: item.x + runX0, y: baselineY - item.descent, width: max(runX1 - runX0, 0), height: item.ascent + item.descent)
                     if let inline = attributes[EPUBAttribute.inlineBox.rawValue] as? EPUBInlineBox {
                         // 字形实际高度（不含行距留白）上下各加内边距。
                         let font = attributes[kCTFontAttributeName as String].map { $0 as! CTFont }
                         let glyphAscent = font.map { CTFontGetAscent($0) } ?? item.ascent
                         let glyphDescent = font.map { CTFontGetDescent($0) } ?? item.descent
-                        rect = CGRect(x: item.x + runX0 - inline.paddingX, y: baselineY - glyphDescent - inline.paddingY,
-                                      width: max(runX1 - runX0, 0) + inline.paddingX * 2,
+                        // 左右内边距只加在这段文字的两头（字体回退拆成几段、折行时中间不加，不会出现接缝）。
+                        var effective = NSRange()
+                        _ = layout?.content.attributedString.attribute(EPUBAttribute.inlineBox, at: stringRange.location, effectiveRange: &effective)
+                        let padL = stringRange.location <= effective.location ? inline.paddingX : 0
+                        let padR = stringRange.location + stringRange.length >= NSMaxRange(effective) ? inline.paddingX : 0
+                        rect = CGRect(x: item.x + runX0 - padL, y: baselineY - glyphDescent - inline.paddingY,
+                                      width: max(runX1 - runX0, 0) + padL + padR,
                                       height: glyphAscent + glyphDescent + inline.paddingY * 2)
                         let radius = min(inline.cornerRadius, rect.height / 2, rect.width / 2)
                         if radius > 0.3 {

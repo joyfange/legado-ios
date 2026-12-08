@@ -169,14 +169,388 @@ enum ReaderEdgeSwipePolicy {
 }
 
 extension View {
-    /// 记下这本书封面在屏幕上的位置（书架封面用），供阅读页左边缘右滑合上书时缩回去。
+    /// 记下这本书封面在屏幕上的位置（书架封面用），供打开 / 合上书的动画从这里展开、缩回这里；
+    /// 开合动画进行中这张封面先藏起来（动画里的那本书就是它），落定后再显示，不会出现两本叠在一起。
     func readerCloseTarget(_ bookURL: String) -> some View {
-        background(GeometryReader { proxy in
-            let frame = proxy.frame(in: .global)
-            Color.clear
-                .onAppear { ReaderCloseTargets.record(frame, for: bookURL) }
-                .onChange(of: frame) { ReaderCloseTargets.record($0, for: bookURL) }
-        })
+        modifier(ReaderBookSourceCover(bookURL: bookURL))
+    }
+}
+
+/// 开合书动画进行中要藏起来的书架封面。
+@MainActor final class ReaderBookTransitionState: ObservableObject {
+    static let shared = ReaderBookTransitionState()
+    @Published var hiddenBookURL: String?
+}
+
+private struct ReaderBookSourceCover: ViewModifier {
+    let bookURL: String
+    @ObservedObject private var state = ReaderBookTransitionState.shared
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(state.hiddenBookURL == bookURL && !bookURL.isEmpty ? 0 : 1)
+            .background(GeometryReader { proxy in
+                let frame = proxy.frame(in: .global)
+                Color.clear
+                    .onAppear { ReaderCloseTargets.record(frame, for: bookURL) }
+                    .onChange(of: frame) { ReaderCloseTargets.record($0, for: bookURL) }
+            })
+    }
+}
+
+// MARK: - 开书 / 合书（参考 Yuedu-reader 的 ReaderCardTransition，自行实现）
+
+/// 开合书的数学模型：一个进度 p 决定所有画面（1 = 书完全打开、整屏；0 = 合上、在书架封面的位置）。
+/// 打开是 0 → 1（smoothstep），合上是 1 → 0（ease-out cubic），同一个模型反过来，所以两边一模一样：
+/// · 0.02…1.00 书从书架封面的大小长到整屏（合上时反过来缩回去）；
+/// · 0.14…0.90 封面以左边书脊为轴翻开到约 108°（过了 90° 背面剔除就看不见了），翻的同时封面渐暗；
+/// · 0.84…0.97 封面淡出；书页上的书脊阴影在翻到一半时最深；
+/// · 0.02…0.45 圆角从封面圆角收到 0；0.04…0.72 书后面的底色淡入，盖住书架。
+enum ReaderBookTransitionMath {
+    static let duration: TimeInterval = 0.62
+    static let maxCoverRotation: CGFloat = .pi * 0.60
+    static let maxCoverShade: CGFloat = 0.38
+
+    static func clamp(_ value: CGFloat) -> CGFloat { min(max(value, 0), 1) }
+
+    static func phase(_ p: CGFloat, _ lo: CGFloat, _ hi: CGFloat) -> CGFloat {
+        guard hi > lo else { return p >= hi ? 1 : 0 }
+        return clamp((p - lo) / (hi - lo))
+    }
+
+    static func lerp(_ a: CGFloat, _ b: CGFloat, _ t: CGFloat) -> CGFloat { a + (b - a) * clamp(t) }
+
+    static func lerp(_ a: CGRect, _ b: CGRect, _ t: CGFloat) -> CGRect {
+        CGRect(x: lerp(a.minX, b.minX, t), y: lerp(a.minY, b.minY, t),
+               width: lerp(a.width, b.width, t), height: lerp(a.height, b.height, t))
+    }
+
+    /// 打开：开始和结束都没有速度（一抬、一展开），要能看清楚封面翻开。
+    static func openingProgress(_ t: CGFloat) -> CGFloat {
+        let x = clamp(t)
+        return x * x * (3 - 2 * x)
+    }
+
+    /// 合上：已经合上的比例，起手快、轻轻落回书架。
+    static func closingFraction(_ t: CGFloat) -> CGFloat {
+        let inverse = 1 - clamp(t)
+        return 1 - inverse * inverse * inverse
+    }
+
+    static func frame(_ p: CGFloat, closed: CGRect, open: CGRect) -> CGRect {
+        lerp(closed, open, phase(p, 0.02, 1.0))
+    }
+
+    static func cornerRadius(_ p: CGFloat, closed: CGFloat, open: CGFloat) -> CGFloat {
+        lerp(closed, open, phase(p, 0.02, 0.45))
+    }
+
+    static func unfold(_ p: CGFloat) -> CGFloat { phase(p, 0.14, 0.90) }
+    static func coverAngle(_ p: CGFloat) -> CGFloat { maxCoverRotation * unfold(p) }
+    static func coverOpacity(_ p: CGFloat) -> CGFloat { 1 - phase(p, 0.84, 0.97) }
+
+    static func coverShade(_ p: CGFloat) -> CGFloat {
+        let u = unfold(p)
+        guard u > 0 else { return 0 }
+        return min(maxCoverShade * (1 - cos(maxCoverRotation * u)), maxCoverShade)
+    }
+
+    static func spineShadow(_ p: CGFloat) -> CGFloat {
+        let u = unfold(p)
+        guard u > 0, u < 1 else { return 0 }
+        return 0.35 * sin(.pi * u)
+    }
+
+    static func shadowOpacity(_ p: CGFloat) -> CGFloat {
+        clamp(0.18 + 0.20 * phase(p, 0, 0.25) - 0.38 * phase(p, 0.40, 1))
+    }
+
+    static func backdropAlpha(_ p: CGFloat) -> CGFloat { phase(p, 0.04, 0.72) }
+}
+
+/// 开合书的舞台：书后的底色、书的投影、书页（纸或阅读页截图，按整屏大小缩放）、绕书脊翻的封面。
+@MainActor final class ReaderBookStage {
+    let root: UIView
+    private let backdrop = UIView()
+    private let shadowView = UIView()
+    private let page: UIView
+    private let pageShade = UIView()
+    private let coverContainer = UIView()
+    private let coverView = UIView()
+    private let coverShade = CALayer()
+    private let spineShadow = CAGradientLayer()
+    private let closedFrame: CGRect
+    private let openFrame: CGRect
+    private let closedRadius: CGFloat
+    private let openRadius: CGFloat
+    private let pageSize: CGSize
+    private let backdropMaxAlpha: CGFloat
+
+    /// - page: 书页（打开时是纸色的视图，合上时是阅读页截图），按 `pageSize`（整屏）大小布局后再缩放。
+    /// - cover: 封面图；没有图时用 coverSnapshot（书架上那块的截图）。
+    init(bounds: CGRect, closedFrame: CGRect, closedRadius: CGFloat, openFrame: CGRect, openRadius: CGFloat,
+         page: UIView, pageSize: CGSize, cover: UIImage?, coverSnapshot: UIView?,
+         backdropColor: UIColor, backdropMaxAlpha: CGFloat) {
+        root = UIView(frame: bounds)
+        root.backgroundColor = .clear
+        root.isUserInteractionEnabled = false
+        self.closedFrame = closedFrame
+        self.openFrame = openFrame
+        self.closedRadius = closedRadius
+        self.openRadius = openRadius
+        self.page = page
+        self.pageSize = pageSize
+        self.backdropMaxAlpha = backdropMaxAlpha
+
+        backdrop.frame = root.bounds
+        backdrop.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        backdrop.backgroundColor = backdropColor
+        root.addSubview(backdrop)
+
+        shadowView.backgroundColor = .clear
+        shadowView.layer.shadowColor = UIColor.black.cgColor
+        shadowView.layer.shadowRadius = 18
+        shadowView.layer.shadowOffset = CGSize(width: 0, height: 10)
+        root.addSubview(shadowView)
+
+        page.transform = .identity
+        page.bounds = CGRect(origin: .zero, size: pageSize)
+        page.layer.cornerCurve = .continuous
+        page.layer.masksToBounds = true
+        root.addSubview(page)
+        // 封面翻开时书页上的书脊阴影（左边一道由深到浅）。
+        spineShadow.colors = [UIColor.black.withAlphaComponent(0.55).cgColor, UIColor.black.withAlphaComponent(0).cgColor]
+        spineShadow.startPoint = CGPoint(x: 0, y: 0.5)
+        spineShadow.endPoint = CGPoint(x: 1, y: 0.5)
+        spineShadow.opacity = 0
+        pageShade.isUserInteractionEnabled = false
+        pageShade.layer.addSublayer(spineShadow)
+        root.addSubview(pageShade)
+
+        // 封面不裁在书的范围里：翻开时像真的封面一样转到书外面。
+        coverContainer.backgroundColor = .clear
+        root.addSubview(coverContainer)
+        coverView.layer.anchorPoint = CGPoint(x: 0, y: 0.5)
+        coverView.layer.isDoubleSided = false
+        coverView.layer.cornerCurve = .continuous
+        coverView.clipsToBounds = true
+        if let cover {
+            let imageView = UIImageView(image: cover)
+            imageView.contentMode = .scaleAspectFill
+            imageView.frame = coverView.bounds
+            imageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            coverView.addSubview(imageView)
+        } else if let coverSnapshot {
+            coverSnapshot.frame = coverView.bounds
+            coverSnapshot.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            coverView.addSubview(coverSnapshot)
+        } else {
+            coverView.backgroundColor = UIColor(red: 0.14, green: 0.15, blue: 0.16, alpha: 1)
+        }
+        coverShade.backgroundColor = UIColor.black.cgColor
+        coverShade.opacity = 0
+        coverShade.isDoubleSided = false
+        coverView.layer.addSublayer(coverShade)
+        coverContainer.addSubview(coverView)
+    }
+
+    /// 某个进度下每一层的值（layer、keyPath、值）：摆放和关键帧动画共用这一份，两边画面完全一致。
+    private func values(_ progress: CGFloat) -> [(CALayer, String, Any)] {
+        let p = ReaderBookTransitionMath.clamp(progress)
+        let frame = ReaderBookTransitionMath.frame(p, closed: closedFrame, open: openFrame)
+        let radius = ReaderBookTransitionMath.cornerRadius(p, closed: closedRadius, open: openRadius)
+        let size = CGRect(origin: .zero, size: frame.size)
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        // 书页只改变换，不改大小：里面的排版不会在动画中重新布局。
+        let scaleX = max(frame.width / max(pageSize.width, 1), 0.001)
+        let scaleY = max(frame.height / max(pageSize.height, 1), 0.001)
+        var cover = CATransform3DIdentity
+        cover.m34 = -1 / 900
+        cover = CATransform3DRotate(cover, -ReaderBookTransitionMath.coverAngle(p), 0, 1, 0)
+        let spineWidth = min(pageSize.width * 0.18, frame.width)
+        return [
+            (backdrop.layer, "opacity", NSNumber(value: Float(backdropMaxAlpha * ReaderBookTransitionMath.backdropAlpha(p)))),
+            (shadowView.layer, "bounds", NSValue(cgRect: size)),
+            (shadowView.layer, "position", NSValue(cgPoint: center)),
+            (shadowView.layer, "shadowOpacity", NSNumber(value: Float(ReaderBookTransitionMath.shadowOpacity(p)))),
+            (shadowView.layer, "shadowPath", UIBezierPath(roundedRect: size, cornerRadius: radius).cgPath),
+            (shadowView.layer, "shadowOffset", NSValue(cgSize: CGSize(width: -10 * ReaderBookTransitionMath.phase(p, 0.04, 0.55), height: 10))),
+            (page.layer, "position", NSValue(cgPoint: center)),
+            (page.layer, "transform", NSValue(caTransform3D: CATransform3DMakeScale(scaleX, scaleY, 1))),
+            (page.layer, "cornerRadius", NSNumber(value: Double(radius / scaleX))),
+            (pageShade.layer, "bounds", NSValue(cgRect: size)),
+            (pageShade.layer, "position", NSValue(cgPoint: center)),
+            (spineShadow, "bounds", NSValue(cgRect: CGRect(x: 0, y: 0, width: spineWidth, height: frame.height))),
+            (spineShadow, "position", NSValue(cgPoint: CGPoint(x: spineWidth / 2, y: frame.height / 2))),
+            (spineShadow, "opacity", NSNumber(value: Float(ReaderBookTransitionMath.spineShadow(p)))),
+            (coverContainer.layer, "bounds", NSValue(cgRect: size)),
+            (coverContainer.layer, "position", NSValue(cgPoint: center)),
+            (coverView.layer, "bounds", NSValue(cgRect: size)),
+            (coverView.layer, "position", NSValue(cgPoint: CGPoint(x: 0, y: frame.height / 2))),
+            (coverView.layer, "transform", NSValue(caTransform3D: cover)),
+            (coverView.layer, "opacity", NSNumber(value: Float(ReaderBookTransitionMath.coverOpacity(p)))),
+            (coverView.layer, "cornerRadius", NSNumber(value: Double(radius))),
+            (coverShade, "bounds", NSValue(cgRect: size)),
+            (coverShade, "position", NSValue(cgPoint: center.applying(CGAffineTransform(translationX: -frame.minX, y: -frame.minY)))),
+            (coverShade, "opacity", NSNumber(value: Float(ReaderBookTransitionMath.coverShade(p)))),
+        ]
+    }
+
+    /// 按进度摆好每一层（不带隐式动画）。
+    func apply(_ progress: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (layer, keyPath, value) in values(progress) { layer.setValue(value, forKeyPath: keyPath) }
+        CATransaction.commit()
+    }
+
+    /// 从 from 播到 to（打开 0 → 1 用 smoothstep，合上 1 → 0 用 ease-out cubic）。
+    /// 整段先按模型采样成关键帧交给 Core Animation 在渲染进程里播：同时呈现阅读页、排版第一页时主线程再忙也不掉帧。
+    func play(from: CGFloat, to: CGFloat, duration: TimeInterval = ReaderBookTransitionMath.duration,
+              completion: @escaping () -> Void) {
+        let opening = to > from
+        let samples = 60
+        let frames = (0...samples).map { index -> [(CALayer, String, Any)] in
+            let t = CGFloat(index) / CGFloat(samples)
+            let eased = opening ? ReaderBookTransitionMath.openingProgress(t) : ReaderBookTransitionMath.closingFraction(t)
+            return values(ReaderBookTransitionMath.lerp(from, to, eased))
+        }
+        let keyTimes = (0...samples).map { NSNumber(value: Double($0) / Double(samples)) }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        CATransaction.setCompletionBlock(completion)
+        // 模型层先落到终点：动画移除的那一刻画面就是终点，不会跳回起点。
+        for (layer, keyPath, value) in frames[samples] { layer.setValue(value, forKeyPath: keyPath) }
+        for column in frames[0].indices {
+            let (layer, keyPath, _) = frames[0][column]
+            let animation = CAKeyframeAnimation(keyPath: keyPath)
+            animation.values = frames.map { $0[column].2 }
+            animation.keyTimes = keyTimes
+            animation.duration = max(duration, 0.01)
+            animation.calculationMode = .linear
+            animation.isRemovedOnCompletion = true
+            layer.add(animation, forKey: "readerBook.\(keyPath)")
+        }
+        CATransaction.commit()
+    }
+
+    func cancel() {
+        root.layer.removeAllAnimations()
+        for layer in [backdrop.layer, shadowView.layer, page.layer, pageShade.layer, spineShadow,
+                      coverContainer.layer, coverView.layer, coverShade] {
+            layer.removeAllAnimations()
+        }
+    }
+}
+
+/// 开合书动画用到的封面图：和书架封面同一张（内存 / 磁盘缓存里取，不发网络请求）。
+@MainActor enum ReaderBookCoverImage {
+    static func image(for address: String?) -> UIImage? {
+        guard let address = address?.trimmingCharacters(in: .whitespacesAndNewlines), !address.isEmpty else { return nil }
+        if address.hasPrefix("data:image/") { return CoverImageCache.shared.inlineImage(for: address) }
+        if let url = URL(string: address), url.isFileURL { return UIImage(contentsOfFile: url.path) }
+        if address.hasPrefix("/") { return UIImage(contentsOfFile: address) }
+        guard let request = CoverRequest(address: address) else { return nil }
+        return CoverImageCache.shared.cachedImage(for: request.url)
+    }
+
+    static func cornerRadius(for frame: CGRect) -> CGFloat {
+        BookshelfCover.cornerRadius(width: frame.width)
+    }
+
+    /// 书架上那块封面的截图（没有封面图时用）。
+    static func snapshot(of frame: CGRect, in window: UIWindow) -> UIView? {
+        window.resizableSnapshotView(from: frame, afterScreenUpdates: false, withCapInsets: .zero)
+    }
+}
+
+/// 打开书：书架封面以左边书脊为轴翻开、同时放大到整屏，露出书页（阅读页的纸色 / 背景图），然后淡出露出阅读页。
+/// 动画画在单独一层窗口上，盖住下面不带动画呈现的阅读页（不再是阅读页从底部滑上来、封面再弹一下、正文再换一下）。
+@MainActor enum ReaderBookOpener {
+    private static var window: UIWindow?
+    private static var stage: ReaderBookStage?
+
+    /// 能播就播并返回 true（调用方随后不带动画地呈现阅读页）；书不在书架上可见时返回 false。
+    @discardableResult
+    static func open(bookURL: String, coverAddress: String?, paperColor: UIColor, paperImage: UIImage?) -> Bool {
+        guard !UIAccessibility.isReduceMotionEnabled,
+              let keyWindow = keyWindow(),
+              let scene = keyWindow.windowScene,
+              let closed = ReaderCloseTargets.frame(for: bookURL, in: keyWindow.bounds),
+              closed.width > 4, closed.height > 4 else { return false }
+        finish()
+        let bounds = keyWindow.bounds
+        let cover = ReaderBookCoverImage.image(for: coverAddress)
+        let snapshot = cover == nil ? ReaderBookCoverImage.snapshot(of: closed, in: keyWindow) : nil
+
+        let paper = UIView(frame: CGRect(origin: .zero, size: bounds.size))
+        paper.backgroundColor = paperColor
+        if let paperImage {
+            let imageView = UIImageView(image: paperImage)
+            imageView.contentMode = .scaleAspectFill
+            imageView.clipsToBounds = true
+            imageView.frame = paper.bounds
+            paper.addSubview(imageView)
+        }
+
+        let overlay = UIWindow(windowScene: scene)
+        overlay.frame = bounds
+        overlay.windowLevel = .normal + 1
+        overlay.backgroundColor = .clear
+        let root = ReaderBookOverlayController()
+        root.statusBarStyleSource = keyWindow.rootViewController
+        overlay.rootViewController = root
+        let stage = ReaderBookStage(bounds: bounds, closedFrame: closed,
+                                    closedRadius: ReaderBookCoverImage.cornerRadius(for: closed),
+                                    openFrame: bounds, openRadius: 0,
+                                    page: paper, pageSize: bounds.size, cover: cover, coverSnapshot: snapshot,
+                                    backdropColor: paperColor, backdropMaxAlpha: 1)
+        root.view.addSubview(stage.root)
+        overlay.isHidden = false
+        window = overlay
+        self.stage = stage
+        ReaderBookTransitionState.shared.hiddenBookURL = bookURL
+        stage.play(from: 0, to: 1) {
+            ReaderBookTransitionState.shared.hiddenBookURL = nil
+            // 书页已经铺满整屏、和阅读页同一种纸色：淡出这一层，露出下面的阅读页。
+            UIView.animate(withDuration: 0.18, delay: 0.02, options: [.curveEaseOut]) {
+                overlay.alpha = 0
+            } completion: { _ in
+                if window === overlay { finish() }
+            }
+        }
+        return true
+    }
+
+    static func finish() {
+        stage?.cancel()
+        stage = nil
+        window?.isHidden = true
+        window?.rootViewController = nil
+        window = nil
+    }
+
+    static func keyWindow() -> UIWindow? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let active = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        return active?.windows.first { $0.isKeyWindow } ?? active?.windows.first
+    }
+}
+
+/// 动画层的根控制器：状态栏跟着下面的界面走，不让动画期间状态栏变色。
+private final class ReaderBookOverlayController: UIViewController {
+    weak var statusBarStyleSource: UIViewController?
+
+    override func loadView() {
+        view = UIView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = true
+    }
+
+    override var preferredStatusBarStyle: UIStatusBarStyle {
+        var top = statusBarStyleSource
+        while let presented = top?.presentedViewController { top = presented }
+        return top?.preferredStatusBarStyle ?? .default
     }
 }
 
@@ -217,6 +591,7 @@ final class ReaderEdgeDismissPanGestureRecognizer: UIScreenEdgePanGestureRecogni
 struct ReaderEdgeSwipeDismiss: UIViewControllerRepresentable {
     var isEnabled: Bool
     var bookURL: String
+    var coverAddress: String? = nil
     /// 能不能直接合上；返回 false 时阅读页自己处理（例如先问要不要加入书架），这一页弹回。
     var canClose: () -> Bool
     /// 不带动画地关掉阅读页（动画已经由手势做完）。
@@ -227,6 +602,7 @@ struct ReaderEdgeSwipeDismiss: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: Controller, context: Context) {
         controller.isEnabled = isEnabled
         controller.bookURL = bookURL
+        controller.coverAddress = coverAddress
         controller.canClose = canClose
         controller.close = close
         controller.installIfPossible()
@@ -239,6 +615,8 @@ struct ReaderEdgeSwipeDismiss: UIViewControllerRepresentable {
     final class Controller: UIViewController, UIGestureRecognizerDelegate {
         var isEnabled = true
         var bookURL = ""
+        /// 这本书的封面地址（合上书时封面用同一张图）。
+        var coverAddress: String?
         var canClose: (() -> Bool)?
         var close: (() -> Void)?
         private var pan: ReaderEdgeDismissPanGestureRecognizer?
@@ -387,9 +765,8 @@ struct ReaderEdgeSwipeDismiss: UIViewControllerRepresentable {
             return true
         }
 
-        /// 合上（参考 Yuedu-reader 的开合书动画，自行实现）：
-        /// 1. 书架上这本书的封面以左边书脊为轴从侧面翻过来，盖在当前这一页上（封面合上）；
-        /// 2. 合好的书（封面）缩回书架上这本书的位置，和书架上的封面严丝合缝地重合。
+        /// 合上（参考 Yuedu-reader 的开合书动画，和打开书是同一个模型反着播）：
+        /// 这一页一边缩回书架上这本书的封面位置，一边被封面从左边书脊翻过来盖上，最后严丝合缝落在书架封面上。
         /// 书不在书架上（找不到封面位置）时：这一页绕书脊转过去并淡出。最后不带动画地关掉阅读页。
         private func finishClose() {
             guard let host, let hostView = host.view, let window = hostView.window,
@@ -403,86 +780,44 @@ struct ReaderEdgeSwipeDismiss: UIViewControllerRepresentable {
             let startRadius = hostView.layer.cornerRadius * hostView.transform.a
             let dim = self.dim
             let targetFrame = ReaderCloseTargets.frame(for: bookURL, in: bounds)
-            // 书架上的封面：书架已经垫在阅读页下面，直接截下封面那一块。
+            guard let target = targetFrame, !UIAccessibility.isReduceMotionEnabled else {
+                spinAway(pageSnapshot, from: start, radius: startRadius, window: window, bounds: bounds)
+                return
+            }
+            // 封面：优先用和书架同一张封面图（清楚）；缓存里没有时截书架上那一块。
+            let cover = ReaderBookCoverImage.image(for: coverAddress)
             var coverSnapshot: UIView?
-            if let target = targetFrame, let presenterView = host.presentingViewController?.view, presenterView.window != nil {
+            if cover == nil, let presenterView = host.presentingViewController?.view, presenterView.window != nil {
                 presenterView.layoutIfNeeded()
                 let local = presenterView.convert(target, from: nil)
                 coverSnapshot = presenterView.resizableSnapshotView(from: local, afterScreenUpdates: true, withCapInsets: .zero)
             }
-            guard let target = targetFrame, let cover = coverSnapshot else {
-                spinAway(pageSnapshot, from: start, radius: startRadius, window: window, bounds: bounds)
-                return
-            }
-
-            // 整本书：一个容器，里面是这一页（书页）和盖上来的封面。
-            let book = UIView(frame: start)
-            book.layer.cornerCurve = .continuous
-            book.layer.cornerRadius = startRadius
-            book.layer.masksToBounds = false
-            window.addSubview(book)
+            // 阅读页截图当书页：按整屏大小布局，随书一起缩放（截图本身就是这一页现在的样子）。
+            let stage = ReaderBookStage(bounds: bounds, closedFrame: target,
+                                        closedRadius: ReaderBookCoverImage.cornerRadius(for: target),
+                                        openFrame: start, openRadius: startRadius,
+                                        page: pageSnapshot, pageSize: bounds.size, cover: cover, coverSnapshot: coverSnapshot,
+                                        backdropColor: .black, backdropMaxAlpha: 0)
+            window.addSubview(stage.root)
+            stage.apply(1)
             hostView.alpha = 0
-
-            let page = pageSnapshot
-            page.frame = book.bounds
-            page.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            page.layer.cornerCurve = .continuous
-            page.layer.cornerRadius = startRadius
-            page.layer.masksToBounds = true
-            book.addSubview(page)
-            // 封面翻过来时书页慢慢变暗（被封面的影子罩住）。
-            let shade = UIView(frame: book.bounds)
-            shade.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            shade.backgroundColor = .black
-            shade.alpha = 0
-            shade.layer.cornerCurve = .continuous
-            shade.layer.cornerRadius = startRadius
-            shade.layer.masksToBounds = true
-            book.addSubview(shade)
-
-            let coverHolder = UIView(frame: book.bounds)
-            coverHolder.layer.cornerCurve = .continuous
-            coverHolder.layer.cornerRadius = startRadius
-            coverHolder.layer.masksToBounds = true
-            coverHolder.layer.isDoubleSided = false
-            cover.frame = coverHolder.bounds
-            cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            coverHolder.addSubview(cover)
-            book.addSubview(coverHolder)
-            // 封面以左边（书脊）为轴：锚点挪到左边中点，位置不变。
-            coverHolder.layer.anchorPoint = CGPoint(x: 0, y: 0.5)
-            coverHolder.layer.position = CGPoint(x: 0, y: book.bounds.midY)
-            var perspective = CATransform3DIdentity
-            perspective.m34 = -1 / 1100
-            // 起点：封面立在书脊上（侧对着屏幕，看不见），往书页上合。
-            let open = CATransform3DRotate(perspective, -.pi / 2 + 0.02, 0, 1, 0)
-            coverHolder.layer.transform = open
-
-            let foldDuration = 0.34
-            let shrinkDuration = 0.42
-            Task { @MainActor [weak host] in
-                // 1. 封面合上
-                await animate(foldDuration, spring: false) {
-                    coverHolder.layer.transform = CATransform3DIdentity
-                    shade.alpha = 0.35
+            ReaderBookTransitionState.shared.hiddenBookURL = bookURL
+            // 书后面压暗的那层随书合上淡掉，露出书架。
+            if let dim {
+                UIView.animate(withDuration: ReaderBookTransitionMath.duration * 0.7, delay: 0, options: [.curveEaseOut]) {
+                    dim.alpha = 0
                 }
-                // 2. 合好的书缩回书架上的封面
-                let finalRadius: CGFloat = min(target.width, target.height) * 0.04
-                await animate(shrinkDuration, spring: true) {
-                    book.frame = target
-                    book.layer.cornerRadius = finalRadius
-                    page.layer.cornerRadius = finalRadius
-                    shade.layer.cornerRadius = finalRadius
-                    coverHolder.layer.cornerRadius = finalRadius
-                    // 锚点在左边：容器变小后封面的大小、位置跟着书脊走。
-                    coverHolder.bounds = CGRect(origin: .zero, size: target.size)
-                    coverHolder.layer.position = CGPoint(x: 0, y: target.height / 2)
-                    dim?.alpha = 0
+            }
+            stage.play(from: 1, to: 0) { [weak self, weak host] in
+                ReaderBookTransitionState.shared.hiddenBookURL = nil
+                // 等书架上的封面重新显示出来再拿掉动画里的那本书，不闪。
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    stage.root.removeFromSuperview()
                 }
-                book.removeFromSuperview()
-                cleanUp(removePresenter: false)
-                close?()
-                await restoreIfStillOpen(host)
+                guard let self else { return }
+                self.cleanUp(removePresenter: false)
+                self.close?()
+                Task { @MainActor in await self.restoreIfStillOpen(host) }
             }
         }
 

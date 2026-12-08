@@ -263,10 +263,12 @@ public enum EPUBPaginator {
             // 表格里跨行合并的几行：整组放不下本页（而一页放得下）时整组挪到下一页。
             let keepHeight = (string.attribute(EPUBAttribute.tableRow, at: paragraphStart, effectiveRange: nil) as? EPUBTableRow)?.groupHeight ?? 0
             for (index, item) in paragraphLines.enumerated() {
-                let leading = firstPageOfSegment ? min(pendingSpacing, size.height * 0.3) : boxTopRoom(string, at: paragraphStart)
+                let needed = index == 0 && keepHeight <= size.height ? max(item.ascent + item.descent, keepHeight) : item.ascent + item.descent
+                // 页首留白（章首上边距、框的上边框）不能把这一行 / 这组表格行挤出页面。
+                let rawLeading = firstPageOfSegment ? min(pendingSpacing, size.height * 0.3) : boxTopRoom(string, at: paragraphStart)
+                let leading = min(rawLeading, max(size.height - needed, 0))
                 let spacingAbove = index == 0 ? (lines.isEmpty ? leading : pendingSpacing) : metrics.lineSpacing
                 var top = y + spacingAbove
-                let needed = index == 0 && keepHeight <= size.height ? max(item.ascent + item.descent, keepHeight) : item.ascent + item.descent
                 if top + needed > size.height + 0.5, !lines.isEmpty {
                     var carryFrom = item.range.location
                     var carriesMidParagraph = index > 0
@@ -299,7 +301,7 @@ public enum EPUBPaginator {
                         pendingSpacing = 0
                         continue paragraphLoop
                     }
-                    top = index == 0 ? boxTopRoom(string, at: paragraphStart) : 0
+                    top = index == 0 ? min(boxTopRoom(string, at: paragraphStart), max(size.height - needed, 0)) : 0
                 }
                 let baseline = top + item.ascent
                 lines.append(EPUBLaidLine(line: item.line, range: item.range, x: item.x, baseline: baseline,

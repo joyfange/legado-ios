@@ -84,6 +84,14 @@ struct ReaderView: View {
     @State private var readerPosition = 0
     @State private var readerPageRanges: [NSRange] = []
     @State private var speechPageIndex = 0
+    /// 朗读时用户自己翻到别的页（参考 Yuedu-reader）：暂停跟读，不把页面拉回朗读那一页；显示「回到朗读位置」。
+    @State private var speechFollowSuspended = false
+    /// 跟读自己发起的跳转目标（文字排版）：落到这一页不算用户翻页。
+    @State private var speechFollowJumpTarget: Int?
+    /// 原书排版：这个阅读页已经接上正在进行的朗读（高亮、跟读）。
+    @State private var epubSpeechAttached = false
+    /// 刚开始 / 重新开始朗读的一小段时间里，阅读位置的变化是开始朗读自己造成的，不算用户翻页。
+    @State private var speechFollowGraceUntil = Date.distantPast
     @State private var currentPage = 1
     @State private var totalPages = 1
     @State private var readerRenderRevision = 0
@@ -338,6 +346,7 @@ struct ReaderView: View {
             ReaderEdgeSwipeDismiss(
                 isEnabled: !tipEditor.editing && !speechUI.showsPanel && !showsAddToShelfPrompt,
                 bookURL: book.bookUrl,
+                coverAddress: book.displayCoverUrl,
                 canClose: { edgeSwipeCanClose() },
                 close: { closeReaderWithoutAnimation() }
             )
@@ -454,7 +463,10 @@ struct ReaderView: View {
                 speech.onRemoteStop = nil
             }
             // 正在朗读：不停，交给应用级会话在后台接着读（锁屏、全局播放条可以控制、回到书里）。
-            readAloud.readerDisappeared(bookUrl: book.bookUrl)
+            readAloud.readerDisappeared(
+                bookUrl: book.bookUrl,
+                pageEnd: readAloudByPage && !usesOriginalEPUB && readerPageRanges.indices.contains(speechPageIndex)
+                    ? NSMaxRange(readerPageRanges[speechPageIndex]) : nil)
         }
     }
 
@@ -649,17 +661,30 @@ struct ReaderView: View {
             if usesOriginalEPUB, !speech.isActive, !epubSpeech.pendingRestart {
                 epubBridge.reader?.setSpeechHighlight(spine: epubSpeech.spine, range: nil)
             }
+            if !speech.isActive { endSpeechFollow() }
+            // 朗读（重新）开口时把原书排版的高亮、页面对上正在读的段落（重新打开书接着读时也一样）。
+            if usesOriginalEPUB, speech.isSpeaking, isReadingThisBookAloud { followEPUBSpeech(segment: speech.currentSegmentIndex) }
+        }
+        .onChange(of: readerPosition) { position in
+            noteTextSpeechFollowPosition(position)
         }
         .onChange(of: speech.currentSegmentIndex) { index in
+            // 后台在读别的书：不拿那本书的段落来高亮、翻这本书的页。
+            guard isReadingThisBookAloud else { return }
             if usesOriginalEPUB {
                 followEPUBSpeech(segment: index)
                 return
             }
             guard model.paragraphs.indices.contains(index), !readAloudByPage else { return }
-            readerJumpPosition = nil
+            // 用户翻到别的页在看：不拉回来（高亮照样跟着朗读走）。
+            guard !speechFollowSuspended else { return }
             // 第一段只读本页部分时跳到本页页首，不翻回上一页。
             let target = speechUI.firstSegmentParagraph == index && speechUI.firstSegmentStart != nil
                 ? speechUI.firstSegmentStart! : model.paragraphs[index].id
+            // 朗读的这一段已经在屏幕上：不用跳（跳一下会把页面对齐到段首，看起来像被拉了一下）。
+            if pageAnimation != 3, isTextPositionVisible(target) { return }
+            readerJumpPosition = nil
+            speechFollowJumpTarget = target
             DispatchQueue.main.async { readerJumpPosition = target }
         }
         .onChange(of: readAloudByPage) { _ in
@@ -1148,7 +1173,7 @@ struct ReaderView: View {
 
     /// 朗读高亮：正在朗读的段落（按页朗读时不跟读定位，也不高亮）。
     private var speechHighlightRange: NSRange? {
-        guard speechHighlightEnabled, speech.isSpeaking || speech.isPaused, !readAloudByPage else { return nil }
+        guard speechHighlightEnabled, isReadingThisBookAloud, speech.isSpeaking || speech.isPaused, !readAloudByPage else { return nil }
         let index = speech.currentSegmentIndex
         guard model.paragraphs.indices.contains(index) else { return nil }
         let paragraph = model.paragraphs[index]
@@ -1884,6 +1909,12 @@ struct ReaderView: View {
             clickActions: { clickActions },
             onAction: { action in handleTapAction(action) },
             onPage: { page, total, progression in
+                // 重新打开正在（后台）朗读的书：排版好第一页后接上跟读和高亮（暂停中也显示读到哪一段）。
+                if !epubSpeechAttached, isReadingThisBookAloud, let reader = epubBridge.reader {
+                    epubSpeechAttached = true
+                    followEPUBSpeech(segment: speech.currentSegmentIndex)
+                    wireEPUBSpeechFollow(reader)
+                }
                 // 页眉页脚的页码、进度，以及朗读从哪里开始，都跟着原书排版的当前页走。
                 if currentPage != page { currentPage = page }
                 if totalPages != total { totalPages = total }
@@ -2248,6 +2279,7 @@ struct ReaderView: View {
     /// 朗读胶囊 + 朗读面板（盖在正文和菜单上面）：胶囊在朗读时一直在；面板从底部浮起，点外面或往下拖收起。
     @ViewBuilder private var readerSpeechOverlay: some View {
         ZStack(alignment: .bottom) {
+            speechFollowPrompt
             if isReadingThisBookAloud && !speechUI.showsPanel && !audioPlayerInline {
                 ReaderSpeechCapsule(
                     speech: speech,
@@ -2277,6 +2309,7 @@ struct ReaderView: View {
         }
         .animation(.spring(response: 0.38, dampingFraction: 0.86), value: speechUI.showsPanel)
         .animation(.easeOut(duration: 0.2), value: isReadingThisBookAloud)
+        .animation(.easeOut(duration: 0.2), value: speechFollowSuspended)
     }
 
     private func closeSpeechPanel() {
@@ -2992,15 +3025,12 @@ struct ReaderView: View {
             showsContentSearch = true
         case 13:
             isAutoReading = false
-            if usesOriginalEPUB {
-                if speech.isActive { speech.togglePause() } else { toggleSpeech() }
-                return
-            }
-            configureSpeech()
-            if let engine = selectedHTTPEngine {
-                speech.pauseOrResumeHTTP(engine: engine, text: model.content, continuesAcrossChapters: true)
+            // 点击区域「朗读」：这本书正在读就暂停 / 继续；没在读（或后台在读别的书）就从本页开始读这本书。
+            if isReadingThisBookAloud {
+                speech.togglePause()
             } else {
-                speech.pauseOrResume(text: model.content, continuesAcrossChapters: true)
+                stopOtherBookSpeech()
+                toggleSpeech()
             }
         default: break
         }
@@ -3432,11 +3462,18 @@ struct ReaderView: View {
         if isReadingThisBookAloud {
             openSpeechPanel()
         } else {
-            // 别的书正在后台朗读：先停掉它，再从这本书的本页开始读。
-            if speech.isActive { toggleSpeech() }
+            // 别的书正在后台朗读：先停掉它（先停再登记这本书，那本书最后的进度才存得上），再从这本书的本页开始读。
+            stopOtherBookSpeech()
             toggleSpeech()
             showsReaderMenu = false
         }
+    }
+
+    private func stopOtherBookSpeech() {
+        guard speech.isActive else { return }
+        speechStartGeneration &+= 1
+        speech.stop()
+        readAloud.cancelSleepTimer()
     }
 
     /// 朗读面板：轻点朗读胶囊的封面，或朗读时再点「朗读」。
@@ -3648,15 +3685,19 @@ struct ReaderView: View {
             continueSpeechToNextChapter()
             return
         }
-        readerPosition = NSMaxRange(readerPageRanges[speechPageIndex])
         guard readerPageRanges.indices.contains(speechPageIndex + 1) else {
+            if !speechFollowSuspended { readerPosition = NSMaxRange(readerPageRanges[speechPageIndex]) }
             continueSpeechToNextChapter()
             return
         }
         speechPageIndex += 1
         let nextPosition = readerPageRanges[speechPageIndex].location
-        readerPosition = nextPosition
-        readerJumpPosition = nextPosition
+        if !speechFollowSuspended {
+            // 按页朗读读完一页翻到下一页；用户翻到别处在看时不翻（接着读下一页的声音）。
+            speechFollowJumpTarget = nextPosition
+            readerPosition = nextPosition
+            readerJumpPosition = nextPosition
+        }
         speakPage(at: speechPageIndex)
     }
 
@@ -3720,8 +3761,14 @@ struct ReaderView: View {
 
     // MARK: 原书排版朗读
 
-    private func startEPUBSpeech(from position: EPUBReadingPosition?) {
+    private func startEPUBSpeech(from position: EPUBReadingPosition?, keepsFollowState: Bool = false) {
         guard let reader = epubBridge.reader else { return }
+        // 重新开始朗读（不是读完接着读下一章）：从这里起重新跟读。
+        if !keepsFollowState {
+            reader.endSpeechFollow()
+            if speechFollowSuspended { speechFollowSuspended = false }
+        }
+        wireEPUBSpeechFollow(reader)
         var start = position ?? reader.currentPageStart
         var paragraphs = reader.speechParagraphs(from: start)
         // 当前文件没有可读的文字（封面、插图页）：从下一个有文字的文件开始。
@@ -3747,15 +3794,138 @@ struct ReaderView: View {
         followEPUBSpeech(segment: speech.currentSegmentIndex)
     }
 
-    /// 开始读某一段：翻到这一段所在的页，并高亮这一段。
+    /// 开始读某一段：翻到这一段所在的页，并高亮这一段（用户翻到别处在看时只高亮、不翻页）。
     private func followEPUBSpeech(segment index: Int) {
-        guard speech.isActive, epubSpeech.paragraphs.indices.contains(index), let reader = epubBridge.reader else { return }
+        guard isReadingThisBookAloud, epubSpeech.paragraphs.indices.contains(index), let reader = epubBridge.reader else { return }
+        wireEPUBSpeechFollow(reader)
         let paragraph = epubSpeech.paragraphs[index]
         epubSpeech.currentIndex = index
         // 朗读中切换了浅色 / 深色主题：下一段按当前主题的高亮色画。
         if let color = speechHighlightColor, !reader.speechHighlightColor.isEqual(color) { reader.speechHighlightColor = color }
         reader.setSpeechHighlight(spine: epubSpeech.spine, range: speechHighlightEnabled ? paragraph.range : nil)
         reader.follow(spine: epubSpeech.spine, offset: paragraph.range.location)
+    }
+
+    // MARK: 朗读跟读（用户翻页时暂停跟读，参考 Yuedu-reader）
+
+    private func wireEPUBSpeechFollow(_ reader: EPUBNativeReaderController) {
+        guard reader.onSpeechFollowSuspended == nil else { return }
+        reader.onSpeechFollowSuspended = { suspended in
+            DispatchQueue.main.async {
+                withAnimation(.easeOut(duration: 0.2)) { speechFollowSuspended = suspended }
+            }
+        }
+    }
+
+    private func endSpeechFollow() {
+        speechFollowJumpTarget = nil
+        epubBridge.reader?.endSpeechFollow()
+        if speechFollowSuspended {
+            withAnimation(.easeOut(duration: 0.2)) { speechFollowSuspended = false }
+        }
+    }
+
+    /// 正在朗读的文字位置（文字排版）。
+    private var textSpeechPosition: Int? {
+        let index = speech.currentSegmentIndex
+        guard model.paragraphs.indices.contains(index) else { return nil }
+        if speechUI.firstSegmentParagraph == index, let start = speechUI.firstSegmentStart { return start }
+        return model.paragraphs[index].id
+    }
+
+    /// 这个位置是不是在当前屏幕上（翻页：同一页；滚动：屏幕顶部往下一屏左右）。
+    private func isTextPositionVisible(_ target: Int, from position: Int? = nil) -> Bool {
+        let top = position ?? readerPosition
+        if pageAnimation == 3 || readerPageRanges.isEmpty {
+            return target >= top - 40 && target <= top + 900
+        }
+        guard let page = readerPageRanges.first(where: { top >= $0.location && top < NSMaxRange($0) }) else { return false }
+        return target >= page.location && target < NSMaxRange(page)
+    }
+
+    /// 文字排版翻页 / 滚动后：不是跟读跳的、又离开了朗读那一页，就暂停跟读；翻回来就恢复。
+    private func noteTextSpeechFollowPosition(_ position: Int) {
+        guard !usesOriginalEPUB, isReadingThisBookAloud, !speech.isWaitingForChapter,
+              Date() >= speechFollowGraceUntil else { return }
+        if let jump = speechFollowJumpTarget {
+            speechFollowJumpTarget = nil
+            if isTextPositionVisible(jump, from: position) { return }
+        }
+        let target: Int?
+        if readAloudByPage {
+            target = readerPageRanges.indices.contains(speechPageIndex) ? readerPageRanges[speechPageIndex].location : nil
+        } else {
+            target = textSpeechPosition
+        }
+        guard let target else { return }
+        let away = !isTextPositionVisible(target, from: position)
+        if away != speechFollowSuspended {
+            withAnimation(.easeOut(duration: 0.2)) { speechFollowSuspended = away }
+        }
+    }
+
+    /// 「回到朗读位置」：恢复跟读并翻回正在读的地方。
+    private func resumeSpeechFollow() {
+        withAnimation(.easeOut(duration: 0.2)) { speechFollowSuspended = false }
+        if usesOriginalEPUB {
+            epubBridge.reader?.resumeSpeechFollow()
+            return
+        }
+        let target: Int?
+        if readAloudByPage {
+            target = readerPageRanges.indices.contains(speechPageIndex) ? readerPageRanges[speechPageIndex].location : nil
+        } else {
+            target = textSpeechPosition
+        }
+        guard let target else { return }
+        speechFollowJumpTarget = target
+        readerJumpPosition = nil
+        DispatchQueue.main.async { readerJumpPosition = target }
+    }
+
+    /// 「从本页开始读」：从当前这一页的第一个字重新开始朗读。
+    private func restartSpeechFromVisiblePage() {
+        withAnimation(.easeOut(duration: 0.2)) { speechFollowSuspended = false }
+        if usesOriginalEPUB, let reader = epubBridge.reader {
+            reader.endSpeechFollow()
+            speechStartGeneration &+= 1
+            epubSpeech.pendingRestart = true
+            speech.stop()
+            epubSpeech.pendingRestart = false
+            configureSpeech()
+            startEPUBSpeech(from: reader.currentPageStart)
+            return
+        }
+        restartSpeech(at: speechStartPosition)
+    }
+
+    /// 翻离朗读位置时浮在底部的小胶囊：回到朗读位置 / 从本页开始读。
+    @ViewBuilder private var speechFollowPrompt: some View {
+        if speechFollowSuspended, isReadingThisBookAloud, !speechUI.showsPanel {
+            HStack(spacing: 8) {
+                Button { resumeSpeechFollow() } label: {
+                    Label("回到朗读位置", systemImage: "arrow.uturn.backward")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("reader.speechFollow.back")
+                Divider().frame(height: 18).overlay(Color.white.opacity(0.18))
+                Button { restartSpeechFromVisiblePage() } label: {
+                    Label("从本页开始读", systemImage: "headphones")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("reader.speechFollow.here")
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(Color.black.opacity(0.55), in: Capsule())
+            .padding(.bottom, showsReaderMenu ? 150 : 44)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
     }
 
     /// 系统语音逐词回调：长段落读到下一页时翻页。
@@ -3788,8 +3958,9 @@ struct ReaderView: View {
             return
         }
         let position = EPUBReadingPosition(spine: next, offset: 0)
-        reader.jump(to: position)
-        startEPUBSpeech(from: position)
+        // 用户翻到别处在看：读下一章但不把页面拉过去。
+        if !speechFollowSuspended { reader.jump(to: position) }
+        startEPUBSpeech(from: position, keepsFollowState: true)
     }
 
     private func scheduleSpeechTimer(minutes: Int? = nil) {
@@ -3816,6 +3987,15 @@ struct ReaderView: View {
             return true
         }
         if readAloudByPage {
+            if let position = readAloud.takePageResumePosition() {
+                // 关掉又打开了阅读页：接着读刚才那一页之后的部分（重新算出是第几页）。
+                if position >= model.content.utf16.count {
+                    continueSpeechToNextChapter()
+                } else {
+                    startConfiguredSpeech(from: position)
+                }
+                return true
+            }
             continueSpeechToNextPage()
             return true
         }
@@ -3823,6 +4003,9 @@ struct ReaderView: View {
     }
 
     private func configureSpeech() {
+        speechFollowGraceUntil = Date().addingTimeInterval(0.8)
+        speechFollowJumpTarget = nil
+        if speechFollowSuspended { speechFollowSuspended = false }
         // 登记到应用级会话：读完一章由它接着读（关掉阅读页后也是），锁屏封面也由它加载。
         readAloud.begin(book: book, source: model.source, model: usesOriginalEPUB ? nil : model,
                         bridge: usesOriginalEPUB ? epubBridge : nil, epubMode: usesOriginalEPUB, library: library,

@@ -523,6 +523,7 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
         guard let layout = layouts[current.spine] else { return }
         let chapter = bookChapter(spine: current.spine, offset: anchor.offset, layout: layout)
         onLocation(stamped(anchor), chapter, current.page + 1, layout.pages.count, layout.fraction(ofPage: current.page))
+        noteSpeechFollowPageChange()
     }
 
     /// 存进书架 / 书签的位置：带上原文偏移（换了替换规则后仍能回到同一个字）。
@@ -1048,20 +1049,80 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     }
 
     /// 跟读：朗读位置不在当前页时翻过去（相邻页带翻页动画，远处直接跳）。
+    /// 用户自己翻到别的页（参考 Yuedu-reader）：暂停跟读，翻页不再被拉回朗读那一页，直到点「回到朗读位置」、
+    /// 自己翻回朗读那一页，或朗读停止。
     func follow(spine: Int, offset: Int) {
         guard let layout = layout(for: spine) else { return }
+        speechFollowPosition = EPUBReadingPosition(spine: spine, offset: offset)
+        guard !speechFollowSuspended else { return }
         let target = PageRef(spine: spine, page: layout.pageIndex(forOffset: offset))
-        guard target != current else { return }
+        guard !isSpeechPageVisible(target) else { return }
         if style.pageAnimation == 3 {
+            followMoveTarget = target
             jump(to: EPUBReadingPosition(spine: spine, offset: layout.pages[target.page].range.location))
             return
         }
         if !isAnimating, interactive == nil, neighbor(of: current, direction: 1) == target {
+            followMoveTarget = target
             turn(1)
         } else if !isAnimating {
+            followMoveTarget = target
             jump(to: EPUBReadingPosition(spine: spine, offset: layout.pages[target.page].range.location))
         }
     }
+
+    /// 用户翻离朗读所在页后暂停跟读（true）、回到朗读页后恢复（false）。阅读页据此显示「回到朗读位置」。
+    var onSpeechFollowSuspended: ((Bool) -> Void)?
+    private(set) var speechFollowSuspended = false
+    /// 正在朗读的位置（跟读的目标）；nil 表示没有在朗读。
+    private var speechFollowPosition: EPUBReadingPosition?
+    /// 跟读自己发起的翻页 / 跳转的目标页：落到这一页不算用户翻页。
+    private var followMoveTarget: PageRef?
+
+    private func speechPage(for position: EPUBReadingPosition) -> PageRef? {
+        guard let layout = layouts[position.spine] else { return nil }
+        return PageRef(spine: position.spine, page: layout.pageIndex(forOffset: position.offset))
+    }
+
+    /// 朗读那一页是不是正显示着（滚动模式下屏幕上通常露出当前页和下一页）。
+    private func isSpeechPageVisible(_ target: PageRef) -> Bool {
+        if target == current { return true }
+        if style.pageAnimation == 3, let next = neighbor(of: current, direction: 1), next == target { return true }
+        return false
+    }
+
+    /// 页码变了（翻页、跳转、滚动）：不是跟读翻的就看是否离开了朗读那一页。
+    private func noteSpeechFollowPageChange() {
+        if let move = followMoveTarget {
+            followMoveTarget = nil
+            if move == current { return }
+        }
+        guard let position = speechFollowPosition, let target = speechPage(for: position) else { return }
+        setSpeechFollowSuspended(!isSpeechPageVisible(target))
+    }
+
+    private func setSpeechFollowSuspended(_ suspended: Bool) {
+        guard suspended != speechFollowSuspended else { return }
+        speechFollowSuspended = suspended
+        onSpeechFollowSuspended?(suspended)
+    }
+
+    /// 「回到朗读位置」：恢复跟读并翻到正在读的那一页。
+    func resumeSpeechFollow() {
+        setSpeechFollowSuspended(false)
+        guard let position = speechFollowPosition, let target = speechPage(for: position), target != current,
+              let layout = layouts[position.spine], layout.pages.indices.contains(target.page) else { return }
+        followMoveTarget = target
+        jump(to: EPUBReadingPosition(spine: position.spine, offset: layout.pages[target.page].range.location))
+    }
+
+    /// 朗读停止 / 换书：清掉跟读状态。
+    func endSpeechFollow() {
+        speechFollowPosition = nil
+        followMoveTarget = nil
+        setSpeechFollowSuspended(false)
+    }
+
 
     /// 正文搜索、书签：在本章（目录章节对应的文件）里找这段文字，找到就跳到那个字；找不到按比例跳。
     func go(toText snippet: String, fraction: Double) {

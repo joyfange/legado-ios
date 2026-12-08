@@ -787,11 +787,10 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         } else if httpTask != nil {
             httpTask?.cancel()
             httpTask = nil
-        } else if isWaitingForChapter {
-            return
-        } else {
+        } else if !isSpeaking {
             return
         }
+        // 其余情况（AI 角色识别中还没开口）：只记下暂停，识别完不会开口，继续时从当前片段读。
         freezeSegmentClock()
         keepAlive.stop()
         isPaused = true
@@ -888,8 +887,8 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         switch type {
         case .began:
             if ignoresAudioFocus && !pausesForPhoneCalls { return }
-            resumesAfterInterruption = isSpeaking
-            if isSpeaking { pausePlayback() }
+            resumesAfterInterruption = isSpeaking || (isWaitingForChapter && !isPaused)
+            if resumesAfterInterruption { pausePlayback() }
         case .ended:
             if ignoresAudioFocus && !pausesForPhoneCalls { return }
             let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
@@ -907,8 +906,8 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     private func handleRouteChange(reason raw: UInt?) {
         guard let raw,
               AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable else { return }
-        // 拔掉耳机 / 蓝牙断开：暂停，免得外放出声。
-        if isSpeaking { pausePlayback() }
+        // 拔掉耳机 / 蓝牙断开：暂停，免得外放出声（正在取下一章时也记下暂停，下一章不会外放）。
+        if isSpeaking || (isWaitingForChapter && !isPaused) { pausePlayback() }
     }
 
     /// 媒体服务被系统重置（锁屏时音频守护进程重启等）：重建音频会话和播放器，从当前这一段接着读。
@@ -1024,9 +1023,18 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
 
     /// 朗读面板调语速：系统 TTS 从当前片段按新语速重读；在线朗读从下一段起生效。
     func updateRate(followsSystem: Bool, rate: Int) {
+        let clamped = min(max(rate, 0), 45)
+        // 面板改语速和设置变化的回调会各调一次：没变就不重读。
+        guard followsSystem != followsSystemRate || clamped != speechRate else { return }
         followsSystemRate = followsSystem
-        speechRate = min(max(rate, 0), 45)
+        speechRate = clamped
         if !systemSegments.isEmpty, isSpeaking, systemSegments.indices.contains(systemSegmentIndex) {
+            // 从这一段读到的地方按新语速接着读，不从段首重读。
+            let segment = systemSegments[systemSegmentIndex] as NSString
+            if systemSpokenOffset > 0, systemSpokenOffset < segment.length {
+                let rest = segment.substring(from: systemSpokenOffset).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rest.isEmpty { systemSegments[systemSegmentIndex] = rest }
+            }
             changeSystemSegment(to: systemSegmentIndex)
         }
         updateNowPlaying()
@@ -1084,11 +1092,9 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         if usesChapterPreference && mediaButtonPerNext {
             onNextChapter?()
         } else if httpEngine != nil, httpSegmentIndex + 1 < httpSegments.count {
-            stopCurrentHTTPPlayback()
-            httpSegmentIndex += 1
-            playCurrentHTTPSegment()
+            moveHTTPSegment(to: httpSegmentIndex + 1)
         } else if !systemSegments.isEmpty, systemSegmentIndex + 1 < systemSegments.count {
-            changeSystemSegment(to: systemSegmentIndex + 1)
+            moveSystemSegment(to: systemSegmentIndex + 1)
         } else {
             onNextChapter?()
         }
@@ -1098,11 +1104,9 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         if usesChapterPreference && mediaButtonPerNext {
             onPreviousChapter?()
         } else if httpEngine != nil, httpSegmentIndex > 0 {
-            stopCurrentHTTPPlayback()
-            httpSegmentIndex -= 1
-            playCurrentHTTPSegment()
+            moveHTTPSegment(to: httpSegmentIndex - 1)
         } else if !systemSegments.isEmpty, systemSegmentIndex > 0 {
-            changeSystemSegment(to: systemSegmentIndex - 1)
+            moveSystemSegment(to: systemSegmentIndex - 1)
         } else {
             onPreviousChapter?()
         }
@@ -1176,14 +1180,40 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             total += Double(length)
         }
         if httpEngine != nil {
-            stopCurrentHTTPPlayback()
-            httpSegmentIndex = index
-            isPaused = false
-            isSpeaking = true
-            playCurrentHTTPSegment()
+            moveHTTPSegment(to: index)
         } else if !systemSegments.isEmpty {
-            changeSystemSegment(to: index)
+            moveSystemSegment(to: index)
         }
+    }
+
+    /// 暂停中（参考 Yuedu-reader 的 seekToSegment）：上一段 / 下一段 / 拖进度只换到那一段、保持暂停，继续时从那一段读。
+    private var holdsPausedPosition: Bool { isPaused && !isSpeaking && !isWaitingForChapter && !deferredStart }
+
+    private func moveHTTPSegment(to index: Int) {
+        stopCurrentHTTPPlayback()
+        httpSegmentIndex = index
+        if holdsPausedPosition {
+            currentSegmentIndex = segmentIndexOffset + paragraphIndex(for: index)
+            updateNowPlaying()
+            return
+        }
+        isPaused = false
+        isSpeaking = true
+        playCurrentHTTPSegment()
+    }
+
+    private func moveSystemSegment(to index: Int) {
+        guard holdsPausedPosition else {
+            changeSystemSegment(to: index)
+            return
+        }
+        isChangingSystemSegment = true
+        synthesizer.stopSpeaking(at: .immediate)
+        systemSegmentIndex = index
+        systemSpokenOffset = 0
+        currentSegmentIndex = segmentIndexOffset + paragraphIndex(for: index)
+        updateNowPlaying()
+        DispatchQueue.main.async { [weak self] in self?.isChangingSystemSegment = false }
     }
 
     private func updateNowPlaying() {
@@ -1196,7 +1226,9 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         let title = chapterTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let book = bookName.trimmingCharacters(in: .whitespacesAndNewlines)
         var info: [String: Any] = [
-            MPMediaItemPropertyTitle: title.isEmpty ? (book.isEmpty ? "朗读" : book) : title,
+            // 换章取下一章时锁屏也写明（参考 Yuedu-reader），不是一段没有声音的空白。
+            MPMediaItemPropertyTitle: isWaitingForChapter ? "正在准备下一章…"
+                : (title.isEmpty ? (book.isEmpty ? "朗读" : book) : title),
             MPMediaItemPropertyAlbumTitle: book,
             MPMediaItemPropertyArtist: author.isEmpty ? book : author,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
@@ -1368,8 +1400,8 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         guard synthesizer === self.synthesizer, !isChangingSystemSegment else { return }
         guard !synthesizer.isSpeaking, !isWaitingForChapter else { return }
-        // 被系统打断（不是我们自己换段、停止）：当作暂停，可以从这一段接着读。
-        if isSpeaking, systemSegments.indices.contains(systemSegmentIndex) {
+        // 被系统打断（不是我们自己换段、停止；暂停中被系统丢掉的也一样）：当作暂停，可以从这一段接着读。
+        if isSpeaking || isPaused, systemSegments.indices.contains(systemSegmentIndex) {
             freezeSegmentClock()
             keepAlive.stop()
             isSpeaking = false
@@ -1524,6 +1556,13 @@ final class ReadAloudSession: ObservableObject {
     private var segmentObserver: AnyCancellable?
     /// 阅读页处理「读完一章 / 一页」（原书排版翻页跟读、按页朗读）；返回 false 时会话自己取下一章。
     var readerFinishHandler: (() -> Bool)?
+    /// 按页朗读时关掉阅读页：这一页读完后从这里接着读本章剩下的部分（按页朗读的片段序号不是段落序号）。
+    private(set) var pageResumePosition: Int?
+
+    func takePageResumePosition() -> Int? {
+        defer { pageResumePosition = nil }
+        return pageResumePosition
+    }
 
     private init() {
         speech.onFinished = { [weak self] in self?.handleFinished() }
@@ -1546,6 +1585,7 @@ final class ReadAloudSession: ObservableObject {
     /// 阅读页开始朗读时登记：哪本书、哪种排版、正文模型、朗读引擎（换声音、换章重新开始时也会再登记）。
     func begin(book: Book, source: BookSource?, model: ReaderViewModel?, bridge: EPUBPaneBridge?, epubMode: Bool,
                library: BookLibraryModel, rules: [ReplaceRule], engine: HttpTTS?, chapterTitle: String) {
+        pageResumePosition = nil
         if self.book?.bookUrl != book.bookUrl {
             // 换了一本书朗读：放开上一本留下的正文模型 / 排版引擎。
             heldReader = nil
@@ -1593,17 +1633,20 @@ final class ReadAloudSession: ObservableObject {
                 model.select(index: narratedChapter, position: position)
             }
             textModel = model
+            // 后台正在取下一章时重新打开了书：原来等的是旧模型，换成新模型接着等，不会一直「正在准备下一章」。
+            if speech.isWaitingForChapter, chapterTask != nil { speakWhenReady(model) }
         }
         if let bridge { self.bridge = bridge }
         return true
     }
 
     /// 阅读页关掉：正在朗读时不停，转到后台继续读（留住正文模型 / 排版引擎取下一章），锁屏上一章 / 下一章由会话处理。
-    func readerDisappeared(bookUrl: String) {
+    func readerDisappeared(bookUrl: String, pageEnd: Int? = nil) {
         visibleReaders = max(visibleReaders - 1, 0)
         guard book?.bookUrl == bookUrl else { return }
         readerFinishHandler = nil
         guard speech.isActive else { return }
+        if mode == .text, let pageEnd { pageResumePosition = pageEnd }
         if mode == .epub, let live = bridge?.reader { heldReader = live }
         isDetached = true
         speech.useParagraphSegments()
@@ -1613,19 +1656,24 @@ final class ReadAloudSession: ObservableObject {
         speech.onPreviousChapter = { [weak self] in self?.moveChapter(-1) }
         // 关掉阅读页时正好在等下一章（按页朗读由阅读页取章）：会话接过来，读好后从章首接着读。
         if speech.isWaitingForChapter, mode == .text, let model = textModel {
-            chapterTask?.cancel()
-            let rules = model.usesReplaceRules ? self.rules : []
-            chapterTask = Task { [weak self] in
-                let ready = await Self.waitForContent(model, rules: rules)
-                guard let self, !Task.isCancelled, self.textModel === model, self.speech.isWaitingForChapter else { return }
-                guard ready else {
-                    self.speech.stop()
-                    return
-                }
-                self.speakText(model: model, from: 0)
-            }
+            speakWhenReady(model)
         }
         saveProgress(force: true)
+    }
+
+    /// 等这一章读好后从章首接着读（取章时换了正文模型，比如重新打开了阅读页，就用新的模型重新等）。
+    private func speakWhenReady(_ model: ReaderViewModel) {
+        chapterTask?.cancel()
+        let rules = model.usesReplaceRules ? self.rules : []
+        chapterTask = Task { [weak self] in
+            let ready = await Self.waitForContent(model, rules: rules)
+            guard let self, !Task.isCancelled, self.textModel === model, self.speech.isWaitingForChapter else { return }
+            guard ready else {
+                self.speech.stop()
+                return
+            }
+            self.speakText(model: model, from: 0)
+        }
     }
 
     /// 全局播放条：回到正在朗读的书。
@@ -1638,6 +1686,13 @@ final class ReadAloudSession: ObservableObject {
 
     private func handleFinished() {
         if !isDetached, let readerFinishHandler, readerFinishHandler() { return }
+        // 按页朗读时关掉了阅读页：这一页读完后接着读本章剩下的部分（按段落），不跳过本章。
+        if isDetached, mode == .text, let model = textModel, let position = takePageResumePosition() {
+            if position < model.content.utf16.count {
+                speakText(model: model, from: position)
+                return
+            }
+        }
         if stopsAtChapterEnd {
             // 定时「本章结束」：读完这一章就停。
             stopsAtChapterEnd = false
@@ -1673,17 +1728,7 @@ final class ReadAloudSession: ObservableObject {
         if direction < 0 { model.goPrevious() } else { model.goNext() }
         narratedChapter = model.currentIndex
         updateChapterTitle(model.title)
-        chapterTask?.cancel()
-        let rules = model.usesReplaceRules ? self.rules : []
-        chapterTask = Task { [weak self] in
-            let ready = await Self.waitForContent(model, rules: rules)
-            guard let self, !Task.isCancelled, self.textModel === model, self.speech.isWaitingForChapter else { return }
-            guard ready else {
-                self.speech.stop()
-                return
-            }
-            self.speakText(model: model, from: 0)
-        }
+        speakWhenReady(model)
     }
 
     /// 等正文模型把当前章读好（阅读页开着时它可能也在读同一章）。
@@ -1771,6 +1816,8 @@ final class ReadAloudSession: ObservableObject {
     /// 后台朗读时按读到的段落保存进度（每隔几秒一次；换章、关掉阅读页、停止时立即保存），重新打开书就停在这里。
     private func saveProgress(force: Bool) {
         guard isDetached, let book, let library else { return }
+        // 按页朗读：片段序号不是段落序号，阅读页关掉时已经存了这一页，不用段落位置覆盖。
+        if mode == .text, pageResumePosition != nil { return }
         guard force || Date().timeIntervalSince(lastSavedAt) > 8 else { return }
         let index = speech.currentSegmentIndex
         switch mode {
@@ -1793,6 +1840,7 @@ final class ReadAloudSession: ObservableObject {
     private func handleStopped() {
         chapterTask?.cancel()
         chapterTask = nil
+        defer { pageResumePosition = nil }
         guard isDetached else {
             if bridge?.reader != nil { heldReader = nil }
             return
