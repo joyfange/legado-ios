@@ -284,14 +284,19 @@ extension LegadoApp {
         var name = String(data: nameData, encoding: .utf8) ?? ""
         if name.isEmpty { name = "分享的书.epub" }
         let fm = FileManager.default
-        guard let documents = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
-        let inbox = documents.appendingPathComponent("Inbox", isDirectory: true)
-        try? fm.createDirectory(at: inbox, withIntermediateDirectories: true)
-        let target = inbox.appendingPathComponent(name.replacingOccurrences(of: "/", with: "_"))
-        try? fm.removeItem(at: target)
-        let ok = (try? data.write(to: target)) != nil
-        importTrace(ok ? "剪贴板取到 \(name)" : "剪贴板写入失败 \(name)")
-        board.items = []
+        // 不能写进 Documents/Inbox（系统只允许应用读和删那里，不允许新建，之前就是在这一步失败的），
+        // 写到 tmp/mojuan-Inbox：扫描会扫到这个文件夹，导入后会删掉副本。
+        let inbox = fm.temporaryDirectory.appendingPathComponent("mojuan-Inbox", isDirectory: true)
+        do {
+            try fm.createDirectory(at: inbox, withIntermediateDirectories: true)
+            let target = inbox.appendingPathComponent(name.replacingOccurrences(of: "/", with: "_"))
+            try? fm.removeItem(at: target)
+            try data.write(to: target, options: .atomic)
+            importTrace("剪贴板取到 \(name)（\(data.count / 1024) KB）")
+            board.items = []
+        } catch {
+            importTrace("剪贴板写入失败 \(name)：\(error.localizedDescription)")
+        }
     }
 
     /// 「墨卷阅读」文件夹里导入失败过的文件（名字 + 大小 + 修改时间）：不再每次打开都重试、弹提示。
