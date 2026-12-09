@@ -254,6 +254,8 @@ private struct BookshelfView: View {
     @State private var newShelfName = ""
     @AppStorage("bookshelfSortMode") private var sortMode = 0
     @AppStorage("bookshelfSortAscending") private var sortAscending = false
+    /// 打开书期间书架的「最近阅读」排序冻结在打开那一刻（合书开始时解冻）。
+    @ObservedObject private var orderFreeze = ShelfOrderFreeze.shared
     @State private var showsOrnamentManager = false
     @State private var showsFileManager = false
     @State private var showsShelfSettings = false
@@ -298,8 +300,10 @@ private struct BookshelfView: View {
         case 3:
             result = indexed
         default:
-            result = indexed.sorted { $0.element.durChapterTime == $1.element.durChapterTime
-                ? $0.offset < $1.offset : $0.element.durChapterTime > $1.element.durChapterTime }
+            let frozen = orderFreeze.readTimes
+            func readTime(_ book: Book) -> Int64 { frozen?[book.bookUrl] ?? book.durChapterTime }
+            result = indexed.sorted { readTime($0.element) == readTime($1.element)
+                ? $0.offset < $1.offset : readTime($0.element) > readTime($1.element) }
         }
         let ordered = result.map(\.element)
         // 置顶的书（长按面板「置顶」）始终排在最前，按置顶先后排列，不受正倒序影响。
@@ -493,7 +497,10 @@ private struct BookshelfView: View {
         .fullScreenCover(item: Binding(
             get: { audioDestination.map(BookshelfAudioItem.init) },
             set: { audioDestination = $0?.book }
-        )) { item in
+        ), onDismiss: {
+            // 阅读页关掉了（不管从哪关的）：书架排序恢复正常。
+            ShelfOrderFreeze.shared.thaw()
+        }) { item in
             ReadingNavigationStack {
                 BookshelfBookDestination(book: item.book, source: sources.sources.first { $0.bookSourceUrl == item.book.origin })
             }
@@ -532,6 +539,9 @@ private struct BookshelfView: View {
             if case .read(let book) = request {
                 // 开书动画（参考 Yuedu-reader）：书架上的封面翻开、放大成整页；阅读页在动画下面不带动画地呈现，
                 // 不再从底部滑上来。书不在书架上可见（继续阅读卡片等）时照旧滑上来。
+                // 打开期间书架排序不动（阅读时间一变书架就会在后面重排，合书时书找不到原来的位置）。
+                ShelfOrderFreeze.shared.freeze(Dictionary(library.books.map { ($0.bookUrl, $0.durChapterTime) },
+                                                          uniquingKeysWith: { first, _ in first }))
                 let paper = ReaderOpeningPlaceholder.paper()
                 let opened = ReaderBookOpener.open(bookURL: book.bookUrl, coverAddress: book.displayCoverUrl,
                                                    paperColor: paper.color, paperImage: paper.image) {
@@ -5967,6 +5977,8 @@ private struct BookshelfShelfView: View {
                 }
             }
             .shelfPressDrag(drag)
+            // 仿真书架上开书 / 合书从这根书脊展开、缩回这根书脊（之前书脊没登记，用的是别处封面的旧位置）。
+            .readerCloseTarget(book.bookUrl, kind: .spine)
             .accessibilityAddTraits(.isButton)
             .accessibilityHint(isSelected ? "再次轻点打开阅读" : "轻点抽出，长按拖动调整位置或拖到另一本书上装进文件夹")
     }

@@ -152,24 +152,49 @@ enum ReaderEdgeSwipePolicy {
     }
 }
 
-/// 书架上每本书封面的位置（窗口坐标）：合上书时整页缩回到这本书的封面上。
+/// 书架上每本书的位置（窗口坐标）：打开书时从这里展开，合上书时缩回这里。
+/// 同一本书可能同时出现在好几处（仿真书架的书脊、网格 / 列表封面、文件夹面板、长按面板……），
+/// 每一处分开记，并记它现在是否还在界面上：之前只按书记一个位置，谁最后更新就用谁，
+/// 仿真书架上的书脊根本没记，用的是切换模式前网格封面的旧位置或长按面板里的封面——
+/// 开合时封面在别的地方冒出来、又突然消失，就是这个原因。
 @MainActor enum ReaderCloseTargets {
-    private static var frames: [String: CGRect] = [:]
+    enum Kind: Int { case cover = 1, spine = 2 }
 
-    static func record(_ frame: CGRect, for bookURL: String) {
+    private struct Entry {
+        var frame: CGRect
+        var visible: Bool
+    }
+
+    private static var entries: [String: [Int: Entry]] = [:]
+    /// 这本书打开时用的是哪一处：合上时回到同一处（取它最新的位置）。
+    private static var opened: [String: Int] = [:]
+
+    static func record(_ frame: CGRect, for bookURL: String, kind: Kind) {
         guard !bookURL.isEmpty, frame.width > 1, frame.height > 1 else { return }
-        if frames.count > 400 { frames.removeAll() }
-        frames[bookURL] = frame
+        if entries.count > 400 { entries.removeAll() }
+        entries[bookURL, default: [:]][kind.rawValue] = Entry(frame: frame, visible: true)
     }
 
+    static func setVisible(_ visible: Bool, for bookURL: String, kind: Kind) {
+        entries[bookURL]?[kind.rawValue]?.visible = visible
+    }
+
+    /// 打开书：从现在界面上看得见的几处里挑（书脊优先，其次封面），并记下用的是哪一处。
+    static func openFrame(for bookURL: String, in bounds: CGRect) -> CGRect? {
+        guard let list = entries[bookURL] else { opened[bookURL] = nil; return nil }
+        let best = list.filter { $0.value.visible && bounds.intersects($0.value.frame) }.max { $0.key < $1.key }
+        opened[bookURL] = best?.key
+        return best?.value.frame
+    }
+
+    /// 合上书：回到打开时那一处；没有记录时（从继续阅读卡片等打开）用看得见的那一处。
     static func frame(for bookURL: String, in bounds: CGRect) -> CGRect? {
-        guard let frame = frames[bookURL], bounds.intersects(frame) else { return nil }
-        return frame
+        guard let list = entries[bookURL] else { return nil }
+        if let kind = opened[bookURL], let entry = list[kind], bounds.intersects(entry.frame) { return entry.frame }
+        return list.filter { $0.value.visible && bounds.intersects($0.value.frame) }.max { $0.key < $1.key }?.value.frame
     }
 
-    /// 动画里那本书合上时的样子：就是书架上这一块本身（封面或仿真书架上的书脊）。
-    /// 之前书脊会被换成以书脊为中心、按 3:4 画出的一整本封面，开合时那张封面出现在书脊旁边、压住别的书，
-    /// 落回书架时再「啪」地变回书脊，看着像封面在别的地方冒出来。现在从书脊长出来、缩回书脊，位置严丝合缝。
+    /// 动画里那本书合上时的样子：就是书架上这一块本身（封面或书脊）。
     static func bookFrame(for spineOrCover: CGRect) -> CGRect { spineOrCover }
 
     /// 仿真书架上立着的书（只露出窄窄的书脊）。
@@ -178,11 +203,28 @@ enum ReaderEdgeSwipePolicy {
     }
 }
 
+/// 打开书期间书架的排序冻结在打开那一刻：按「最近阅读」排序时，一打开书它的阅读时间就变了，
+/// 书架在后面悄悄重排，合书时书缩回旧位置、书架再跳一下，书看着像消失了又在别处出现。
+/// 合书开始时解冻（不带动画），等书架排好再取这本书的新位置。
+@MainActor final class ShelfOrderFreeze: ObservableObject {
+    static let shared = ShelfOrderFreeze()
+    @Published private(set) var readTimes: [String: Int64]?
+
+    func freeze(_ times: [String: Int64]) { readTimes = times }
+
+    func thaw() {
+        guard readTimes != nil else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { readTimes = nil }
+    }
+}
+
 extension View {
     /// 记下这本书封面在屏幕上的位置（书架封面用），供打开 / 合上书的动画从这里展开、缩回这里；
     /// 开合动画进行中这张封面先藏起来（动画里的那本书就是它），落定后再显示，不会出现两本叠在一起。
-    func readerCloseTarget(_ bookURL: String) -> some View {
-        modifier(ReaderBookSourceCover(bookURL: bookURL))
+    func readerCloseTarget(_ bookURL: String, kind: ReaderCloseTargets.Kind = .cover) -> some View {
+        modifier(ReaderBookSourceCover(bookURL: bookURL, kind: kind))
     }
 }
 
@@ -199,6 +241,7 @@ extension View {
 
 private struct ReaderBookSourceCover: ViewModifier {
     let bookURL: String
+    let kind: ReaderCloseTargets.Kind
     @ObservedObject private var state = ReaderBookTransitionState.shared
 
     func body(content: Content) -> some View {
@@ -207,8 +250,9 @@ private struct ReaderBookSourceCover: ViewModifier {
             .background(GeometryReader { proxy in
                 let frame = proxy.frame(in: .global)
                 Color.clear
-                    .onAppear { ReaderCloseTargets.record(frame, for: bookURL) }
-                    .onChange(of: frame) { ReaderCloseTargets.record($0, for: bookURL) }
+                    .onAppear { ReaderCloseTargets.record(frame, for: bookURL, kind: kind) }
+                    .onChange(of: frame) { ReaderCloseTargets.record($0, for: bookURL, kind: kind) }
+                    .onDisappear { ReaderCloseTargets.setVisible(false, for: bookURL, kind: kind) }
             })
     }
 }
@@ -304,12 +348,13 @@ enum ReaderBookTransitionMath {
     private let backdropMaxAlpha: CGFloat
     /// 书架上是封面时封面绕书脊翻开；是书脊时不翻（书脊不是封面），书脊在放大的头一段淡出、露出书页，合上时反过来。
     private let flipsCover: Bool
+    private var coverSnapshot: UIView?
 
     /// - page: 书页（打开时是纸色的视图，合上时是阅读页截图），按 `pageSize`（整屏）大小布局后再缩放。
     /// - cover: 封面图（封面图缓存里取不到时是书架上那一块的截图）。
     init(bounds: CGRect, closedFrame: CGRect, closedRadius: CGFloat, openFrame: CGRect, openRadius: CGFloat,
          page: UIView, pageSize: CGSize, cover: UIImage?,
-         backdropColor: UIColor, backdropMaxAlpha: CGFloat, flipsCover: Bool = true) {
+         backdropColor: UIColor, backdropMaxAlpha: CGFloat, flipsCover: Bool = true, coverSnapshot: UIView? = nil) {
         root = UIView(frame: bounds)
         self.flipsCover = flipsCover
         root.backgroundColor = .clear
@@ -356,7 +401,12 @@ enum ReaderBookTransitionMath {
         // 封面画在图层内容上（contents + 等比填满）：图层大小逐帧变化时封面跟着缩放。
         // 之前用子视图，动画只改图层大小，子视图不会跟着变，封面整个看不见，只剩一张白纸在转。
         coverView.layer.masksToBounds = true
-        if let image = cover?.cgImage ?? cover.flatMap(ReaderBookCoverImage.bitmap) {
+        if let coverSnapshot {
+            // 书脊用系统截下的视图（书脊有的是 Metal 画的，画成位图会是空白，书脊就「消失」了）。
+            coverSnapshot.layer.anchorPoint = .zero
+            coverView.addSubview(coverSnapshot)
+            self.coverSnapshot = coverSnapshot
+        } else if let image = cover?.cgImage ?? cover.flatMap(ReaderBookCoverImage.bitmap) {
             coverView.layer.contents = image
             coverView.layer.contentsScale = cover?.scale ?? UIScreen.main.scale
             // 书脊截图跟着书一起拉伸（等比填满会只剩书脊中间一小块）。
@@ -410,11 +460,16 @@ enum ReaderBookTransitionMath {
             (coverView.layer, "transform", NSValue(caTransform3D: cover)),
             (coverView.layer, "opacity", NSNumber(value: Float(coverOpacity))),
             (coverView.layer, "cornerRadius", NSNumber(value: Double(radius))),
+            (coverSnapshotLayer, "bounds", NSValue(cgRect: size)),
+            (coverSnapshotLayer, "position", NSValue(cgPoint: .zero)),
             (coverShade, "bounds", NSValue(cgRect: size)),
             (coverShade, "position", NSValue(cgPoint: center.applying(CGAffineTransform(translationX: -frame.minX, y: -frame.minY)))),
             (coverShade, "opacity", NSNumber(value: Float(coverShadeOpacity))),
         ]
     }
+
+    /// 没有书脊截图时给一层不显示的占位图层，关键帧列表结构保持不变。
+    private lazy var coverSnapshotLayer: CALayer = coverSnapshot?.layer ?? CALayer()
 
     /// 按进度摆好每一层（不带隐式动画）。
     func apply(_ progress: CGFloat) {
@@ -457,7 +512,7 @@ enum ReaderBookTransitionMath {
     func cancel() {
         root.layer.removeAllAnimations()
         for layer in [backdrop.layer, shadowView.layer, page.layer, pageShade.layer, spineShadow,
-                      coverContainer.layer, coverView.layer, coverShade] {
+                      coverContainer.layer, coverView.layer, coverShade, coverSnapshotLayer] {
             layer.removeAllAnimations()
         }
     }
@@ -513,7 +568,7 @@ enum ReaderBookTransitionMath {
         guard !UIAccessibility.isReduceMotionEnabled,
               let keyWindow = keyWindow(),
               let scene = keyWindow.windowScene,
-              let closed = ReaderCloseTargets.frame(for: bookURL, in: keyWindow.bounds),
+              let closed = ReaderCloseTargets.openFrame(for: bookURL, in: keyWindow.bounds),
               closed.width > 4, closed.height > 4 else { return false }
         finish()
         generation += 1
@@ -522,8 +577,9 @@ enum ReaderBookTransitionMath {
         let bounds = keyWindow.bounds
         let spine = ReaderCloseTargets.isSpine(closed)
         // 书脊：用书架上这根书脊的截图（还没藏起来时截）；封面：封面图，缓存里没有时截书架上那一块。
-        let cover = spine ? ReaderBookCoverImage.snapshot(of: closed, in: keyWindow)
+        let cover = spine ? nil
             : (ReaderBookCoverImage.image(for: coverAddress) ?? ReaderBookCoverImage.snapshot(of: closed, in: keyWindow))
+        let spineSnapshot = spine ? keyWindow.resizableSnapshotView(from: closed, afterScreenUpdates: false, withCapInsets: .zero) : nil
 
         let overlay = UIWindow(windowScene: scene)
         overlay.frame = bounds
@@ -540,7 +596,8 @@ enum ReaderBookTransitionMath {
                                     closedRadius: ReaderBookCoverImage.cornerRadius(for: book),
                                     openFrame: bounds, openRadius: 0,
                                     page: paper, pageSize: bounds.size, cover: cover,
-                                    backdropColor: paperColor, backdropMaxAlpha: 1, flipsCover: !spine)
+                                    backdropColor: paperColor, backdropMaxAlpha: 1, flipsCover: !spine,
+                                    coverSnapshot: spineSnapshot)
         root.view.addSubview(stage.root)
         stage.apply(0)
         // 这一层先只有停在书架原位的那本书（和书架上的一模一样），其余透明、露出真实的书架。
@@ -584,33 +641,16 @@ enum ReaderBookTransitionMath {
             }
         }
         Task { @MainActor in
-            // 等阅读页出现（装上合书手势）后再等几帧让第一页画出来；读得慢时书停在翻开的纸上等它（最多约 3 秒），
-            // 不再先露出空白的过渡页、返回箭头和加载圈。
+            // 只等阅读页自己报告「第一页能看了」（正文排好、出错页、媒体页都会报告），最多约 6 秒；
+            // 之前还看合书手势装没装上，旧阅读页残留的状态会让动画层提前拿掉，露出空白过渡页和返回箭头。
             var waited = 0
-            while waited < 100, ReaderBookCloser.active?.isHostOnScreen != true, !ReaderOpenSignal.ready {
+            while waited < 200, !ReaderOpenSignal.ready, token == generation, window === overlay {
                 try? await Task.sleep(nanoseconds: 30_000_000)
                 waited += 1
             }
-            // 再等正文真正排好（阅读页报告第一页好了），最多约 4 秒；动画播完还没好就在书页上显示「加载中」，
-            // 不再先露出一页空白、过一会儿才冒出正文。
-            var readyWait = 0
-            while readyWait < 130, !ReaderOpenSignal.ready, ReaderBookCloser.active?.isHostOnScreen == true,
-                  token == generation, window === overlay {
-                try? await Task.sleep(nanoseconds: 30_000_000)
-                readyWait += 1
-            }
-            // 排好后再等两三帧让第一页画到屏幕上，截下来的才是正文。
-            try? await Task.sleep(nanoseconds: 70_000_000)
+            // 排好后再等两三帧让第一页真正画到屏幕上。
+            try? await Task.sleep(nanoseconds: 60_000_000)
             guard token == generation, window === overlay else { return }
-            if ReaderBookCloser.active?.isHostOnScreen == true,
-               let snapshot = topPresentedView(in: keyWindow)?.snapshotView(afterScreenUpdates: true) {
-                snapshot.frame = paper.bounds
-                snapshot.alpha = 0
-                paper.addSubview(snapshot)
-                UIView.animate(withDuration: 0.16) { snapshot.alpha = 1 }
-            }
-            loading?.removeFromSuperview()
-            loading = nil
             gate.contentShown = true
             reveal(gate, overlay: overlay, token: token)
         }
@@ -818,6 +858,8 @@ struct ReaderEdgeSwipeDismiss: UIViewControllerRepresentable {
             if let pan { pan.view?.removeGestureRecognizer(pan) }
             pan = nil
             if ReaderBookCloser.active === self { ReaderBookCloser.active = nil }
+            // 阅读页没了（不管怎么关的）：书架排序恢复正常。
+            ShelfOrderFreeze.shared.thaw()
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -872,6 +914,8 @@ struct ReaderEdgeSwipeDismiss: UIViewControllerRepresentable {
             self.dim = dim
             hostView.layer.cornerCurve = .continuous
             hostView.layer.masksToBounds = true
+            // 书架露出来了：解冻排序（不带动画），让书架先按最新的阅读时间排好，合书时缩回这本书现在的位置。
+            ShelfOrderFreeze.shared.thaw()
         }
 
         private func apply(progress: CGFloat, translationX: CGFloat) {
@@ -917,8 +961,13 @@ struct ReaderEdgeSwipeDismiss: UIViewControllerRepresentable {
         @discardableResult
         func closeBook() -> Bool {
             guard isEnabled, !isSettling, let host, host.presentedViewController == nil, host.view.window != nil else { return false }
+            isSettling = true
             beginInteraction(host: host)
-            finishClose()
+            // 等两三帧：书架放回窗口、按新顺序排好、各本书的位置记好之后再合。
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                self.finishClose()
+            }
             return true
         }
 
@@ -943,9 +992,15 @@ struct ReaderEdgeSwipeDismiss: UIViewControllerRepresentable {
             }
             // 封面：优先用和书架同一张封面图（清楚）；缓存里没有时截书架上那一块。
             let spine = ReaderCloseTargets.isSpine(target)
-            // 书脊不用封面图（缩回去的是书脊，不是封面），截书架上那根书脊。
+            // 书脊不用封面图（缩回去的是书脊，不是封面），用系统截下的那根书脊（Metal 画的书脊画成位图是空白）。
+            var spineSnapshot: UIView?
+            if spine, let presenterView = host.presentingViewController?.view, presenterView.window != nil {
+                presenterView.layoutIfNeeded()
+                spineSnapshot = presenterView.resizableSnapshotView(from: presenterView.convert(target, from: nil),
+                                                                    afterScreenUpdates: true, withCapInsets: .zero)
+            }
             var cover = spine ? nil : ReaderBookCoverImage.image(for: coverAddress)
-            if cover == nil, let presenterView = host.presentingViewController?.view, presenterView.window != nil {
+            if !spine, cover == nil, let presenterView = host.presentingViewController?.view, presenterView.window != nil {
                 presenterView.layoutIfNeeded()
                 cover = ReaderBookCoverImage.snapshot(of: presenterView.convert(target, from: nil), in: presenterView,
                                                      afterScreenUpdates: true)
@@ -961,7 +1016,8 @@ struct ReaderEdgeSwipeDismiss: UIViewControllerRepresentable {
                                         openFrame: start, openRadius: startRadius,
                                         page: pageSnapshot, pageSize: bounds.size, cover: cover,
                                         backdropColor: fromFullScreen ? backdropColor : .black,
-                                        backdropMaxAlpha: fromFullScreen ? 1 : 0, flipsCover: !spine)
+                                        backdropMaxAlpha: fromFullScreen ? 1 : 0, flipsCover: !spine,
+                                        coverSnapshot: spineSnapshot)
             window.addSubview(stage.root)
             stage.apply(1)
             hostView.alpha = 0

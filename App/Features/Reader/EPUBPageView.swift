@@ -469,6 +469,75 @@ final class EPUBPageView: UIView {
         context.restoreGState()
     }
 
+    /// 一行里的行内底色（CSS background-color，章节序号「第一章」的色块）：相邻、同一底色同一内边距的几个 CTRun
+    /// 合成一块，只画一个圆角矩形；左内边距只加在这段底色的开头（排版时已在前一个字后面留了等宽空当）。
+    /// 调用时上下文已经翻转成 CoreText 坐标（y 向上）。
+    private func drawInlineBackgrounds(runs: [CTRun], item: EPUBLaidLine, baselineY: CGFloat, context: CGContext) {
+        struct Segment {
+            var color: CGColor
+            var inline: EPUBInlineBox?
+            var start: Int
+            var end: Int
+            var x0: CGFloat
+            var x1: CGFloat
+            var ascent: CGFloat
+            var descent: CGFloat
+        }
+        var segments: [Segment] = []
+        for run in runs {
+            let attributes = CTRunGetAttributes(run) as NSDictionary
+            guard let raw = attributes[EPUBAttribute.background.rawValue],
+                  CFGetTypeID(raw as CFTypeRef) == CGColor.typeID,
+                  let color = usableBackground(raw as! CGColor) else { continue }
+            let range = CTRunGetStringRange(run)
+            let x0 = CTLineGetOffsetForStringIndex(item.line, range.location, nil)
+            let x1 = CTLineGetOffsetForStringIndex(item.line, range.location + range.length, nil)
+            let inline = attributes[EPUBAttribute.inlineBox.rawValue] as? EPUBInlineBox
+            let font = attributes[kCTFontAttributeName as String].map { $0 as! CTFont }
+            let ascent = inline != nil ? (font.map { CTFontGetAscent($0) } ?? item.ascent) : item.ascent
+            let descent = inline != nil ? (font.map { CTFontGetDescent($0) } ?? item.descent) : item.descent
+            if var last = segments.last, last.end == range.location, last.color == color,
+               (last.inline == nil) == (inline == nil),
+               last.inline.map({ old in inline.map { $0.paddingX == old.paddingX && $0.paddingY == old.paddingY && $0.cornerRadius == old.cornerRadius } ?? false }) ?? true {
+                last.end = range.location + range.length
+                last.x0 = min(last.x0, x0, x1)
+                last.x1 = max(last.x1, x0, x1)
+                last.ascent = max(last.ascent, ascent)
+                last.descent = max(last.descent, descent)
+                segments[segments.count - 1] = last
+            } else {
+                segments.append(Segment(color: color, inline: inline, start: range.location, end: range.location + range.length,
+                                        x0: min(x0, x1), x1: max(x0, x1), ascent: ascent, descent: descent))
+            }
+        }
+        guard !segments.isEmpty else { return }
+        for segment in segments {
+            context.setFillColor(segment.color)
+            guard let inline = segment.inline else {
+                context.fill(CGRect(x: item.x + segment.x0, y: baselineY - item.descent,
+                                    width: max(segment.x1 - segment.x0, 0), height: item.ascent + item.descent))
+                continue
+            }
+            var effective = NSRange()
+            if let string = layout?.content.attributedString, segment.start < string.length {
+                let lower = max(segment.start - 4000, 0)
+                let window = NSRange(location: lower, length: min(segment.start + 4000, string.length) - lower)
+                _ = string.attribute(EPUBAttribute.inlineBox, at: segment.start, longestEffectiveRange: &effective, in: window)
+            }
+            let padL = segment.start <= effective.location ? inline.paddingX : 0
+            let rect = CGRect(x: item.x + segment.x0 - padL, y: baselineY - segment.descent - inline.paddingY,
+                              width: max(segment.x1 - segment.x0, 0) + padL,
+                              height: segment.ascent + segment.descent + inline.paddingY * 2)
+            let radius = min(inline.cornerRadius, rect.height / 2, rect.width / 2)
+            if radius > 0.3 {
+                context.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
+                context.fillPath()
+            } else {
+                context.fill(rect)
+            }
+        }
+    }
+
     /// 横排：逐行逐段（CTRun）绘制。
     /// 每段文字之前都把填充色重设为主题文字颜色——CoreText 画带颜色的段（红色标题、绿色强调）时会把
     /// 上下文的填充色改掉且不恢复，之后「使用上下文颜色」的正文就跟着变红（章首页整页红字的原因）。
@@ -504,6 +573,9 @@ final class EPUBPageView: UIView {
                 CTLineDraw(item.line, context)
                 continue
             }
+            // 行内底色先按「同一段底色」合并后整块画一次：一段文字会被拆成几个 CTRun（最后一个字加了字距、
+            // 字体回退等），之前每个 run 各画一个圆角色块，「第四章」就成了「第四」「章」两块，中间有一道缝。
+            drawInlineBackgrounds(runs: runs, item: item, baselineY: baselineY, context: context)
             for run in runs {
                 let attributes = CTRunGetAttributes(run) as NSDictionary
                 if attributes[EPUBAttribute.image.rawValue] != nil || attributes[EPUBAttribute.tableRow.rawValue] != nil { continue }
@@ -523,39 +595,6 @@ final class EPUBPageView: UIView {
                 let stringRange = CTRunGetStringRange(run)
                 let runX0 = CTLineGetOffsetForStringIndex(item.line, stringRange.location, nil)
                 let runX1 = CTLineGetOffsetForStringIndex(item.line, stringRange.location + stringRange.length, nil)
-                if let raw = attributes[EPUBAttribute.background.rawValue], let background = usableBackground(raw as! CGColor) {
-                    // 书里给行内文字的底色（CSS background-color），带内边距、圆角的画成色块（章节序号「第一章」）。
-                    context.setFillColor(background)
-                    var rect = CGRect(x: item.x + runX0, y: baselineY - item.descent, width: max(runX1 - runX0, 0), height: item.ascent + item.descent)
-                    if let inline = attributes[EPUBAttribute.inlineBox.rawValue] as? EPUBInlineBox {
-                        // 字形实际高度（不含行距留白）上下各加内边距。
-                        let font = attributes[kCTFontAttributeName as String].map { $0 as! CTFont }
-                        let glyphAscent = font.map { CTFontGetAscent($0) } ?? item.ascent
-                        let glyphDescent = font.map { CTFontGetDescent($0) } ?? item.descent
-                        // 左右内边距只加在这段文字的两头（字体回退拆成几段、折行时中间不加，不会出现接缝）。
-                        // 排版时已给前一个字和最后一个字加了等宽的字距：左边画进前一个字后面的空当，右边的空当已含在这段的宽度里。
-                        var effective = NSRange()
-                        if let string = layout?.content.attributedString {
-                            let window = NSRange(location: max(stringRange.location - 4000, 0),
-                                                 length: min(stringRange.location + 4000, string.length) - max(stringRange.location - 4000, 0))
-                            _ = string.attribute(EPUBAttribute.inlineBox, at: stringRange.location, longestEffectiveRange: &effective, in: window)
-                        }
-                        let padL = stringRange.location <= effective.location ? inline.paddingX : 0
-                        let padR: CGFloat = 0
-                        rect = CGRect(x: item.x + runX0 - padL, y: baselineY - glyphDescent - inline.paddingY,
-                                      width: max(runX1 - runX0, 0) + padL + padR,
-                                      height: glyphAscent + glyphDescent + inline.paddingY * 2)
-                        let radius = min(inline.cornerRadius, rect.height / 2, rect.width / 2)
-                        if radius > 0.3 {
-                            context.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
-                            context.fillPath()
-                        } else {
-                            context.fill(rect)
-                        }
-                    } else {
-                        context.fill(rect)
-                    }
-                }
                 context.setFillColor(themeColor)
                 context.setStrokeColor(themeColor)
                 context.textPosition = CGPoint(x: item.x, y: baselineY)
