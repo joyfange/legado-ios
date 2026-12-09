@@ -459,6 +459,24 @@ private struct BookshelfView: View {
         }
         .readingTabBarHidden(selection.isActive)
         .onChange(of: selectedGroupID) { _ in selection.urls = [] }
+        .onChange(of: orderFreeze.followRequest) { request in
+            // 合书时：这本书已经不在当前标签里（从「想读」打开、读过就归到「正在读」），
+            // 不带动画地切到它现在所在的标签，合书动画落到它在那里的位置（网格、列表、仿真书架都一样）。
+            guard let request,
+                  let book = library.books.first(where: { $0.bookUrl == request.bookURL }),
+                  !library.books(in: selectedGroup).contains(where: { $0.bookUrl == book.bookUrl }) else { return }
+            let candidates = [BookGroup.idReading, BookGroup.idFinished, BookGroup.idAll]
+            guard let target = candidates.lazy
+                .compactMap({ id in library.visibleGroups.first { $0.groupId == id } })
+                .first(where: { group in library.books(in: group).contains { $0.bookUrl == book.bookUrl } }) else { return }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            ReaderCloseTargets.forget(book.bookUrl)
+            withTransaction(transaction) {
+                bookFilter = ""
+                selectedGroupID = target.id
+            }
+        }
         .onDisappear { if selection.isActive { selection.end() } }
         .navigationBarHidden(true)
         .onReceive(library.$books) { books in
