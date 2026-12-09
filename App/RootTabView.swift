@@ -4483,7 +4483,8 @@ final class BookshelfFolderStore: ObservableObject {
 @MainActor
 enum BookshelfRemoval {
     static func remove(_ book: Book, library: BookLibraryModel) async {
-        let deleteLocal = UserDefaults.standard.bool(forKey: BookshelfShelfSettings.deleteLocalKey)
+        // 默认开启：本地书移出书架时连同导入的文件一起删掉（以前默认只删记录，文件管理里还留着那本书）。
+        let deleteLocal = UserDefaults.standard.object(forKey: BookshelfShelfSettings.deleteLocalKey) as? Bool ?? true
         if deleteLocal, book.origin == "local", let url = URL(string: book.bookUrl), url.isFileURL {
             do {
                 try await library.deleteLocalFile(at: url)
@@ -7848,7 +7849,7 @@ private struct BookshelfFolderPanel: View {
 /// - 仿真书架：隐藏书名/作者、仿真书大小、封面书脊、隐藏旋转按钮、书架样式。
 struct BookshelfShelfSettingsSheet: View {
     @AppStorage("bookshelfLayout") private var bookshelfLayout = "grid3"
-    @AppStorage(BookshelfShelfSettings.deleteLocalKey) private var deleteLocal = false
+    @AppStorage(BookshelfShelfSettings.deleteLocalKey) private var deleteLocal = true
     @AppStorage(BookshelfShelfSettings.sideSwitcherKey) private var sideSwitcher = true
     @AppStorage(BookshelfShelfSettings.hideTitlesKey) private var hideTitles = false
     @AppStorage(BookshelfShelfSettings.hideShelfBaseKey) private var hideShelfBase = true

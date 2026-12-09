@@ -157,7 +157,24 @@ final class BookLibraryModel: ObservableObject {
         BookLibraryModel(repository: InMemoryBookRepository(books: books))
     }
 
+    /// 正在进行的读取：几处同时要求读取（启动、外部导入、回到前台）时合成一次，
+    /// 避免后完成的那次用旧数据覆盖刚导入的书。
+    private var loadTask: Task<Void, Never>?
+
     func load() async {
+        if let loadTask { await loadTask.value; return }
+        let task = Task { await performLoad() }
+        loadTask = task
+        await task.value
+        loadTask = nil
+    }
+
+    /// 确保书架已经完整读好（正在读就等它读完），再往里加书。
+    func ensureLoaded() async {
+        if let loadTask { await loadTask.value } else if !hasLoaded { await load() }
+    }
+
+    private func performLoad() async {
         do {
             async let storedBooks = repository.load()
             async let storedGroups = groupRepository.load()

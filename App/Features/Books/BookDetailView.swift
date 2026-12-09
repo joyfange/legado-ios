@@ -93,7 +93,7 @@ struct BookDetailView: View {
         }
         .confirmationDialog("从书架移除《\(model.book.name)》？", isPresented: $showsRemoveConfirmation) {
             Button("移出书架", role: .destructive) {
-                Task { await library.remove(bookURL: model.book.bookUrl) }
+                Task { await BookshelfRemoval.remove(model.book, library: library) }
             }
             Button("取消", role: .cancel) { }
         }
