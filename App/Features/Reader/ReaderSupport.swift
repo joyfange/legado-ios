@@ -340,6 +340,9 @@ enum ReaderBookTransitionMath {
     private let coverView = UIView()
     private let coverShade = CALayer()
     private let spineShadow = CAGradientLayer()
+    /// 书脊开合时的「封面」：书脊淡出后露出的是这本书的封面（而不是一张白纸），封面再放大、淡入书页。
+    private let faceLayer = CALayer()
+    private var hasFace = false
     private let closedFrame: CGRect
     private let openFrame: CGRect
     private let closedRadius: CGFloat
@@ -354,7 +357,8 @@ enum ReaderBookTransitionMath {
     /// - cover: 封面图（封面图缓存里取不到时是书架上那一块的截图）。
     init(bounds: CGRect, closedFrame: CGRect, closedRadius: CGFloat, openFrame: CGRect, openRadius: CGFloat,
          page: UIView, pageSize: CGSize, cover: UIImage?,
-         backdropColor: UIColor, backdropMaxAlpha: CGFloat, flipsCover: Bool = true, coverSnapshot: UIView? = nil) {
+         backdropColor: UIColor, backdropMaxAlpha: CGFloat, flipsCover: Bool = true, coverSnapshot: UIView? = nil,
+         face: UIImage? = nil) {
         root = UIView(frame: bounds)
         self.flipsCover = flipsCover
         root.backgroundColor = .clear
@@ -419,6 +423,17 @@ enum ReaderBookTransitionMath {
         coverShade.isDoubleSided = false
         coverView.layer.addSublayer(coverShade)
         coverContainer.addSubview(coverView)
+        let faceImage = flipsCover ? nil : (face?.cgImage ?? face.flatMap(ReaderBookCoverImage.bitmap))
+        hasFace = faceImage != nil
+        if let faceImage {
+            faceLayer.contents = faceImage
+            faceLayer.contentsScale = face?.scale ?? UIScreen.main.scale
+            faceLayer.contentsGravity = .resizeAspectFill
+            faceLayer.masksToBounds = true
+            faceLayer.cornerCurve = .continuous
+        }
+        faceLayer.opacity = 0
+        coverContainer.layer.insertSublayer(faceLayer, at: 0)
     }
 
     /// 某个进度下每一层的值（layer、keyPath、值）：摆放和关键帧动画共用这一份，两边画面完全一致。
@@ -465,6 +480,10 @@ enum ReaderBookTransitionMath {
             (coverShade, "bounds", NSValue(cgRect: size)),
             (coverShade, "position", NSValue(cgPoint: center.applying(CGAffineTransform(translationX: -frame.minX, y: -frame.minY)))),
             (coverShade, "opacity", NSNumber(value: Float(coverShadeOpacity))),
+            (faceLayer, "bounds", NSValue(cgRect: size)),
+            (faceLayer, "position", NSValue(cgPoint: CGPoint(x: frame.width / 2, y: frame.height / 2))),
+            (faceLayer, "cornerRadius", NSNumber(value: Double(radius))),
+            (faceLayer, "opacity", NSNumber(value: Float(hasFace ? 1 - ReaderBookTransitionMath.phase(p, 0.5, 0.86) : 0))),
         ]
     }
 
@@ -512,7 +531,7 @@ enum ReaderBookTransitionMath {
     func cancel() {
         root.layer.removeAllAnimations()
         for layer in [backdrop.layer, shadowView.layer, page.layer, pageShade.layer, spineShadow,
-                      coverContainer.layer, coverView.layer, coverShade, coverSnapshotLayer] {
+                      coverContainer.layer, coverView.layer, coverShade, coverSnapshotLayer, faceLayer] {
             layer.removeAllAnimations()
         }
     }
@@ -597,7 +616,8 @@ enum ReaderBookTransitionMath {
                                     openFrame: bounds, openRadius: 0,
                                     page: paper, pageSize: bounds.size, cover: cover,
                                     backdropColor: paperColor, backdropMaxAlpha: 1, flipsCover: !spine,
-                                    coverSnapshot: spineSnapshot)
+                                    coverSnapshot: spineSnapshot,
+                                    face: spine ? ReaderBookCoverImage.image(for: coverAddress) : nil)
         root.view.addSubview(stage.root)
         stage.apply(0)
         // 这一层先只有停在书架原位的那本书（和书架上的一模一样），其余透明、露出真实的书架。
@@ -1017,7 +1037,8 @@ struct ReaderEdgeSwipeDismiss: UIViewControllerRepresentable {
                                         page: pageSnapshot, pageSize: bounds.size, cover: cover,
                                         backdropColor: fromFullScreen ? backdropColor : .black,
                                         backdropMaxAlpha: fromFullScreen ? 1 : 0, flipsCover: !spine,
-                                        coverSnapshot: spineSnapshot)
+                                        coverSnapshot: spineSnapshot,
+                                        face: spine ? ReaderBookCoverImage.image(for: coverAddress) : nil)
             window.addSubview(stage.root)
             stage.apply(1)
             hostView.alpha = 0

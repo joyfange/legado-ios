@@ -232,6 +232,9 @@ struct ReaderTextView: UIViewRepresentable {
             coordinator?.replaceSelection(in: view)
         }
         view.accessibilityIdentifier = "reader.text"
+        // 打开书时先不显示正文：等排好版、跳到上次读到的那一页、位置稳定下来再浮出来。
+        // 之前一排好就显示，跳到阅读位置的过程（先停在别处、再滑到正确的页）都被看见，内容从下往上窜、顶部跳几下。
+        view.alpha = 0
         let effectivePageAnimation = isEInkMode ? 4 : pageAnimation
         view.backgroundColor = backgroundColor
         view.isOpaque = backgroundColor != .clear
@@ -393,6 +396,9 @@ struct ReaderTextView: UIViewRepresentable {
                 to: primaryContentChanged ? requestedPosition : visiblePosition,
                 in: view
             )
+            if !rendered.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                context.coordinator.scheduleReveal(in: view)
+            }
             let generation = context.coordinator.layoutGeneration
             DispatchQueue.main.async { [weak coordinator = context.coordinator] in
                 guard coordinator?.layoutGeneration == generation else { return }
@@ -452,6 +458,53 @@ struct ReaderTextView: UIViewRepresentable {
 
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
         var parent: ReaderTextView
+
+        // MARK: 打开书时等位置稳定再显示正文
+        private var revealStage = 0
+        private var revealTicks = 0
+        private var revealStable = 0
+        private var revealLastOffset = CGPoint.zero
+        private var revealLastSize = CGSize.zero
+
+        /// 正文第一次排好后开始观察：位置和大小连续 4 帧不变（定位、对齐分页、状态栏收起都做完了）才显示；最多等约 1.2 秒。
+        func scheduleReveal(in view: UITextView) {
+            guard revealStage == 0 else { return }
+            revealStage = 1
+            revealTicks = 0
+            revealStable = 0
+            revealLastOffset = view.contentOffset
+            revealLastSize = view.bounds.size
+            revealTick(view)
+        }
+
+        private func revealTick(_ view: UITextView) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self, weak view] in
+                guard let self, let view, self.revealStage == 1 else { return }
+                self.revealTicks += 1
+                let offset = view.contentOffset
+                let size = view.bounds.size
+                if offset == self.revealLastOffset, size == self.revealLastSize, self.pendingRestorePosition == nil {
+                    self.revealStable += 1
+                } else {
+                    self.revealStable = 0
+                }
+                self.revealLastOffset = offset
+                self.revealLastSize = size
+                if self.revealStable >= 4 || self.revealTicks >= 75 {
+                    self.revealNow(view)
+                } else {
+                    self.revealTick(view)
+                }
+            }
+        }
+
+        private func revealNow(_ view: UITextView) {
+            guard revealStage != 2 else { return }
+            revealStage = 2
+            UIView.animate(withDuration: 0.12, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) { view.alpha = 1 }
+            // 告诉开书动画「第一页已经停在正确位置」，这时才拿掉动画层。
+            Task { @MainActor in ReaderOpenSignal.ready = true }
+        }
         var lastChapterTurnToken: Int?
         private weak var chapterTurnSnapshot: UIView?
 

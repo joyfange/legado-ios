@@ -79,7 +79,14 @@ struct FileManagementView: View {
     private var networkBooks: [Book] {
         library.books.filter { $0.origin != "local" && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }
     }
-    private func book(for url: URL) -> Book? { localBooks.first { $0.bookUrl == url.absoluteString } }
+    private func book(for url: URL) -> Book? {
+        if let exact = localBooks.first(where: { $0.bookUrl == url.absoluteString }) { return exact }
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path.precomposedStringWithCanonicalMapping
+        return localBooks.first { book in
+            guard let other = URL(string: book.bookUrl), other.isFileURL else { return false }
+            return other.standardizedFileURL.resolvingSymlinksInPath().path.precomposedStringWithCanonicalMapping == path
+        }
+    }
     private func filename(for url: URL) -> String {
         guard let book = book(for: url), !book.originName.isEmpty else { return url.lastPathComponent }
         return book.originName
@@ -92,8 +99,19 @@ struct FileManagementView: View {
             }
     }
     private var missingBooks: [Book] {
-        let available = Set(model.files.map(\.url.absoluteString))
-        return localBooks.filter { !available.contains($0.bookUrl) && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }
+        // 按真实路径比，不按地址字符串比：同一个文件的地址可能百分号编码不同（全角冒号、空格等）、
+        // /private/var 和 /var 不同、Unicode 组合方式不同，书明明能打开却被列进「文件已丢失」。
+        func key(_ url: URL) -> String {
+            url.standardizedFileURL.resolvingSymlinksInPath().path.precomposedStringWithCanonicalMapping
+        }
+        let available = Set(model.files.map { key($0.url) })
+        return localBooks.filter { book in
+            guard query.isEmpty || book.name.localizedCaseInsensitiveContains(query) else { return false }
+            guard let url = URL(string: book.bookUrl) ?? URL(string: book.bookUrl.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ""),
+                  url.isFileURL else { return true }
+            if available.contains(key(url)) { return false }
+            return !FileManager.default.fileExists(atPath: url.path)
+        }
     }
 
     private var fileList: some View {

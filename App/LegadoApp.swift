@@ -149,9 +149,14 @@ extension LegadoApp {
     nonisolated static func stageIncomingBook(_ url: URL) -> URL? {
         var staged: URL?
         var coordinationError: NSError?
-        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: url, options: [], error: &coordinationError) { readable in
-            let ext = readable.pathExtension.lowercased()
-            let kind = ["epub", "txt"].contains(ext) ? ext : sniffBookKind(readable)
+        // EPUB 有时是「文件夹包」（org.idpf.epub-folder，比如从「图书」导出或在「文件」里解压过的）：
+        // 按上传方式读取，系统会先把文件夹打成 zip 再给我们。
+        let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: url, options: isDirectory ? [.forUploading] : [],
+                                                         error: &coordinationError) { readable in
+            let ext = url.pathExtension.lowercased()
+            let kind = isDirectory ? (ext == "epub" ? "epub" : nil)
+                : (["epub", "txt"].contains(ext) ? ext : sniffBookKind(readable))
             guard let kind else { return }
             let folder = FileManager.default.temporaryDirectory
                 .appendingPathComponent("IncomingBooks", isDirectory: true)
@@ -188,6 +193,7 @@ extension LegadoApp {
                 if ["epub", "txt"].contains(url.pathExtension.lowercased()) {
                     // 明明是书却读不出来（没有权限、文件还没下载完等）：告诉用户，不再悄无声息。
                     importTrace("读取失败 \(url.path)")
+                    Self.discardInboxCopy(url)
                     sourceLibrary.notice = .init(kind: .error, title: "导入失败",
                                                  detail: "读不到「\(url.lastPathComponent)」，请在原来的 App 里等文件下载完再分享一次。")
                     return
@@ -217,19 +223,40 @@ extension LegadoApp {
         await bookLibrary.ensureLoaded()
         bookLibrary.clearError()
         await bookLibrary.importPickedLocalFiles([LocalBookImportFile(url: staged)])
-        let failed = bookLibrary.errorMessage != nil
+        let failure = bookLibrary.errorMessage
+        let failed = failure != nil
+        // 只用一个提示说结果（之前书架的「本地书导入失败」弹窗也会再弹一次）。
+        bookLibrary.clearError()
         let title = staged.deletingPathExtension().lastPathComponent
-        importTrace(failed ? "导入失败 \(bookLibrary.errorMessage ?? "")" : "导入成功 \(staged.lastPathComponent)")
+        importTrace(failed ? "导入失败 \(failure ?? "")" : "导入成功 \(staged.lastPathComponent)")
         sourceLibrary.notice = .init(kind: failed ? .error : .success,
                                      title: failed ? "导入失败" : "《\(title)》已加入书架",
-                                     detail: bookLibrary.errorMessage ?? "可以在书架里打开阅读")
-        // 系统放进本应用 Documents / tmp Inbox 的副本已经复制进书库，删掉，避免堆积、下次又导入一遍（别的应用里的原文件不动）。
-        guard !failed else { return }
-        let path = original.standardizedFileURL.resolvingSymlinksInPath().path
-        let inboxes = [FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
-                       FileManager.default.temporaryDirectory]
-            .compactMap { $0?.standardizedFileURL.resolvingSymlinksInPath().path }
-        if inboxes.contains(where: { path.hasPrefix($0) }) { try? FileManager.default.removeItem(at: original) }
+                                     detail: failure ?? "可以在书架里打开阅读")
+        // 系统放进本应用 Inbox 的副本：成功失败都删掉。以前导入失败的副本留在 Inbox 里，
+        // 每次打开应用都被重新扫到、再失败、再弹一次提示（别的应用里的原文件不动）。
+        Self.discardInboxCopy(original)
+    }
+
+    /// 系统「用其他应用打开」时放进本应用的副本（Documents/Inbox、tmp/…-Inbox）删掉；别处的文件不动。
+    nonisolated static func discardInboxCopy(_ url: URL) {
+        guard url.isFileURL else { return }
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        let fm = FileManager.default
+        var inboxes: [String] = []
+        if let documents = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+            inboxes.append(documents.appendingPathComponent("Inbox", isDirectory: true).standardizedFileURL.resolvingSymlinksInPath().path)
+        }
+        let tmp = fm.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+        let parent = (path as NSString).deletingLastPathComponent
+        let inTmpInbox = parent.hasPrefix(tmp) && ((parent as NSString).lastPathComponent.hasSuffix("-Inbox")
+                                                    || (parent as NSString).lastPathComponent == "Inbox")
+        if inTmpInbox || inboxes.contains(where: { path.hasPrefix($0 + "/") }) { try? fm.removeItem(at: url) }
+    }
+
+    /// 「墨卷阅读」文件夹里导入失败过的文件（名字 + 大小 + 修改时间）：不再每次打开都重试、弹提示。
+    nonisolated static func failedDropKey(_ url: URL) -> String {
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        return "\(url.lastPathComponent)|\(values?.fileSize ?? 0)|\(Int(values?.contentModificationDate?.timeIntervalSince1970 ?? 0))"
     }
 }
 
@@ -312,6 +339,8 @@ extension LegadoApp {
             }
         }
         candidates = candidates.filter { !OpenedURLInbox.inFlight.contains($0.standardizedFileURL.path) }
+        let knownFailures = Set(UserDefaults.standard.stringArray(forKey: "importDroppedFailures") ?? [])
+        candidates = candidates.filter { !knownFailures.contains(Self.failedDropKey($0)) }
         guard !candidates.isEmpty else { return }
         importTrace("扫描到待导入文件 \(candidates.map(\.lastPathComponent).joined(separator: ","))")
         // 稍等一下：从别的应用打开文件时 onOpenURL 往往紧跟着回到前台到来，让它先认领。
@@ -322,15 +351,32 @@ extension LegadoApp {
         guard !candidates.isEmpty else { return }
         await bookLibrary.ensureLoaded()
         var added: [String] = []
+        var failures: [String] = []
         for url in candidates {
             guard OpenedURLInbox.claim(url) else { continue }
             bookLibrary.clearError()
             await bookLibrary.importPickedLocalFiles([LocalBookImportFile(url: url)])
-            if bookLibrary.errorMessage == nil {
+            if let message = bookLibrary.errorMessage {
+                failures.append(message)
+                importTrace("导入失败 \(message)")
+                // 失败也只提示这一次：Inbox 里的副本删掉；「墨卷阅读」文件夹里的文件是用户自己放的，不删，记下来不再重试。
+                let key = Self.failedDropKey(url)
+                Self.discardInboxCopy(url)
+                if FileManager.default.fileExists(atPath: url.path) {
+                    var stored = UserDefaults.standard.stringArray(forKey: "importDroppedFailures") ?? []
+                    stored.append(key)
+                    UserDefaults.standard.set(Array(stored.suffix(200)), forKey: "importDroppedFailures")
+                }
+            } else {
                 added.append(url.deletingPathExtension().lastPathComponent)
                 // 已复制进书库，移走原文件，避免下次再导入一遍。
                 try? fm.removeItem(at: url)
             }
+        }
+        bookLibrary.clearError()
+        if !failures.isEmpty {
+            sourceLibrary.notice = .init(kind: .error, title: "导入失败", detail: failures.joined(separator: "\n"))
+            return
         }
         guard !added.isEmpty else { return }
         sourceLibrary.notice = .init(kind: .success,
@@ -346,6 +392,17 @@ final class LegadoAppDelegate: NSObject, UIApplicationDelegate {
         importTrace("应用收到文件 \(url.lastPathComponent) 来自 \(options[.sourceApplication] as? String ?? "?")")
         Task { @MainActor in OpenedURLInbox.post([url]) }
         return true
+    }
+
+    /// 冷启动时别的应用送来的文件放在场景连接参数里：这里先记下来（不改场景配置，仍交给 SwiftUI），
+    /// SwiftUI 的 onOpenURL 万一没转过来，界面准备好后照样导入；两边都送到时按地址去重。
+    func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession,
+                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let urls = options.urlContexts.map(\.url)
+        let docs = options.userActivities.count
+        importTrace("场景连接 文件\(urls.count) 个\(urls.isEmpty ? "" : "：" + urls.map(\.lastPathComponent).joined(separator: ","))\(docs > 0 ? " 活动\(docs)" : "")")
+        if !urls.isEmpty { Task { @MainActor in OpenedURLInbox.post(urls) } }
+        return connectingSceneSession.configuration
     }
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {

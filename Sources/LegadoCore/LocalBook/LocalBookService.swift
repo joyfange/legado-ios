@@ -280,7 +280,7 @@ public struct LocalBookService: Sendable {
             let probe = try handle.read(upToCount: 512_000) ?? Data()
             encoding = try decode(probe).encoding
         }
-        let content = (String(data: contentData, encoding: encoding) ?? "")
+        let content = (String(data: contentData, encoding: encoding) ?? Self.lossyDecode(contentData, encoding: encoding) ?? "")
             .replacingOccurrences(of: #"^[\n\s]+"#, with: "　　", options: .regularExpression)
         return .init(title: chapter.title, content: content, pagesVisited: 1)
     }
@@ -319,6 +319,15 @@ public struct LocalBookService: Sendable {
             if let value = String(data: data, encoding: encoding), isPlausible(value) {
                 return (stripBOM(value), name, encoding, bomLength(in: data, encoding: encoding))
             }
+            // 只读了开头一段来判断编码时，末尾可能正好切在一个双字节汉字（GB18030 / Big5）中间，
+            // 整段就解不出来、报「无法识别 TXT 编码」。去掉末尾 1～3 个字节再试一次。
+            if encoding != .utf16, data.count > 8 {
+                for trim in 1...3 {
+                    if let value = String(data: data.dropLast(trim), encoding: encoding), isPlausible(value), !value.isEmpty {
+                        return (stripBOM(value), name, encoding, bomLength(in: data, encoding: encoding))
+                    }
+                }
+            }
             // A bounded probe can end halfway through a UTF-8 scalar. Keep
             // UTF-8 as the selected charset instead of misclassifying the
             // truncated probe as UTF-16 and producing unreadable chapters.
@@ -332,7 +341,44 @@ public struct LocalBookService: Sendable {
                 }
             }
         }
+        // 最后兜底：文件里夹着少量坏字节（下载不完整、拼接过的文本）时，按坏字节最少的编码容错读取，
+        // 而不是整本拒绝导入。坏字节超过 1% 才认为确实不是文本。
+        var best: (name: String, encoding: String.Encoding, text: String, bad: Int)?
+        for (name, encoding) in [("UTF-8", String.Encoding.utf8), ("GB18030", .gb18030), ("Big5", .big5)] {
+            guard let text = Self.lossyDecode(data, encoding: encoding) else { continue }
+            let bad = text.unicodeScalars.reduce(into: 0) { if $1 == "\u{FFFD}" { $0 += 1 } }
+            if best == nil || bad < best!.bad { best = (name, encoding, text, bad) }
+        }
+        if let best, best.bad * 100 <= max(best.text.unicodeScalars.count, 1), isPlausible(best.text) {
+            return (stripBOM(best.text), best.name, best.encoding, bomLength(in: data, encoding: best.encoding))
+        }
         throw LocalBookError.unreadableEncoding
+    }
+
+    /// 容错解码：坏字节换成 U+FFFD。CFString 的有损转换按编码逐字节跳过解不了的部分。
+    static func lossyDecode(_ data: Data, encoding: String.Encoding) -> String? {
+        if encoding == .utf8 { return String(decoding: data, as: UTF8.self) }
+        var result = ""
+        var index = data.startIndex
+        let end = data.endIndex
+        // 一段段解：能解的整段解，解不了的那个字节换成替换符，接着往后。
+        while index < end {
+            var length = min(4096, end - index)
+            var decoded: String?
+            while length > 0 {
+                if let text = String(data: data[index..<(index + length)], encoding: encoding) { decoded = text; break }
+                length = length > 8 ? length / 2 : length - 1
+            }
+            if let decoded, length > 0 {
+                result += decoded
+                index += length
+            } else {
+                result += "\u{FFFD}"
+                index += 1
+            }
+            if result.unicodeScalars.count > 2_000_000 { break }
+        }
+        return result
     }
 
     private func chapters(
@@ -634,7 +680,7 @@ public struct LocalBookService: Sendable {
                 chapters[index].wordCount = ""
                 continue
             }
-            let text = String(data: data.subdata(in: start..<end), encoding: encoding) ?? ""
+            let text = String(data: data.subdata(in: start..<end), encoding: encoding) ?? Self.lossyDecode(data.subdata(in: start..<end), encoding: encoding) ?? ""
             let count = text.utf16.count
             chapters[index].wordCount = wordCountFormat(count)
             total += count

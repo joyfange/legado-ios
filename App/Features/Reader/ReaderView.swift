@@ -1226,8 +1226,10 @@ struct ReaderView: View {
     /// 开书动画可以收尾了：正文有了，或本章已读完（出错 / 空章节 / 媒体页），EPUB 原版由排好第一页时另行通知。
     private var openReady: Bool {
         if usesOriginalEPUB { return false }
-        return !model.content.isEmpty || model.currentMediaURL != nil
-            || (model.hasLoadedCurrentChapter && !model.isLoading)
+        if model.currentMediaURL != nil { return true }
+        // 分页阅读的正文由正文视图自己报告（跳到阅读位置、稳定之后），这里不抢先报，否则动画层拿掉时还在跳页。
+        if !model.content.isEmpty { return pageAnimation == 3 }
+        return model.hasLoadedCurrentChapter && !model.isLoading
     }
 
     private var readerDisplayText: String {
