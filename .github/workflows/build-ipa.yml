@@ -12,7 +12,7 @@ concurrency:
 jobs:
   ipa:
     name: 构建未签名 IPA
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
