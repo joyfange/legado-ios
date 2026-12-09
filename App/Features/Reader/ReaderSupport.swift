@@ -167,13 +167,14 @@ enum ReaderEdgeSwipePolicy {
         return frame
     }
 
-    /// 动画里那本书合上时的样子：书架上是封面就是这一块；仿真书架上立着的书只露出窄窄的书脊，
-    /// 就以书脊为中心、同样高度、按封面比例（3:4）画一本正面朝外的书——像把书从架上抽出来转向你再翻开，
-    /// 不会把封面压扁成一条。
-    static func bookFrame(for spineOrCover: CGRect) -> CGRect {
-        guard spineOrCover.height > 0, spineOrCover.width / spineOrCover.height < 0.5 else { return spineOrCover }
-        let width = spineOrCover.height * 0.72
-        return CGRect(x: spineOrCover.midX - width / 2, y: spineOrCover.minY, width: width, height: spineOrCover.height)
+    /// 动画里那本书合上时的样子：就是书架上这一块本身（封面或仿真书架上的书脊）。
+    /// 之前书脊会被换成以书脊为中心、按 3:4 画出的一整本封面，开合时那张封面出现在书脊旁边、压住别的书，
+    /// 落回书架时再「啪」地变回书脊，看着像封面在别的地方冒出来。现在从书脊长出来、缩回书脊，位置严丝合缝。
+    static func bookFrame(for spineOrCover: CGRect) -> CGRect { spineOrCover }
+
+    /// 仿真书架上立着的书（只露出窄窄的书脊）。
+    static func isSpine(_ frame: CGRect) -> Bool {
+        frame.height > 0 && frame.width / frame.height < 0.5
     }
 }
 
@@ -183,6 +184,11 @@ extension View {
     func readerCloseTarget(_ bookURL: String) -> some View {
         modifier(ReaderBookSourceCover(bookURL: bookURL))
     }
+}
+
+/// 开书动画等阅读页「第一页已经排好」的信号：开书时清零，阅读页正文（或出错、媒体页）就绪时置位。
+@MainActor enum ReaderOpenSignal {
+    static var ready = false
 }
 
 /// 开合书动画进行中要藏起来的书架封面。
@@ -296,13 +302,16 @@ enum ReaderBookTransitionMath {
     private let openRadius: CGFloat
     private let pageSize: CGSize
     private let backdropMaxAlpha: CGFloat
+    /// 书架上是封面时封面绕书脊翻开；是书脊时不翻（书脊不是封面），书脊在放大的头一段淡出、露出书页，合上时反过来。
+    private let flipsCover: Bool
 
     /// - page: 书页（打开时是纸色的视图，合上时是阅读页截图），按 `pageSize`（整屏）大小布局后再缩放。
     /// - cover: 封面图（封面图缓存里取不到时是书架上那一块的截图）。
     init(bounds: CGRect, closedFrame: CGRect, closedRadius: CGFloat, openFrame: CGRect, openRadius: CGFloat,
          page: UIView, pageSize: CGSize, cover: UIImage?,
-         backdropColor: UIColor, backdropMaxAlpha: CGFloat) {
+         backdropColor: UIColor, backdropMaxAlpha: CGFloat, flipsCover: Bool = true) {
         root = UIView(frame: bounds)
+        self.flipsCover = flipsCover
         root.backgroundColor = .clear
         root.isUserInteractionEnabled = false
         self.closedFrame = closedFrame
@@ -350,7 +359,8 @@ enum ReaderBookTransitionMath {
         if let image = cover?.cgImage ?? cover.flatMap(ReaderBookCoverImage.bitmap) {
             coverView.layer.contents = image
             coverView.layer.contentsScale = cover?.scale ?? UIScreen.main.scale
-            coverView.layer.contentsGravity = .resizeAspectFill
+            // 书脊截图跟着书一起拉伸（等比填满会只剩书脊中间一小块）。
+            coverView.layer.contentsGravity = flipsCover ? .resizeAspectFill : .resize
         } else {
             coverView.backgroundColor = UIColor(red: 0.14, green: 0.15, blue: 0.16, alpha: 1)
         }
@@ -373,7 +383,10 @@ enum ReaderBookTransitionMath {
         let scaleY = max(frame.height / max(pageSize.height, 1), 0.001)
         var cover = CATransform3DIdentity
         cover.m34 = -1 / 900
-        cover = CATransform3DRotate(cover, -ReaderBookTransitionMath.coverAngle(p), 0, 1, 0)
+        if flipsCover { cover = CATransform3DRotate(cover, -ReaderBookTransitionMath.coverAngle(p), 0, 1, 0) }
+        let coverOpacity = flipsCover ? ReaderBookTransitionMath.coverOpacity(p) : 1 - ReaderBookTransitionMath.phase(p, 0.04, 0.30)
+        let coverShadeOpacity = flipsCover ? ReaderBookTransitionMath.coverShade(p) : 0
+        let spineShadowOpacity = flipsCover ? ReaderBookTransitionMath.spineShadow(p) : 0
         let spineWidth = min(pageSize.width * 0.18, frame.width)
         return [
             (backdrop.layer, "opacity", NSNumber(value: Float(backdropMaxAlpha * ReaderBookTransitionMath.backdropAlpha(p)))),
@@ -389,17 +402,17 @@ enum ReaderBookTransitionMath {
             (pageShade.layer, "position", NSValue(cgPoint: center)),
             (spineShadow, "bounds", NSValue(cgRect: CGRect(x: 0, y: 0, width: spineWidth, height: frame.height))),
             (spineShadow, "position", NSValue(cgPoint: CGPoint(x: spineWidth / 2, y: frame.height / 2))),
-            (spineShadow, "opacity", NSNumber(value: Float(ReaderBookTransitionMath.spineShadow(p)))),
+            (spineShadow, "opacity", NSNumber(value: Float(spineShadowOpacity))),
             (coverContainer.layer, "bounds", NSValue(cgRect: size)),
             (coverContainer.layer, "position", NSValue(cgPoint: center)),
             (coverView.layer, "bounds", NSValue(cgRect: size)),
             (coverView.layer, "position", NSValue(cgPoint: CGPoint(x: 0, y: frame.height / 2))),
             (coverView.layer, "transform", NSValue(caTransform3D: cover)),
-            (coverView.layer, "opacity", NSNumber(value: Float(ReaderBookTransitionMath.coverOpacity(p)))),
+            (coverView.layer, "opacity", NSNumber(value: Float(coverOpacity))),
             (coverView.layer, "cornerRadius", NSNumber(value: Double(radius))),
             (coverShade, "bounds", NSValue(cgRect: size)),
             (coverShade, "position", NSValue(cgPoint: center.applying(CGAffineTransform(translationX: -frame.minX, y: -frame.minY)))),
-            (coverShade, "opacity", NSNumber(value: Float(ReaderBookTransitionMath.coverShade(p)))),
+            (coverShade, "opacity", NSNumber(value: Float(coverShadeOpacity))),
         ]
     }
 
@@ -491,6 +504,7 @@ enum ReaderBookTransitionMath {
     private static var window: UIWindow?
     private static var stage: ReaderBookStage?
     private static var generation = 0
+    private static var loading: UIView?
 
     /// 能播就播并返回 true（调用方随后不带动画地呈现阅读页）；书不在书架上可见时返回 false。
     @discardableResult
@@ -504,8 +518,12 @@ enum ReaderBookTransitionMath {
         finish()
         generation += 1
         let token = generation
+        ReaderOpenSignal.ready = false
         let bounds = keyWindow.bounds
-        let cover = ReaderBookCoverImage.image(for: coverAddress) ?? ReaderBookCoverImage.snapshot(of: closed, in: keyWindow)
+        let spine = ReaderCloseTargets.isSpine(closed)
+        // 书脊：用书架上这根书脊的截图（还没藏起来时截）；封面：封面图，缓存里没有时截书架上那一块。
+        let cover = spine ? ReaderBookCoverImage.snapshot(of: closed, in: keyWindow)
+            : (ReaderBookCoverImage.image(for: coverAddress) ?? ReaderBookCoverImage.snapshot(of: closed, in: keyWindow))
 
         let overlay = UIWindow(windowScene: scene)
         overlay.frame = bounds
@@ -522,7 +540,7 @@ enum ReaderBookTransitionMath {
                                     closedRadius: ReaderBookCoverImage.cornerRadius(for: book),
                                     openFrame: bounds, openRadius: 0,
                                     page: paper, pageSize: bounds.size, cover: cover,
-                                    backdropColor: paperColor, backdropMaxAlpha: 1)
+                                    backdropColor: paperColor, backdropMaxAlpha: 1, flipsCover: !spine)
         root.view.addSubview(stage.root)
         stage.apply(0)
         // 这一层先只有停在书架原位的那本书（和书架上的一模一样），其余透明、露出真实的书架。
@@ -551,16 +569,38 @@ enum ReaderBookTransitionMath {
         stage.play(from: 0, to: 1) {
             gate.animationDone = true
             reveal(gate, overlay: overlay, token: token)
+            // 书已经翻开铺满，正文还没好：稍等一下再浮出「加载中」（很快就好时不闪一下）。
+            guard !gate.contentShown else { return }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                guard token == generation, window === overlay, !gate.contentShown, loading == nil,
+                      let host = overlay.rootViewController?.view else { return }
+                let indicator = loadingView(on: paper.backgroundColor ?? .white)
+                indicator.center = CGPoint(x: host.bounds.midX, y: host.bounds.midY)
+                indicator.alpha = 0
+                host.addSubview(indicator)
+                loading = indicator
+                UIView.animate(withDuration: 0.2) { indicator.alpha = 1 }
+            }
         }
         Task { @MainActor in
             // 等阅读页出现（装上合书手势）后再等几帧让第一页画出来；读得慢时书停在翻开的纸上等它（最多约 3 秒），
             // 不再先露出空白的过渡页、返回箭头和加载圈。
             var waited = 0
-            while waited < 100, ReaderBookCloser.active?.isHostOnScreen != true {
+            while waited < 100, ReaderBookCloser.active?.isHostOnScreen != true, !ReaderOpenSignal.ready {
                 try? await Task.sleep(nanoseconds: 30_000_000)
                 waited += 1
             }
-            try? await Task.sleep(nanoseconds: 90_000_000)
+            // 再等正文真正排好（阅读页报告第一页好了），最多约 4 秒；动画播完还没好就在书页上显示「加载中」，
+            // 不再先露出一页空白、过一会儿才冒出正文。
+            var readyWait = 0
+            while readyWait < 130, !ReaderOpenSignal.ready, ReaderBookCloser.active?.isHostOnScreen == true,
+                  token == generation, window === overlay {
+                try? await Task.sleep(nanoseconds: 30_000_000)
+                readyWait += 1
+            }
+            // 排好后再等两三帧让第一页画到屏幕上，截下来的才是正文。
+            try? await Task.sleep(nanoseconds: 70_000_000)
             guard token == generation, window === overlay else { return }
             if ReaderBookCloser.active?.isHostOnScreen == true,
                let snapshot = topPresentedView(in: keyWindow)?.snapshotView(afterScreenUpdates: true) {
@@ -569,6 +609,8 @@ enum ReaderBookTransitionMath {
                 paper.addSubview(snapshot)
                 UIView.animate(withDuration: 0.16) { snapshot.alpha = 1 }
             }
+            loading?.removeFromSuperview()
+            loading = nil
             gate.contentShown = true
             reveal(gate, overlay: overlay, token: token)
         }
@@ -588,6 +630,26 @@ enum ReaderBookTransitionMath {
         } completion: { _ in
             if window === overlay { finish() }
         }
+    }
+
+    /// 书页上的「加载中」：小转圈加一行字，颜色跟着纸色深浅走。
+    private static func loadingView(on paper: UIColor) -> UIView {
+        var white: CGFloat = 1
+        paper.getWhite(&white, alpha: nil)
+        let ink = white < 0.5 ? UIColor.white : UIColor.black
+        let spinner = UIActivityIndicatorView(style: .medium)
+        spinner.color = ink.withAlphaComponent(0.7)
+        spinner.startAnimating()
+        let label = UILabel()
+        label.text = "加载中"
+        label.font = .preferredFont(forTextStyle: .caption1)
+        label.textColor = ink.withAlphaComponent(0.55)
+        let stack = UIStackView(arrangedSubviews: [spinner, label])
+        stack.axis = .vertical
+        stack.alignment = .center
+        stack.spacing = 8
+        stack.frame = CGRect(origin: .zero, size: stack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize))
+        return stack
     }
 
     private static func paperView(_ size: CGSize, _ color: UIColor, _ image: UIImage?) -> UIView {
@@ -612,6 +674,8 @@ enum ReaderBookTransitionMath {
     }
 
     static func finish() {
+        loading?.removeFromSuperview()
+        loading = nil
         if window != nil { ReaderBookTransitionState.shared.hiddenBookURL = nil }
         stage?.cancel()
         stage = nil
@@ -878,7 +942,9 @@ struct ReaderEdgeSwipeDismiss: UIViewControllerRepresentable {
                 return
             }
             // 封面：优先用和书架同一张封面图（清楚）；缓存里没有时截书架上那一块。
-            var cover = ReaderBookCoverImage.image(for: coverAddress)
+            let spine = ReaderCloseTargets.isSpine(target)
+            // 书脊不用封面图（缩回去的是书脊，不是封面），截书架上那根书脊。
+            var cover = spine ? nil : ReaderBookCoverImage.image(for: coverAddress)
             if cover == nil, let presenterView = host.presentingViewController?.view, presenterView.window != nil {
                 presenterView.layoutIfNeeded()
                 cover = ReaderBookCoverImage.snapshot(of: presenterView.convert(target, from: nil), in: presenterView,
@@ -895,7 +961,7 @@ struct ReaderEdgeSwipeDismiss: UIViewControllerRepresentable {
                                         openFrame: start, openRadius: startRadius,
                                         page: pageSnapshot, pageSize: bounds.size, cover: cover,
                                         backdropColor: fromFullScreen ? backdropColor : .black,
-                                        backdropMaxAlpha: fromFullScreen ? 1 : 0)
+                                        backdropMaxAlpha: fromFullScreen ? 1 : 0, flipsCover: !spine)
             window.addSubview(stage.root)
             stage.apply(1)
             hostView.alpha = 0

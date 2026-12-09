@@ -1854,6 +1854,8 @@ struct BookshelfReadView: View {
             }
         }
         .animation(.easeOut(duration: 0.25), value: model.errorMessage != nil)
+        // 打不开时让开书动画立刻收尾，直接露出出错页，不在书页上空等。
+        .onChange(of: model.errorMessage != nil) { if $0 { ReaderOpenSignal.ready = true } }
         // 整页垫一层阅读背景（含状态栏和底部横条区域），任何时候都不会露出白底。
         .background(ReaderOpeningBackdrop().ignoresSafeArea())
         .task {

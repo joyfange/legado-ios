@@ -354,6 +354,10 @@ struct ReaderView: View {
             )
             .frame(width: 0, height: 0)
         }
+        .background {
+            // 告诉开书动画「第一页已经能看了」：动画等到这时才截正文、拿掉动画层，中间显示加载中，不露空白页。
+            ReaderOpenReadyProbe(ready: openReady).frame(width: 0, height: 0)
+        }
         .statusBarHidden(hideStatusBar)
         // 编辑页眉页脚时，屏幕边缘的系统手势（下拉通知中心、上滑回主屏）先让给组件拖动。
         .readerDefersSystemGestures(tipEditor.editing)
@@ -1219,6 +1223,13 @@ struct ReaderView: View {
         (model.isPreviousWindowReady ? 1 : 0) | (model.isContinuationWindowReady ? 2 : 0)
     }
 
+    /// 开书动画可以收尾了：正文有了，或本章已读完（出错 / 空章节 / 媒体页），EPUB 原版由排好第一页时另行通知。
+    private var openReady: Bool {
+        if usesOriginalEPUB { return false }
+        return !model.content.isEmpty || model.currentMediaURL != nil
+            || (model.hasLoadedCurrentChapter && !model.isLoading)
+    }
+
     private var readerDisplayText: String {
         if !model.content.isEmpty { return model.content }
         if pageAnimation == 3 {
@@ -1921,6 +1932,7 @@ struct ReaderView: View {
             clickActions: { clickActions },
             onAction: { action in handleTapAction(action) },
             onPage: { page, total, progression in
+                ReaderOpenSignal.ready = true
                 // 重新打开正在（后台）朗读的书：排版好第一页后接上跟读和高亮（暂停中也显示读到哪一段）。
                 if !epubSpeechAttached, isReadingThisBookAloud, let reader = epubBridge.reader {
                     epubSpeechAttached = true
@@ -4983,4 +4995,16 @@ final class EPUBSpeechSession {
     var currentIndex = 0
     /// 换声音 / 换章重新开始时先停再读：这段时间不清除高亮。
     var pendingRestart = false
+}
+
+
+/// 把「阅读页第一页能看了」告诉开书动画（只置位，不清零：清零由开书时做）。
+private struct ReaderOpenReadyProbe: View {
+    let ready: Bool
+
+    var body: some View {
+        Color.clear
+            .onAppear { if ready { ReaderOpenSignal.ready = true } }
+            .onChange(of: ready) { if $0 { ReaderOpenSignal.ready = true } }
+    }
 }

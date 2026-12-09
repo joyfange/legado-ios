@@ -113,7 +113,10 @@ struct LegadoApp: App {
                 .onReceive(NotificationCenter.default.publisher(for: OpenedURLInbox.notification)) { _ in
                     Task { for url in OpenedURLInbox.drain() { await handleOpened(url) } }
                 }
+                // 别的应用送来的文件一律交给现有这个窗口（不另开窗口、不丢掉）。
+                .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         }
+        .handlesExternalEvents(matching: ["*"])
     }
 }
 
