@@ -385,7 +385,33 @@ extension LegadoApp {
     }
 }
 
+/// UIKit 层的场景代理：冷启动（连接参数）和运行中（openURLContexts）送来的文件都记日志并交给导入队列。
+final class LegadoSceneDelegate: NSObject, UIWindowSceneDelegate {
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        let urls = connectionOptions.urlContexts.map(\.url)
+        let source = connectionOptions.sourceApplication ?? "?"
+        importTrace("场景连接 文件\(urls.count) 个 来自 \(source) 活动\(connectionOptions.userActivities.count) 文档\(connectionOptions.urlContexts.map { $0.options.openInPlace ? "原地" : "副本" }.joined(separator: ","))\(urls.isEmpty ? "" : "：" + urls.map(\.lastPathComponent).joined(separator: ","))")
+        if !urls.isEmpty { Task { @MainActor in OpenedURLInbox.post(urls) } }
+    }
+
+    func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+        let urls = URLContexts.map(\.url)
+        importTrace("场景收到文件 \(urls.map(\.lastPathComponent).joined(separator: ","))")
+        Task { @MainActor in OpenedURLInbox.post(urls) }
+    }
+}
+
 final class LegadoAppDelegate: NSObject, UIApplicationDelegate {
+    /// 场景配置：每次新建一份（不能读 session.configuration，那会再回调这里、无限递归白屏），
+    /// 只挂上自己的场景代理，窗口仍由 SwiftUI 建。场景代理在 UIKit 层直接收文件（和 Origo X 一样），
+    /// SwiftUI 的 onOpenURL 没转过来也能导入；两边都到时按地址去重。
+    func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession,
+                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let configuration = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        configuration.delegateClass = LegadoSceneDelegate.self
+        return configuration
+    }
+
     /// 不再自定义场景代理（和 Yuedu-reader 一样完全交给 SwiftUI，文件走 onOpenURL）；
     /// 系统万一走老的应用级入口送文件，这里也收下。
     func application(_ application: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
@@ -398,6 +424,7 @@ final class LegadoAppDelegate: NSObject, UIApplicationDelegate {
     /// SwiftUI 的 onOpenURL 万一没转过来，界面准备好后照样导入；两边都送到时按地址去重。
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         LegadoCrashLog.install()
+        importTrace("启动参数 \((launchOptions ?? [:]).keys.map(\.rawValue).sorted().joined(separator: ","))")
         if let url = launchOptions?[.url] as? URL {
             importTrace("启动参数带文件 \(url.lastPathComponent)")
             Task { @MainActor in OpenedURLInbox.post([url]) }

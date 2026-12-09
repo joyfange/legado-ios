@@ -16,18 +16,38 @@
 	<array>
 		<dict>
 			<key>CFBundleTypeName</key>
-			<string>电子书与书源</string>
+			<string>墨卷电子书</string>
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>LSHandlerRank</key>
 			<string>Alternate</string>
 			<key>LSItemContentTypes</key>
 			<array>
-				<string>org.idpf.epub-container</string>
-				<string>org.idpf.epub-folder</string>
-				<string>com.apple.ibooks.epub</string>
 				<string>public.plain-text</string>
+				<string>org.idpf.epub-container</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>墨卷书源</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
 				<string>public.json</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>墨卷压缩包</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
 				<string>public.zip-archive</string>
 			</array>
 		</dict>
@@ -132,8 +152,8 @@
 		<dict>
 			<key>UTTypeConformsTo</key>
 			<array>
-				<string>public.zip-archive</string>
-				<string>public.composite-content</string>
+				<string>public.data</string>
+				<string>public.archive</string>
 			</array>
 			<key>UTTypeDescription</key>
 			<string>EPUB 电子书</string>
@@ -146,9 +166,7 @@
 					<string>epub</string>
 				</array>
 				<key>public.mime-type</key>
-				<array>
-					<string>application/epub+zip</string>
-				</array>
+				<string>application/epub+zip</string>
 			</dict>
 		</dict>
 	</array>
