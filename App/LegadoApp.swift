@@ -396,15 +396,6 @@ final class LegadoAppDelegate: NSObject, UIApplicationDelegate {
 
     /// 冷启动时别的应用送来的文件放在场景连接参数里：这里先记下来（不改场景配置，仍交给 SwiftUI），
     /// SwiftUI 的 onOpenURL 万一没转过来，界面准备好后照样导入；两边都送到时按地址去重。
-    func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession,
-                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
-        let urls = options.urlContexts.map(\.url)
-        let docs = options.userActivities.count
-        importTrace("场景连接 文件\(urls.count) 个\(urls.isEmpty ? "" : "：" + urls.map(\.lastPathComponent).joined(separator: ","))\(docs > 0 ? " 活动\(docs)" : "")")
-        if !urls.isEmpty { Task { @MainActor in OpenedURLInbox.post(urls) } }
-        return connectingSceneSession.configuration
-    }
-
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         LegadoCrashLog.install()
         if let url = launchOptions?[.url] as? URL {
