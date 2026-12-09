@@ -105,7 +105,10 @@ struct LegadoApp: App {
                 }
                 // 从 Telegram、微信、文件等「用其他应用打开 / 分享」送来的文件和链接：onOpenURL（参考 Yuedu-reader），
                 // 再加场景代理（系统正式支持的方式，不再改写 SwiftUI 内部方法）和 Inbox 扫描两道兜底，按地址去重只导入一次。
-                .onOpenURL { url in Task { await handleOpened(url) } }
+                .onOpenURL { url in
+                    importTrace("onOpenURL \(url.isFileURL ? url.path : (url.scheme ?? ""))")
+                    Task { await handleOpened(url) }
+                }
                 .onReceive(NotificationCenter.default.publisher(for: OpenedURLInbox.notification)) { _ in
                     Task { for url in OpenedURLInbox.drain() { await handleOpened(url) } }
                 }
@@ -165,26 +168,27 @@ extension LegadoApp {
 
     @MainActor
     func handleOpened(_ url: URL) async {
-        LegadoCrashLog.mark("收到打开请求 \(url.isFileURL ? url.lastPathComponent : (url.scheme ?? ""))")
-        guard OpenedURLInbox.claim(url) else { return }
+        importTrace("收到打开请求 \(url.isFileURL ? url.lastPathComponent : (url.scheme ?? ""))")
+        guard OpenedURLInbox.claim(url) else { importTrace("重复送达，已在处理"); return }
         if url.isFileURL {
             // 整个导入期间保持安全作用域访问（原地打开的文件、文件提供方里的文件都需要），导入完才释放。
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             if !ThemeFileCodec.recognizes(url) {
                 let staged = await Task.detached(priority: .userInitiated) { Self.stageIncomingBook(url) }.value
+                importTrace(staged == nil ? "复制失败 \(url.path)" : "已复制 \(staged!.lastPathComponent)")
                 if let staged {
                     await importIncomingBook(staged, original: url)
                     return
                 }
                 if ["epub", "txt"].contains(url.pathExtension.lowercased()) {
                     // 明明是书却读不出来（没有权限、文件还没下载完等）：告诉用户，不再悄无声息。
-                    LegadoCrashLog.mark("读取失败 \(url.path)")
+                    importTrace("读取失败 \(url.path)")
                     sourceLibrary.notice = .init(kind: .error, title: "导入失败",
                                                  detail: "读不到「\(url.lastPathComponent)」，请在原来的 App 里等文件下载完再分享一次。")
                     return
                 }
-                LegadoCrashLog.mark("不是书：\(url.lastPathComponent)")
+                importTrace("不是书：\(url.lastPathComponent)")
             }
         }
         // 主题文件（.mjtheme，或旧版主题 JSON）：先预览再导入。
@@ -211,7 +215,7 @@ extension LegadoApp {
         await bookLibrary.importPickedLocalFiles([LocalBookImportFile(url: staged)])
         let failed = bookLibrary.errorMessage != nil
         let title = staged.deletingPathExtension().lastPathComponent
-        LegadoCrashLog.mark(failed ? "导入失败 \(bookLibrary.errorMessage ?? "")" : "导入成功 \(staged.lastPathComponent)")
+        importTrace(failed ? "导入失败 \(bookLibrary.errorMessage ?? "")" : "导入成功 \(staged.lastPathComponent)")
         sourceLibrary.notice = .init(kind: failed ? .error : .success,
                                      title: failed ? "导入失败" : "《\(title)》已加入书架",
                                      detail: bookLibrary.errorMessage ?? "可以在书架里打开阅读")
@@ -223,6 +227,12 @@ extension LegadoApp {
             .compactMap { $0?.standardizedFileURL.resolvingSymlinksInPath().path }
         if inboxes.contains(where: { path.hasPrefix($0) }) { try? FileManager.default.removeItem(at: original) }
     }
+}
+
+/// 外部导入的每一步同时写进运行轨迹和「诊断日志」（设置里能直接分享），导入没反应时能看出断在哪一步。
+func importTrace(_ step: String) {
+    LegadoCrashLog.mark(step)
+    DiagnosticLog.shared.record(category: "导入", message: step)
 }
 
 /// 场景代理收到的地址先放在这里，界面准备好后取走；同一地址几秒内只处理一次。
@@ -288,6 +298,7 @@ extension LegadoApp {
                     && (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
             }
         }
+        importTrace("扫描 Inbox：\(folders.map { $0.lastPathComponent }.joined(separator: ",")) 找到 \(candidates.count) 个")
         let busy = candidates.filter { OpenedURLInbox.inFlight.contains($0.standardizedFileURL.path) }
         if !busy.isEmpty {
             // 正在由 onOpenURL 导入的文件先跳过；它要是没导进来（副本还在），过一会儿再扫一次。
@@ -298,7 +309,7 @@ extension LegadoApp {
         }
         candidates = candidates.filter { !OpenedURLInbox.inFlight.contains($0.standardizedFileURL.path) }
         guard !candidates.isEmpty else { return }
-        LegadoCrashLog.mark("扫描到待导入文件 \(candidates.map(\.lastPathComponent).joined(separator: ","))")
+        importTrace("扫描到待导入文件 \(candidates.map(\.lastPathComponent).joined(separator: ","))")
         // 稍等一下：从别的应用打开文件时 onOpenURL 往往紧跟着回到前台到来，让它先认领。
         try? await Task.sleep(nanoseconds: 1_500_000_000)
         candidates = candidates.filter {
@@ -329,13 +340,13 @@ extension LegadoApp {
 final class LegadoSceneDelegate: NSObject, UIWindowSceneDelegate {
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
         let urls = connectionOptions.urlContexts.map(\.url)
-        LegadoCrashLog.mark("场景连接 文件数=\(urls.count) \(urls.map(\.lastPathComponent).joined(separator: ","))")
+        importTrace("场景连接 文件数=\(urls.count) \(urls.map(\.lastPathComponent).joined(separator: ","))")
         Task { @MainActor in OpenedURLInbox.post(urls) }
     }
 
     func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
         let urls = URLContexts.map(\.url)
-        LegadoCrashLog.mark("场景收到文件 \(urls.map(\.lastPathComponent).joined(separator: ","))")
+        importTrace("场景收到文件 \(urls.map(\.lastPathComponent).joined(separator: ","))")
         Task { @MainActor in OpenedURLInbox.post(urls) }
     }
 }
@@ -345,11 +356,18 @@ final class LegadoAppDelegate: NSObject, UIApplicationDelegate {
                      options: UIScene.ConnectionOptions) -> UISceneConfiguration {
         let configuration = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
         configuration.delegateClass = LegadoSceneDelegate.self
+        importTrace("建立场景 文件数=\(options.urlContexts.count)")
+        let urls = options.urlContexts.map(\.url)
+        if !urls.isEmpty { Task { @MainActor in OpenedURLInbox.post(urls) } }
         return configuration
     }
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         LegadoCrashLog.install()
+        if let url = launchOptions?[.url] as? URL {
+            importTrace("启动参数带文件 \(url.lastPathComponent)")
+            Task { @MainActor in OpenedURLInbox.post([url]) }
+        }
         // 手机上旧版存下的「反向竖屏」会让打开书时闪退，换成竖向。
         if UIDevice.current.userInterfaceIdiom == .phone, UserDefaults.standard.string(forKey: "screenOrientation") == "4" {
             UserDefaults.standard.set("1", forKey: "screenOrientation")
