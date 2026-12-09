@@ -1796,7 +1796,7 @@ final class EPUBTextSelectionOverlay: UIView {
 /// iOS 16 起的编辑菜单（UIEditMenuInteraction 的代理只能在 iOS 16 上声明，单独放一个类）。
 @available(iOS 16.0, *)
 @MainActor
-final class EPUBEditMenuDriver: NSObject, UIEditMenuInteractionDelegate {
+final class EPUBEditMenuDriver: NSObject, @preconcurrency UIEditMenuInteractionDelegate {
     weak var owner: EPUBTextSelectionOverlay?
     weak var interaction: UIEditMenuInteraction?
 
