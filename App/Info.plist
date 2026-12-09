@@ -88,6 +88,7 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>legado</string>
+				<string>mojuanimport</string>
 			</array>
 		</dict>
 	</array>

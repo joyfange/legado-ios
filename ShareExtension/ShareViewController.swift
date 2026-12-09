@@ -72,7 +72,7 @@ final class ShareViewController: UIViewController {
             }
             self.label.text = "已送到墨卷，正在打开…"
             let via = saved.isEmpty ? "pasteboard" : "group"
-            if let url = URL(string: "legado://import-shared?via=\(via)") { self.openHostApp(url) }
+            if let url = URL(string: "mojuanimport://import-shared?via=\(via)") { self.openHostApp(url) }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.finish() }
         }
     }

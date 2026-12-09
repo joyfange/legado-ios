@@ -64,6 +64,7 @@ struct LegadoApp: App {
                     // 冷启动时别的应用送来的文件：应用代理先收下，这里界面准备好后取走导入；
                     // 再扫一遍系统放副本的 Inbox（onOpenURL 和场景代理都没送到时的兜底）。
                     for url in OpenedURLInbox.drain() { await handleOpened(url) }
+                    Self.takeSharedPasteboardBook()
                     await importDroppedBooks()
                     await replaceRuleLibrary.load()
                     await readingActivity.load()
@@ -96,6 +97,8 @@ struct LegadoApp: App {
                         ShelfBackgroundRefresh.schedule()
                     case .active:
                         LegadoCrashLog.markActive()
+                        // 分享扩展经剪贴板送来的书（签名工具没给 App Group 时）：回到前台就取。
+                        Self.takeSharedPasteboardBook()
                         Task { await importDroppedBooks() }
                         // 回到前台：距上次检查超过 30 分钟就再查一次更新，追更的书能及时出红点。
                         if !sourceLibrary.sources.isEmpty {
@@ -179,7 +182,7 @@ extension LegadoApp {
     func handleOpened(_ url: URL) async {
         importTrace("收到打开请求 \(url.isFileURL ? url.lastPathComponent : (url.scheme ?? ""))")
         // 分享扩展「导入墨卷」送来的：文件已在 App Group 的 ShareInbox（或剪贴板），直接扫一遍导入。
-        if url.scheme?.lowercased() == "legado", url.host?.lowercased() == "import-shared" {
+        if ["legado", "mojuanimport"].contains(url.scheme?.lowercased() ?? ""), url.host?.lowercased() == "import-shared" {
             importTrace("分享扩展拉起 \(url.query ?? "")")
             Self.takeSharedPasteboardBook()
             await importDroppedBooks()
@@ -369,7 +372,7 @@ extension LegadoApp {
                     && (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
             }
         }
-        importTrace("扫描 Inbox：\(folders.map { $0.lastPathComponent }.joined(separator: ",")) 找到 \(candidates.count) 个")
+        importTrace("扫描 Inbox：\(folders.map { $0.lastPathComponent }.joined(separator: ",")) 找到 \(candidates.count) 个（App Group \(Self.sharedInboxURL() == nil ? "不可用" : "可用")）")
         let busy = candidates.filter { OpenedURLInbox.inFlight.contains($0.standardizedFileURL.path) }
         if !busy.isEmpty {
             // 正在由 onOpenURL 导入的文件先跳过；它要是没导进来（副本还在），过一会儿再扫一次。
