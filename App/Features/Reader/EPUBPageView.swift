@@ -1241,6 +1241,65 @@ final class EPUBPageView: UIView {
         return nil
     }
 
+    // MARK: - 选字
+
+    /// 正文区在页面上的位置（和 characterIndex / hit 同一套换算）。
+    private var textRect: CGRect {
+        part == .contentOnly
+            ? CGRect(x: geometry.contentRect.minX, y: 0, width: geometry.contentRect.width, height: geometry.contentRect.height)
+            : geometry.contentRect
+    }
+
+    /// 本页能选字吗（横排正文；竖排、整页图片不支持）。
+    var supportsSelection: Bool {
+        guard let page, page.fullPageImage == nil, page.frame == nil else { return false }
+        return !page.lines.isEmpty
+    }
+
+    /// 一段文字在本页上每一行的框（页面坐标）：高度就是这一行字的上沿到下沿，正好包住文字。
+    func selectionRects(for range: NSRange) -> [CGRect] {
+        guard supportsSelection, let page else { return [] }
+        let rect = textRect
+        var result: [CGRect] = []
+        for item in page.lines {
+            let part = NSIntersectionRange(item.range, range)
+            guard part.length > 0, let box = Self.box(of: part, in: item) else { continue }
+            result.append(box.offsetBy(dx: rect.minX, dy: rect.minY))
+        }
+        return result
+    }
+
+    /// 本页正文的文字范围（选字只在本页里选）。
+    var selectableRange: NSRange? {
+        guard supportsSelection, let page, let first = page.lines.first, let last = page.lines.last else { return nil }
+        var end = NSMaxRange(last.range)
+        if let text = layout?.content.text as NSString?, end > first.range.location, end <= text.length,
+           text.character(at: end - 1) == 0x0A { end -= 1 }
+        return NSRange(location: first.range.location, length: max(end - first.range.location, 0))
+    }
+
+    /// 拖动选择柄：离这个点最近的一行里、最近的字间位置（本章文字偏移）。
+    func caretIndex(near point: CGPoint) -> Int? {
+        guard supportsSelection, let page else { return nil }
+        let rect = textRect
+        let localY = point.y - rect.minY
+        var best: EPUBLaidLine?
+        var bestDistance = CGFloat.greatestFiniteMagnitude
+        for item in page.lines where item.range.length > 0 {
+            let top = item.baseline - item.ascent
+            let bottom = item.baseline + item.descent
+            let distance = localY < top ? top - localY : (localY > bottom ? localY - bottom : 0)
+            if distance < bestDistance { bestDistance = distance; best = item }
+        }
+        guard let item = best else { return nil }
+        let index = CTLineGetStringIndexForPosition(item.line, CGPoint(x: point.x - rect.minX - item.x, y: 0))
+        guard index != kCFNotFound else { return nil }
+        var upper = NSMaxRange(item.range)
+        if let text = layout?.content.text as NSString?, upper > item.range.location, upper <= text.length,
+           [0x0A, 0x2028].contains(text.character(at: upper - 1)) { upper -= 1 }
+        return min(max(index, item.range.location), upper)
+    }
+
     /// 页面坐标上的点按在哪个字上（长按替换用）：本章文字里的偏移；没按在字上返回 nil。
     func characterIndex(at point: CGPoint) -> Int? {
         guard let page, page.fullPageImage == nil, let layout else { return nil }

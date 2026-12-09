@@ -181,6 +181,16 @@ public enum EPUBPaginator {
         return breakAt
     }
 
+    /// 行首是一段带左右内边距的行内色块的开头、而且它前面没有可以加字距的字（段首）时，这一行要补上的左内边距。
+    static func unreservedLeadingPad(_ string: NSAttributedString, text: NSString, at location: Int, length: Int) -> CGFloat {
+        guard length > 0, location >= 0, location < string.length,
+              let box = string.attribute(EPUBAttribute.inlineBox, at: location, effectiveRange: nil) as? EPUBInlineBox,
+              box.paddingX > 0.3 else { return 0 }
+        // 前一个字在同一段（同一行或上一行）：排版时已经在它后面留了左内边距（reserveInlinePadding）。
+        if location > 0, text.character(at: location - 1) != 0x0A { return 0 }
+        return box.paddingX
+    }
+
     static func layoutLines(string: NSAttributedString, text: NSString, typesetter: CTTypesetter,
                             segment: NSRange, size: CGSize, publisherStyles: Bool = true) -> [EPUBPage] {
         var pages: [EPUBPage] = []
@@ -239,12 +249,15 @@ public enum EPUBPaginator {
                 var leading: CGFloat = 0
                 var width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
                 let trailing = CGFloat(CTLineGetTrailingWhitespaceWidth(line))
-                var x = indent
+                // 行首就是带内边距的行内色块（单独一行的「第一章」序号）：左内边距没法加在前一个字上（前面是换行），
+                // 排版宽度里只有右内边距，居中时整块偏左半个内边距、色块左边还会伸出去。这里把左内边距补进这一行。
+                let leadPad = Self.unreservedLeadingPad(string, text: text, at: range.location, length: range.length)
+                var x = indent + leadPad
                 switch metrics.alignment {
                 case .center:
-                    x += max((available - (width - trailing)) / 2, 0)
+                    x += max((available - (width - trailing) - leadPad) / 2, 0)
                 case .right:
-                    x += max(available - (width - trailing), 0)
+                    x += max(available - (width - trailing) - leadPad, 0)
                 case .justified, .natural, .left:
                     // 两端对齐：段末行、以强制换行结束的行不拉伸；内容太短（不到 6 成）也不拉伸，避免字距稀疏。
                     let endsWithBreak = range.length > 0 && text.character(at: NSMaxRange(range) - 1) == 0x2028

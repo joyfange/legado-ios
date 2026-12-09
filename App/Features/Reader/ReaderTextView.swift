@@ -34,6 +34,56 @@ final class ReaderLayoutTextView: UITextView {
     private var reportedSize = CGSize.zero
     private var reportedContentSize = CGSize.zero
 
+    // MARK: 选区贴着字
+    // 系统按整行行高画选区（行距、段距都算进去），选中的底色比字高出一大截、往下拖一截。
+    // 这里把每一块选区和光标收成这一行字本身的高度（字体的上沿到下沿），和参考应用一样正好包住文字。
+
+    private final class GlyphSelectionRect: UITextSelectionRect {
+        private let base: UITextSelectionRect
+        private let tight: CGRect
+        init(base: UITextSelectionRect, rect: CGRect) {
+            self.base = base
+            self.tight = rect
+            super.init()
+        }
+        override var rect: CGRect { tight }
+        override var writingDirection: NSWritingDirection { base.writingDirection }
+        override var containsStart: Bool { base.containsStart }
+        override var containsEnd: Bool { base.containsEnd }
+        override var isVertical: Bool { base.isVertical }
+    }
+
+    override func selectionRects(for range: UITextRange) -> [UITextSelectionRect] {
+        super.selectionRects(for: range).map { item in
+            guard let rect = glyphBox(for: item.rect) else { return item }
+            return GlyphSelectionRect(base: item, rect: rect)
+        }
+    }
+
+    override func caretRect(for position: UITextPosition) -> CGRect {
+        let rect = super.caretRect(for: position)
+        return glyphBox(for: rect) ?? rect
+    }
+
+    /// 一块选区（视图坐标）所在那一行字的上沿、下沿；算不出来时返回 nil（用系统的）。
+    private func glyphBox(for rect: CGRect) -> CGRect? {
+        guard !rect.isNull, !rect.isInfinite, rect.height > 2, textStorage.length > 0 else { return nil }
+        let inset = textContainerInset
+        let manager = layoutManager
+        let point = CGPoint(x: rect.midX - inset.left, y: rect.midY - inset.top)
+        let glyph = manager.glyphIndex(for: point, in: textContainer)
+        guard glyph < manager.numberOfGlyphs else { return nil }
+        let fragment = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        guard fragment.minY - 1 <= point.y, point.y <= fragment.maxY + 1 else { return nil }
+        let baseline = fragment.minY + manager.location(forGlyphAt: glyph).y
+        let character = min(manager.characterIndexForGlyph(at: glyph), textStorage.length - 1)
+        let glyphFont = textStorage.attribute(.font, at: character, effectiveRange: nil) as? UIFont ?? self.font ?? .systemFont(ofSize: 17)
+        let top = baseline - glyphFont.ascender
+        let bottom = baseline - glyphFont.descender
+        guard bottom - top > 2, bottom - top <= rect.height + 1 else { return nil }
+        return CGRect(x: rect.minX, y: top + inset.top, width: rect.width, height: bottom - top)
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         guard bounds.width > 0, bounds.height > 0,

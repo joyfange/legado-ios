@@ -247,6 +247,7 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     /// 排版设置或页面大小变了：清掉旧排版，同步排当前章，回到锚点所在的页。
     private func relayout(force: Bool) {
         guard let geometry else { return }
+        endSelection()
         let newTypesetting = makeTypesetting(geometry)
         if newTypesetting != typesetting {
             if newTypesetting.textTransform != typesetting?.textTransform {
@@ -510,6 +511,7 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     }
 
     private func setCurrent(_ ref: PageRef) {
+        if ref != current { endSelection() }
         let changedChapter = ref.spine != current.spine
         current = ref
         if let layout = layouts[ref.spine], layout.pages.indices.contains(ref.page) {
@@ -781,6 +783,8 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        // 选字期间：触摸交给选字层（点空白结束选字、拖选择柄），不翻页、不弹阅读菜单、不再长按。
+        if selectionOverlay != nil { return false }
         if gestureRecognizer === longPressGesture { return onLongPressText != nil && !isMenuShown() }
         if gestureRecognizer === panGesture {
             let velocity = panGesture.velocity(in: view)
@@ -852,9 +856,59 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
             // 表格：单元格的文字画在网格里，按单元格自己的文字取词，段落就是这个单元格。
             picked = Self.pick(in: hit.row.cells[hit.cell].text.string, at: hit.index)
         }
+        // 正文（横排）：和书源阅读页一样就地选字——选中按住的词，拖两头的选择柄改范围，菜单里拷贝 / 替换 / 查询 / 分享。
+        // 表格单元格、竖排还是直接弹「替换文字」。
+        if picked != nil, pageView.supportsSelection,
+           layout.content.attributedString.attribute(EPUBAttribute.tableRow, at: index, effectiveRange: nil) == nil,
+           let range = ReaderTextPick.wordRange(in: text, at: index) {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            beginSelection(in: pageView, range: range)
+            return
+        }
         guard let pick = picked else { return }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         onLongPressText(pick.word, pick.paragraph)
+    }
+
+    // MARK: - 就地选字
+
+    private var selectionOverlay: EPUBTextSelectionOverlay?
+
+    private func beginSelection(in pageView: EPUBPageView, range: NSRange) {
+        endSelection()
+        guard let limit = pageView.selectableRange else { return }
+        let clipped = NSIntersectionRange(range, limit)
+        guard clipped.length > 0 else { return }
+        let overlay = EPUBTextSelectionOverlay(frame: view.bounds, pageView: pageView, range: clipped, limit: limit)
+        overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        overlay.tintColor = view.tintColor
+        overlay.onDismiss = { [weak self] in self?.endSelection() }
+        overlay.onReplace = { [weak self] word, paragraph in
+            self?.endSelection()
+            self?.onLongPressText?(word, paragraph)
+        }
+        overlay.onLookup = { [weak self] word in
+            guard let self else { return }
+            self.present(UIReferenceLibraryViewController(term: word), animated: true)
+        }
+        overlay.onShare = { [weak self] word, rect in
+            guard let self else { return }
+            let activity = UIActivityViewController(activityItems: [word], applicationActivities: nil)
+            activity.popoverPresentationController?.sourceView = self.view
+            activity.popoverPresentationController?.sourceRect = rect
+            self.present(activity, animated: true)
+        }
+        view.addSubview(overlay)
+        selectionOverlay = overlay
+        overlay.showMenu()
+    }
+
+    /// 结束选字（点空白处、翻页、重新排版、菜单里做完操作）。
+    func endSelection() {
+        guard let overlay = selectionOverlay else { return }
+        selectionOverlay = nil
+        overlay.hideMenu()
+        overlay.removeFromSuperview()
     }
 
     /// 按住处的词（中文分词）和它所在的段落；按在空白、图片上返回 nil。
@@ -1459,5 +1513,299 @@ final class EPUBFootnoteController: UIViewController {
     @objc private func jumpTapped() {
         onJump()
         dismiss(animated: true)
+    }
+}
+
+
+// MARK: - EPUB 就地选字
+
+/// EPUB 正文的选字层：盖在阅读页上，画选区底色（正好包住文字）和两头的选择柄，弹出编辑菜单。
+/// 选字期间这一层接住所有触摸：点空白处结束选字，不会误翻页、弹出阅读菜单。
+@MainActor
+final class EPUBTextSelectionOverlay: UIView {
+    private weak var pageView: EPUBPageView?
+    private let text: NSString
+    private let limit: NSRange
+    private(set) var range: NSRange
+
+    var onDismiss: (() -> Void)?
+    var onReplace: ((String, String) -> Void)?
+    var onLookup: ((String) -> Void)?
+    var onShare: ((String, CGRect) -> Void)?
+
+    private let highlight = CAShapeLayer()
+    private let startHandle = Handle(isStart: true)
+    private let endHandle = Handle(isStart: false)
+    private var editMenu: AnyObject?
+    /// 拖动选择柄时手指和这一行中线的距离（手指按在柄的圆点上，不是按在字上）。
+    private var grabOffset: CGFloat = 0
+
+    init(frame: CGRect, pageView: EPUBPageView, range: NSRange, limit: NSRange) {
+        self.pageView = pageView
+        self.text = (pageView.layout?.content.text ?? "") as NSString
+        self.limit = limit
+        self.range = range
+        super.init(frame: frame)
+        backgroundColor = .clear
+        highlight.fillRule = .nonZero
+        layer.addSublayer(highlight)
+        for handle in [startHandle, endHandle] {
+            addSubview(handle)
+            handle.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(dragHandle(_:))))
+        }
+        addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped(_:))))
+        if #available(iOS 16.0, *) {
+            let driver = EPUBEditMenuDriver(owner: self)
+            let interaction = UIEditMenuInteraction(delegate: driver)
+            addInteraction(interaction)
+            driver.interaction = interaction
+            editMenu = driver
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func tintColorDidChange() {
+        super.tintColorDidChange()
+        refresh()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        refresh()
+    }
+
+    // MARK: 画选区
+
+    private var lineRects: [CGRect] {
+        guard let pageView else { return [] }
+        return pageView.selectionRects(for: range).map { pageView.convert($0, to: self) }
+    }
+
+    private func refresh() {
+        let rects = lineRects
+        let path = UIBezierPath()
+        for rect in rects { path.append(UIBezierPath(rect: rect)) }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        highlight.path = path.cgPath
+        highlight.fillColor = tintColor.withAlphaComponent(0.26).cgColor
+        CATransaction.commit()
+        startHandle.color = tintColor
+        endHandle.color = tintColor
+        if let first = rects.first {
+            startHandle.place(line: CGRect(x: first.minX, y: first.minY, width: 0, height: first.height))
+        }
+        if let last = rects.last {
+            endHandle.place(line: CGRect(x: last.maxX, y: last.minY, width: 0, height: last.height))
+        }
+        startHandle.isHidden = rects.isEmpty
+        endHandle.isHidden = rects.isEmpty
+    }
+
+    // MARK: 触摸
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        // 选择柄的触摸区比画出来的大：先看柄，两个都碰到时取近的那个。
+        let candidates = [startHandle, endHandle].filter { !$0.isHidden && $0.frame.contains(point) }
+        if let nearest = candidates.min(by: { distance($0.anchor, point) < distance($1.anchor, point) }) { return nearest }
+        return super.hitTest(point, with: event)
+    }
+
+    private func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat { hypot(a.x - b.x, a.y - b.y) }
+
+    @objc private func tapped(_ gesture: UITapGestureRecognizer) {
+        onDismiss?()
+    }
+
+    @objc private func dragHandle(_ gesture: UIPanGestureRecognizer) {
+        guard let handle = gesture.view as? Handle, let pageView else { return }
+        let point = gesture.location(in: self)
+        switch gesture.state {
+        case .began:
+            hideMenu()
+            grabOffset = handle.lineMidY - point.y
+        case .changed:
+            let target = pageView.convert(CGPoint(x: point.x, y: point.y + grabOffset), from: self)
+            guard let caret = pageView.caretIndex(near: target) else { return }
+            let lower = limit.location
+            let upper = NSMaxRange(limit)
+            var start = range.location
+            var end = NSMaxRange(range)
+            if handle.isStart {
+                start = min(max(caret, lower), end - 1)
+            } else {
+                end = max(min(caret, upper), start + 1)
+            }
+            // 不把一个字（代理对、组合字符）劈开。
+            start = text.rangeOfComposedCharacterSequence(at: min(start, max(text.length - 1, 0))).location
+            if end < text.length { end = max(text.rangeOfComposedCharacterSequence(at: end).location, start + 1) }
+            let updated = NSRange(location: start, length: max(end - start, 1))
+            if updated != range {
+                range = updated
+                refresh()
+                UISelectionFeedbackGenerator().selectionChanged()
+            }
+        case .ended, .cancelled:
+            showMenu()
+        default:
+            break
+        }
+    }
+
+    // MARK: 菜单
+
+    private var selectedText: String {
+        guard NSMaxRange(range) <= text.length else { return "" }
+        return Self.clean(text.substring(with: range))
+    }
+
+    private var paragraph: String {
+        guard range.location < text.length else { return selectedText }
+        let value = Self.clean(text.substring(with: text.paragraphRange(for: NSRange(location: range.location, length: 0))))
+        return value.isEmpty ? selectedText : value
+    }
+
+    private static func clean(_ value: String) -> String {
+        value.replacingOccurrences(of: "\u{FFFC}", with: "").replacingOccurrences(of: "\u{2028}", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 菜单指向的位置：选区第一行的上沿中间。
+    private var menuAnchor: CGRect {
+        let rects = lineRects
+        guard let first = rects.first else { return CGRect(x: bounds.midX, y: bounds.midY, width: 1, height: 1) }
+        return rects.dropFirst().reduce(first) { $0.union($1) }
+    }
+
+    func showMenu() {
+        let anchor = menuAnchor
+        if #available(iOS 16.0, *), let driver = editMenu as? EPUBEditMenuDriver, let interaction = driver.interaction {
+            interaction.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: CGPoint(x: anchor.midX, y: anchor.minY)))
+        } else {
+            _ = becomeFirstResponder()
+            let menu = UIMenuController.shared
+            menu.menuItems = [
+                UIMenuItem(title: "拷贝", action: #selector(epubCopy(_:))),
+                UIMenuItem(title: "替换", action: #selector(epubReplace(_:))),
+                UIMenuItem(title: "查询", action: #selector(epubLookup(_:))),
+                UIMenuItem(title: "分享", action: #selector(epubShare(_:))),
+            ]
+            menu.showMenu(from: self, rect: anchor)
+        }
+    }
+
+    func hideMenu() {
+        if #available(iOS 16.0, *), let driver = editMenu as? EPUBEditMenuDriver {
+            driver.interaction?.dismissMenu()
+        } else {
+            UIMenuController.shared.hideMenu(from: self)
+        }
+    }
+
+    /// 菜单里的几项（iOS 16 起的编辑菜单用）。
+    func menuActions() -> [UIMenuElement] {
+        [
+            UIAction(title: "拷贝", image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in self?.epubCopy(nil) },
+            UIAction(title: "替换", image: UIImage(systemName: "arrow.left.arrow.right")) { [weak self] _ in self?.epubReplace(nil) },
+            UIAction(title: "查询", image: UIImage(systemName: "character.book.closed")) { [weak self] _ in self?.epubLookup(nil) },
+            UIAction(title: "分享", image: UIImage(systemName: "square.and.arrow.up")) { [weak self] _ in self?.epubShare(nil) },
+        ]
+    }
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        [#selector(epubCopy(_:)), #selector(epubReplace(_:)), #selector(epubLookup(_:)), #selector(epubShare(_:))].contains(action)
+    }
+
+    @objc func epubCopy(_ sender: Any?) {
+        UIPasteboard.general.string = selectedText
+        onDismiss?()
+    }
+
+    @objc func epubReplace(_ sender: Any?) {
+        let word = selectedText
+        guard !word.isEmpty else { onDismiss?(); return }
+        onReplace?(word, paragraph)
+    }
+
+    @objc func epubLookup(_ sender: Any?) {
+        let word = selectedText
+        onDismiss?()
+        guard !word.isEmpty else { return }
+        onLookup?(word)
+    }
+
+    @objc func epubShare(_ sender: Any?) {
+        let word = selectedText
+        let anchor = menuAnchor
+        onDismiss?()
+        guard !word.isEmpty else { return }
+        onShare?(word, anchor)
+    }
+
+    // MARK: 选择柄
+
+    /// 一根竖线加一个圆点：起点的圆点在上，终点的在下（和系统选字一样）。触摸区比画出来的大一圈。
+    final class Handle: UIView {
+        let isStart: Bool
+        private let bar = CALayer()
+        private let knob = CALayer()
+        private static let knobSize: CGFloat = 10
+        private static let touchPadding: CGFloat = 18
+        private(set) var lineMidY: CGFloat = 0
+        private(set) var anchor: CGPoint = .zero
+        var color: UIColor = .systemBlue {
+            didSet {
+                bar.backgroundColor = color.cgColor
+                knob.backgroundColor = color.cgColor
+            }
+        }
+
+        init(isStart: Bool) {
+            self.isStart = isStart
+            super.init(frame: .zero)
+            backgroundColor = .clear
+            knob.cornerRadius = Self.knobSize / 2
+            layer.addSublayer(bar)
+            layer.addSublayer(knob)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        /// 摆到一行的起点（或终点）：line 的 x 是竖线位置，y、height 是这一行字的上下沿。
+        func place(line: CGRect) {
+            let pad = Self.touchPadding
+            let knob = Self.knobSize
+            frame = CGRect(x: line.minX - pad, y: line.minY - knob - pad, width: pad * 2, height: line.height + knob * 2 + pad * 2)
+            lineMidY = line.midY
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            bar.frame = CGRect(x: pad - 1, y: knob + pad, width: 2, height: line.height)
+            let knobY = isStart ? pad + 1 : knob + pad + line.height - 1
+            self.knob.frame = CGRect(x: pad - knob / 2, y: knobY, width: knob, height: knob)
+            CATransaction.commit()
+            anchor = CGPoint(x: line.minX, y: isStart ? line.minY : line.maxY)
+        }
+    }
+}
+
+/// iOS 16 起的编辑菜单（UIEditMenuInteraction 的代理只能在 iOS 16 上声明，单独放一个类）。
+@available(iOS 16.0, *)
+@MainActor
+final class EPUBEditMenuDriver: NSObject, UIEditMenuInteractionDelegate {
+    weak var owner: EPUBTextSelectionOverlay?
+    weak var interaction: UIEditMenuInteraction?
+
+    init(owner: EPUBTextSelectionOverlay) {
+        self.owner = owner
+    }
+
+    func editMenuInteraction(_ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration,
+                             suggestedActions: [UIMenuElement]) -> UIMenu? {
+        UIMenu(children: owner?.menuActions() ?? [])
     }
 }
