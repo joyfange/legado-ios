@@ -263,8 +263,8 @@ public final class EPUBBlockBox: NSObject, @unchecked Sendable {
     public let left: CGFloat
     public let right: CGFloat
     /// 文字到盒子上下边框之间的空白（padding-top / padding-bottom，pt）。
-    public let paddingTop: CGFloat
-    public let paddingBottom: CGFloat
+    public internal(set) var paddingTop: CGFloat
+    public internal(set) var paddingBottom: CGFloat
     public let top: EPUBBorderSide?
     public let bottom: EPUBBorderSide?
     public let leftSide: EPUBBorderSide?
@@ -636,6 +636,10 @@ public enum EPUBContentBuilder {
         var pageBackground: EPUBPageBackground?
         /// 正在里面的、有边框或底色的块的层数。
         private var boxDepth = 0
+        /// 不参与外边距合并的空白（盒子的边框 + 内边距，以及被它们隔开的外边距）。CSS 里外边距不会穿过边框 / 内边距合并。
+        private var lockedSpacing: Double = 0
+        /// 还开着的有边框 / 底色的块：打开时已锁定的空白，和第一段文字前盒子里面的那段外边距（算出来后画边框时用）。
+        private var openBoxes: [(lockedAtOpen: Double, innerTop: Double?)] = []
 
         // 段落状态
         private var inParagraph = false
@@ -740,6 +744,27 @@ public enum EPUBContentBuilder {
             // 正则高亮的字体 / 字号：分页前改好，分页按新字号算。
             typesetting.attributeTransform?.apply(output)
             if !typesetting.vertical { EPUBCJKRules.compressPunctuation(in: output, letterSpacing: typesetting.letterSpacing) }
+            if !typesetting.vertical { reserveInlinePadding() }
+        }
+
+        /// 带内边距的行内色块（「第1章」序号）：左右内边距在排版里留出位置（前一个字和这段最后一个字各加字距），
+        /// 色块不再压到旁边的字上。只改字宽，不改文字。
+        private func reserveInlinePadding() {
+            guard output.length > 0 else { return }
+            let text = output.mutableString
+            var spans: [(NSRange, CGFloat)] = []
+            output.enumerateAttribute(EPUBAttribute.inlineBox, in: NSRange(location: 0, length: output.length), options: []) { value, range, _ in
+                if let box = value as? EPUBInlineBox, box.paddingX > 0.3, range.length > 0 { spans.append((range, box.paddingX)) }
+            }
+            func addKern(_ amount: CGFloat, at index: Int) {
+                guard index >= 0, index < output.length, text.character(at: index) != 10 else { return }
+                let existing = (output.attribute(EPUBAttribute.kern, at: index, effectiveRange: nil) as? NSNumber)?.doubleValue ?? 0
+                output.addAttribute(EPUBAttribute.kern, value: NSNumber(value: existing + Double(amount)), range: NSRange(location: index, length: 1))
+            }
+            for (range, padding) in spans {
+                addKern(padding, at: range.location - 1)
+                addKern(padding, at: NSMaxRange(range) - 1)
+            }
         }
 
         func result() -> NSAttributedString { output.copy() as? NSAttributedString ?? NSAttributedString() }
@@ -1179,8 +1204,11 @@ public enum EPUBContentBuilder {
                 if let box {
                     blockStyle.leftPt += Double(box.leftSide?.width ?? 0)
                     blockStyle.rightPt += Double(box.rightSide?.width ?? 0)
-                    // 上边框和上内边距占的高度：加在第一段之前的空白里。
-                    pendingMargin += Double(box.paddingTop + (box.top?.width ?? 0))
+                    // 盒子外面的外边距、上边框和上内边距锁定下来；里面第一个子元素的上外边距另算，加在内边距里面，
+                    // 不再和外面的外边距取较大值（以前边框会贴着文字，多出的空白跑到盒子外面）。
+                    lockedSpacing += pendingMargin + Double(box.paddingTop + (box.top?.width ?? 0))
+                    pendingMargin = 0
+                    openBoxes.append((lockedSpacing, nil))
                     boxDepth += 1
                 }
                 let boxStart = output.length
@@ -1203,16 +1231,22 @@ public enum EPUBContentBuilder {
                 visitBlock(element, style: blockStyle, depth: depth, heading: headingLevel != nil)
                 endParagraph()
                 if isList { _ = listCounters.popLast() }
+                if let box {
+                    boxDepth -= 1
+                    let opened = openBoxes.popLast()
+                    // 盒子里最后一个子元素的下外边距留在内边距里面，边框画在它外面。
+                    let innerBottom = pendingMargin
+                    box.paddingTop += CGFloat(opened?.innerTop ?? 0)
+                    box.paddingBottom += CGFloat(innerBottom)
+                    attach(box, range: NSRange(location: boxStart, length: output.length - boxStart))
+                    // 下内边距和下边框占的高度锁定下来，盒子自己的下外边距再和下一段的上外边距合并。
+                    lockedSpacing += Double(box.paddingBottom + (box.bottom?.width ?? 0))
+                    pendingMargin = 0
+                }
                 if overridesHeading, let heading = typesetting.headingStyle {
                     pendingMargin = max(pendingMargin, heading.bottomSpacing)
                 } else {
                     pendingMargin = max(pendingMargin, margin(declarations["margin-bottom"], scale: child.scale))
-                }
-                if let box {
-                    boxDepth -= 1
-                    attach(box, range: NSRange(location: boxStart, length: output.length - boxStart))
-                    // 下内边距和下边框占的高度：加在下一段之前的空白里。
-                    pendingMargin += Double(box.paddingBottom + (box.bottom?.width ?? 0))
                 }
                 if breakAfter { breaks.insert(output.length) }
             } else {
@@ -1652,7 +1686,13 @@ public enum EPUBContentBuilder {
             let range = NSRange(location: paragraphStart, length: output.length - paragraphStart)
             output.addAttribute(EPUBAttribute.paragraph, value: makeParagraphStyle(), range: range)
             if paragraphKind == .heading { output.addAttribute(EPUBAttribute.heading, value: true, range: range) }
+            // 开着的盒子里出现的第一段：记下盒子内边距到这段文字之间的那段外边距。
+            let total = lockedSpacing + (paragraphKind == .image ? min(pendingMargin, 8) : pendingMargin)
+            for index in openBoxes.indices where openBoxes[index].innerTop == nil {
+                openBoxes[index].innerTop = max(total - openBoxes[index].lockedAtOpen, 0)
+            }
             pendingMargin = 0
+            lockedSpacing = 0
             lastWasSpace = true
         }
 
@@ -1683,7 +1723,7 @@ public enum EPUBContentBuilder {
             }
             var lineSpacing = paragraphKind == .image || paragraphKind == .table ? 0 : typesetting.lineSpacing
             if paragraphHasRuby { lineSpacing += fontSize * 0.45 }
-            let before = paragraphKind == .image ? min(pendingMargin, 8) : pendingMargin
+            let before = lockedSpacing + (paragraphKind == .image ? min(pendingMargin, 8) : pendingMargin)
             var after = paragraphKind == .image ? 4 : typesetting.paragraphSpacing
             // 表格的行紧挨着（网格线连成一片），最后一行之后才留段距。
             if paragraphKind == .table { after = tableRowIsLast ? max(typesetting.paragraphSpacing, 6) : 0 }

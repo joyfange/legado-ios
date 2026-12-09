@@ -533,10 +533,15 @@ final class EPUBPageView: UIView {
                         let glyphAscent = font.map { CTFontGetAscent($0) } ?? item.ascent
                         let glyphDescent = font.map { CTFontGetDescent($0) } ?? item.descent
                         // 左右内边距只加在这段文字的两头（字体回退拆成几段、折行时中间不加，不会出现接缝）。
+                        // 排版时已给前一个字和最后一个字加了等宽的字距：左边画进前一个字后面的空当，右边的空当已含在这段的宽度里。
                         var effective = NSRange()
-                        _ = layout?.content.attributedString.attribute(EPUBAttribute.inlineBox, at: stringRange.location, effectiveRange: &effective)
+                        if let string = layout?.content.attributedString {
+                            let window = NSRange(location: max(stringRange.location - 4000, 0),
+                                                 length: min(stringRange.location + 4000, string.length) - max(stringRange.location - 4000, 0))
+                            _ = string.attribute(EPUBAttribute.inlineBox, at: stringRange.location, longestEffectiveRange: &effective, in: window)
+                        }
                         let padL = stringRange.location <= effective.location ? inline.paddingX : 0
-                        let padR = stringRange.location + stringRange.length >= NSMaxRange(effective) ? inline.paddingX : 0
+                        let padR: CGFloat = 0
                         rect = CGRect(x: item.x + runX0 - padL, y: baselineY - glyphDescent - inline.paddingY,
                                       width: max(runX1 - runX0, 0) + padL + padR,
                                       height: glyphAscent + glyphDescent + inline.paddingY * 2)
