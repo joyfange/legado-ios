@@ -61,7 +61,7 @@ struct LegadoApp: App {
                             sourceLibrary.notice = nil
                         }
                     }
-                    // 冷启动时别的应用送来的文件：场景代理先收下，这里界面准备好后取走导入；
+                    // 冷启动时别的应用送来的文件：应用代理先收下，这里界面准备好后取走导入；
                     // 再扫一遍系统放副本的 Inbox（onOpenURL 和场景代理都没送到时的兜底）。
                     for url in OpenedURLInbox.drain() { await handleOpened(url) }
                     await importDroppedBooks()
@@ -89,6 +89,7 @@ struct LegadoApp: App {
                 }
                 .sheet(item: $crashReport) { item in CrashReportSheet(report: item.text) }
                 .onChange(of: scenePhase) { phase in
+                    importTrace("前后台 \(phase == .active ? "前台" : phase == .background ? "后台" : "非活跃")")
                     switch phase {
                     case .background:
                         LegadoCrashLog.markClean()
@@ -104,7 +105,7 @@ struct LegadoApp: App {
                     }
                 }
                 // 从 Telegram、微信、文件等「用其他应用打开 / 分享」送来的文件和链接：onOpenURL（参考 Yuedu-reader），
-                // 再加场景代理（系统正式支持的方式，不再改写 SwiftUI 内部方法）和 Inbox 扫描两道兜底，按地址去重只导入一次。
+                // 再加 Inbox 扫描兜底，按地址去重只导入一次。
                 .onOpenURL { url in
                     importTrace("onOpenURL \(url.isFileURL ? url.path : (url.scheme ?? ""))")
                     Task { await handleOpened(url) }
@@ -335,31 +336,13 @@ extension LegadoApp {
     }
 }
 
-/// 场景代理：SwiftUI 会创建它并把场景事件转给它（系统正式支持的做法）。别的应用「用其他应用打开」送来的文件
-/// 在这里先收下放进队列，界面取走导入；和 onOpenURL 重复送到的按地址去重。
-final class LegadoSceneDelegate: NSObject, UIWindowSceneDelegate {
-    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
-        let urls = connectionOptions.urlContexts.map(\.url)
-        importTrace("场景连接 文件数=\(urls.count) \(urls.map(\.lastPathComponent).joined(separator: ","))")
-        Task { @MainActor in OpenedURLInbox.post(urls) }
-    }
-
-    func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
-        let urls = URLContexts.map(\.url)
-        importTrace("场景收到文件 \(urls.map(\.lastPathComponent).joined(separator: ","))")
-        Task { @MainActor in OpenedURLInbox.post(urls) }
-    }
-}
-
 final class LegadoAppDelegate: NSObject, UIApplicationDelegate {
-    func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession,
-                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
-        let configuration = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
-        configuration.delegateClass = LegadoSceneDelegate.self
-        importTrace("建立场景 文件数=\(options.urlContexts.count)")
-        let urls = options.urlContexts.map(\.url)
-        if !urls.isEmpty { Task { @MainActor in OpenedURLInbox.post(urls) } }
-        return configuration
+    /// 不再自定义场景代理（和 Yuedu-reader 一样完全交给 SwiftUI，文件走 onOpenURL）；
+    /// 系统万一走老的应用级入口送文件，这里也收下。
+    func application(_ application: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
+        importTrace("应用收到文件 \(url.lastPathComponent) 来自 \(options[.sourceApplication] as? String ?? "?")")
+        Task { @MainActor in OpenedURLInbox.post([url]) }
+        return true
     }
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
