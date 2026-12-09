@@ -32,6 +32,13 @@ jobs:
         run: |
           APP=$(ls -d DerivedData/Build/Products/Release-iphoneos/*.app | head -1)
           echo "app: $APP"
+          ls "$APP/PlugIns" || true
+          # 未签名包里也写上 App Group 权限（临时签名），自签工具重签时据此给主应用和分享扩展配同一个 App Group。
+          if [ -d "$APP/PlugIns/LegadoShare.appex" ]; then
+            codesign -f -s - --entitlements ShareExtension/LegadoShare.entitlements "$APP/PlugIns/LegadoShare.appex"
+          fi
+          codesign -f -s - --entitlements App/Legado.entitlements "$APP"
+          codesign -d --entitlements - "$APP" || true
           rm -rf Payload && mkdir Payload && cp -R "$APP" Payload/
           SHA=$(git rev-parse --short HEAD)
           zip -qry "legado-ios-${SHA}-unsigned.ipa" Payload

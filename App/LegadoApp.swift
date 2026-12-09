@@ -178,6 +178,13 @@ extension LegadoApp {
     @MainActor
     func handleOpened(_ url: URL) async {
         importTrace("收到打开请求 \(url.isFileURL ? url.lastPathComponent : (url.scheme ?? ""))")
+        // 分享扩展「导入墨卷」送来的：文件已在 App Group 的 ShareInbox（或剪贴板），直接扫一遍导入。
+        if url.scheme?.lowercased() == "legado", url.host?.lowercased() == "import-shared" {
+            importTrace("分享扩展拉起 \(url.query ?? "")")
+            Self.takeSharedPasteboardBook()
+            await importDroppedBooks()
+            return
+        }
         guard OpenedURLInbox.claim(url) else { importTrace("重复送达，已在处理"); return }
         if url.isFileURL {
             // 整个导入期间保持安全作用域访问（原地打开的文件、文件提供方里的文件都需要），导入完才释放。
@@ -250,7 +257,38 @@ extension LegadoApp {
         let parent = (path as NSString).deletingLastPathComponent
         let inTmpInbox = parent.hasPrefix(tmp) && ((parent as NSString).lastPathComponent.hasSuffix("-Inbox")
                                                     || (parent as NSString).lastPathComponent == "Inbox")
+        if let shared = sharedInboxURL() {
+            inboxes.append(shared.standardizedFileURL.resolvingSymlinksInPath().path)
+        }
         if inTmpInbox || inboxes.contains(where: { path.hasPrefix($0 + "/") }) { try? fm.removeItem(at: url) }
+    }
+
+    nonisolated static let shareGroupID = "group.com.epiboly.legado"
+
+    /// 分享扩展和主应用共用的收件夹（App Group）；签名没带上 App Group 时为 nil。
+    nonisolated static func sharedInboxURL() -> URL? {
+        guard let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: shareGroupID) else { return nil }
+        return container.appendingPathComponent("ShareInbox", isDirectory: true)
+    }
+
+    /// App Group 不可用时分享扩展把书放进剪贴板：取出来写进 Documents/Inbox，交给扫描导入，然后清掉剪贴板。
+    @MainActor
+    static func takeSharedPasteboardBook() {
+        let board = UIPasteboard.general
+        guard board.contains(pasteboardTypes: ["com.epiboly.legado.shared-book"]),
+              let data = board.data(forPasteboardType: "com.epiboly.legado.shared-book") else { return }
+        let nameData = board.data(forPasteboardType: "com.epiboly.legado.shared-book-name") ?? Data()
+        var name = String(data: nameData, encoding: .utf8) ?? ""
+        if name.isEmpty { name = "分享的书.epub" }
+        let fm = FileManager.default
+        guard let documents = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        let inbox = documents.appendingPathComponent("Inbox", isDirectory: true)
+        try? fm.createDirectory(at: inbox, withIntermediateDirectories: true)
+        let target = inbox.appendingPathComponent(name.replacingOccurrences(of: "/", with: "_"))
+        try? fm.removeItem(at: target)
+        let ok = (try? data.write(to: target)) != nil
+        importTrace(ok ? "剪贴板取到 \(name)" : "剪贴板写入失败 \(name)")
+        board.items = []
     }
 
     /// 「墨卷阅读」文件夹里导入失败过的文件（名字 + 大小 + 修改时间）：不再每次打开都重试、弹提示。
@@ -316,6 +354,8 @@ extension LegadoApp {
         if let entries = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: [.isDirectoryKey], options: []) {
             folders += entries.filter { $0.lastPathComponent.hasSuffix("-Inbox") || $0.lastPathComponent == "Inbox" }
         }
+        // 分享扩展放进 App Group 的文件。
+        if let shared = Self.sharedInboxURL() { folders.append(shared) }
         for folder in folders {
             guard let items = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey],
                                                           options: [.skipsHiddenFiles]) else { continue }
