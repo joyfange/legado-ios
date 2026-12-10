@@ -109,9 +109,13 @@ final class ShareViewController: UIViewController {
 
     static func bestType(for provider: NSItemProvider) -> String? {
         let ids = provider.registeredTypeIdentifiers
-        let preferred = ["org.idpf.epub-container", "public.plain-text", "public.zip-archive", "public.json"]
+        // MOBI / AZW3 / Markdown 也收（墨卷导入时转成 EPUB）；Markdown 放在纯文本前面，免得被当成 TXT 拿走。
+        let preferred = ["org.idpf.epub-container", "org.mobipocket.mobi", "com.amazon.azw", "com.amazon.azw3",
+                         "com.amazon.mobi8-ebook", "com.amazon.mobi-ebook", "net.daringfireball.markdown",
+                         "public.plain-text", "public.zip-archive", "public.json"]
         for want in preferred {
-            if let id = ids.first(where: { UTType($0)?.conforms(to: UTType(want) ?? .data) == true }) { return id }
+            guard let wanted = UTType(want) else { continue }
+            if let id = ids.first(where: { UTType($0)?.conforms(to: wanted) == true }) { return id }
         }
         if let id = ids.first(where: { UTType($0)?.conforms(to: .data) == true && UTType($0)?.conforms(to: .url) != true }) { return id }
         return ids.first(where: { $0 == UTType.fileURL.identifier })
@@ -122,9 +126,10 @@ final class ShareViewController: UIViewController {
         if name.isEmpty { name = url.lastPathComponent }
         name = name.replacingOccurrences(of: "/", with: "_")
         let ext = (name as NSString).pathExtension.lowercased()
-        if ext.isEmpty || !["epub", "txt", "zip", "json"].contains(ext) {
+        let known = ["epub", "txt", "zip", "json", "mobi", "azw3", "azw", "prc", "md", "markdown"]
+        if ext.isEmpty || !known.contains(ext) {
             let urlExt = url.pathExtension.lowercased()
-            if ["epub", "txt", "zip", "json"].contains(urlExt) {
+            if known.contains(urlExt) {
                 name = (name as NSString).deletingPathExtension + "." + urlExt
             } else if let preferred = UTType(type)?.preferredFilenameExtension, !preferred.isEmpty, ext.isEmpty {
                 name += "." + preferred

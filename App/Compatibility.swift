@@ -276,7 +276,7 @@ private struct ReadingLocalBookFileImporterModifier: ViewModifier {
         guard pickerHasDismissed, !pickedFiles.isEmpty else { return }
         let files = pickedFiles
         pickedFiles = []
-        guard files.allSatisfy({ LocalBookService.supports($0.url) && !$0.url.hasDirectoryPath }) else {
+        guard files.allSatisfy({ LocalBookService.canImport($0.url) && !$0.url.hasDirectoryPath }) else {
             onError(LocalBookError.unsupportedFormat)
             return
         }
@@ -293,7 +293,18 @@ private struct ReadingLocalBookFilePicker: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
         // Keep source JSON out of the local-book picker.
         let epub = UTType(filenameExtension: "epub") ?? UTType(importedAs: "org.idpf.epub-container")
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.plainText, epub], asCopy: true)
+        var types: [UTType] = [.plainText, epub]
+        // MOBI / AZW3 / AZW / PRC、Markdown：导入时转成 EPUB（类型在 Info.plist 的 UTImportedTypeDeclarations 里声明）。
+        let converted: [(String, String)] = [
+            ("mobi", "org.mobipocket.mobi"), ("prc", "org.mobipocket.mobi"),
+            ("azw3", "com.amazon.azw"), ("azw", "com.amazon.azw"),
+            ("md", "net.daringfireball.markdown"), ("markdown", "net.daringfireball.markdown")
+        ]
+        for (fileExtension, identifier) in converted {
+            let type = UTType(filenameExtension: fileExtension) ?? UTType(importedAs: identifier)
+            if !types.contains(type) { types.append(type) }
+        }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
         picker.allowsMultipleSelection = true
         picker.shouldShowFileExtensions = true
         picker.delegate = context.coordinator

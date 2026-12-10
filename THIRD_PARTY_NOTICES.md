@@ -35,6 +35,41 @@
 - 随阅读组件分发的 OpenDyslexic、iA Writer Duospace、AccessibleDfA 字体保留原始资源，版权及许可说明一并收录在上述许可文件中。
 - iOS 依赖版本和来源由 Xcode 工程内的 `Package.resolved` 锁定；未使用 Readium LCP 或云端解密服务。
 
+## Yuedu-reader（MOBI / AZW3 转换）
+
+- 项目：<https://github.com/CHANG-JUI-LIN/Yuedu-reader>。
+- 用途：导入 MOBI / AZW3 / AZW / PRC 时转成 EPUB。移植的文件在 [Sources/LegadoCore/MOBI](Sources/LegadoCore/MOBI)（`MOBIFile`、`MOBIHeaders`、`MOBIIndex`、`MOBIMetadata`、`MOBIByteReader`、`PalmDOCDecompressor`、`MOBI6Converter`、`KF8Converter`、`MOBIMarkupNormalizer`、`MOBIConvertedBook`、`MOBIEPUBWriter`、`EPUBPackageArchive`、`MOBIZlib`），已去掉 Yuedu 的应用依赖（日志、性能追踪、本地化、书库），ZIP 写入改用 ZIPFoundation 0.9.20 的同步接口。
+- 许可：Mozilla Public License 2.0（文件级 copyleft），完整文本见 <https://mozilla.org/MPL/2.0/>。这些文件保留 MPL-2.0 许可声明，修改后的源码按 MPL-2.0 随本项目公开；本项目其余部分仍以 GPL v3 提供（MPL-2.0 第 3.3 节允许与 GPL 组合）。
+
+## foliate-js（MOBI 解析）
+
+- 项目：<https://github.com/johnfactotum/foliate-js>，`mobi.js`（commit 9a676796）。上述 Yuedu-reader MOBI 文件中开头注明「Ported from foliate-js」的部分移植自它。
+- 许可：MIT。
+
+```
+MIT License
+
+Copyright (c) 2022 John Factotum
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## 测试数据与演示内容
 
 测试中的规则样本仅用于兼容验证，不打包为 App 默认书源。具体说明见 [测试样本说明](Tests/LegadoCoreTests/Fixtures/README.md)。演示模式使用虚构书籍元数据和项目内演示文本；发布截图不使用个人书架、登录信息或付费章节。

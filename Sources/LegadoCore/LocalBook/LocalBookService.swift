@@ -10,7 +10,7 @@ public enum LocalBookError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .unsupportedFormat: "当前支持 TXT 和 EPUB 本地书"
+        case .unsupportedFormat: "当前支持 TXT、EPUB、MOBI、AZW3 和 Markdown 本地书"
         case .oversized: "本地书超过当前配置允许的大小"
         case .unreadableEncoding: "无法识别 TXT 编码"
         case .missingFile: "本地书文件已丢失"
@@ -104,8 +104,19 @@ public struct LocalBookService: Sendable {
         LocalBookService(tocRules: TxtTocRuleDefaults.load())
     }
 
+    /// 书架上存的本地书文件：TXT 和 EPUB（MOBI / AZW3 / Markdown 导入时已转成 EPUB）。
     public static func supports(_ url: URL) -> Bool {
         url.isFileURL && ["txt", "epub"].contains(url.pathExtension.lowercased())
+    }
+
+    /// 能导入的文件：书架直接读的 TXT / EPUB，加上导入时转成 EPUB 的 MOBI / AZW3 / AZW / PRC / Markdown。
+    public static func canImport(_ url: URL) -> Bool {
+        supports(url) || (url.isFileURL && LocalBookConversion.isConvertible(url))
+    }
+
+    /// 能导入的文件扩展名（小写）。
+    public static var importableExtensions: Set<String> {
+        Set(["txt", "epub"]).union(LocalBookConversion.convertibleExtensions)
     }
 
     public func loadCover(at url: URL) throws -> Data? {
@@ -124,9 +135,21 @@ public struct LocalBookService: Sendable {
     }
 
     public func importFile(at source: URL, into directory: URL) throws -> LocalBookImportReport {
-        guard Self.supports(source) else { throw LocalBookError.unsupportedFormat }
+        guard Self.canImport(source) else { throw LocalBookError.unsupportedFormat }
         try validateFile(source)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if LocalBookConversion.isConvertible(source) {
+            // MOBI / AZW3 / Markdown：转成 EPUB 存进书库，按 EPUB 导入。
+            let destination = directory.appendingPathComponent(UUID().uuidString + ".epub")
+            try LocalBookConversion.convertToEPUB(source: source, destination: destination,
+                                                  fallbackTitle: source.deletingPathExtension().lastPathComponent)
+            do {
+                return try EPUBBook(url: destination).report(url: destination, originalName: source.lastPathComponent)
+            } catch {
+                try? FileManager.default.removeItem(at: destination)
+                throw error
+            }
+        }
         let destination = directory.appendingPathComponent(UUID().uuidString + "." + source.pathExtension.lowercased())
         try FileManager.default.copyItem(at: source, to: destination)
         do {

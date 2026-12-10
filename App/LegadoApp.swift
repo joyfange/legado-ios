@@ -125,12 +125,14 @@ struct LegadoApp: App {
 
 
 extension LegadoApp {
-    /// 看文件开头判断是不是书：EPUB 是 zip 且第一项是 mimetype=application/epub+zip；TXT 按能否解成文字判断。
+    /// 看文件开头判断是不是书：EPUB 是 zip 且第一项是 mimetype=application/epub+zip；
+    /// MOBI / AZW3 在偏移 60 处是「BOOKMOBI」；TXT 按能否解成文字判断。
     nonisolated static func sniffBookKind(_ url: URL) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         let head = (try? handle.read(upToCount: 4096)) ?? Data()
         guard head.count >= 4 else { return nil }
+        if LocalBookConversion.isMOBI(header: head) { return "mobi" }
         if head.starts(with: [0x50, 0x4B, 0x03, 0x04]) {
             return String(decoding: head.prefix(200), as: UTF8.self).contains("application/epub+zip") ? "epub" : nil
         }
@@ -147,7 +149,7 @@ extension LegadoApp {
     /// 别的应用送来的书先复制到本应用临时目录（参考 Yuedu-reader 的 SharedImportQueueDrainer）：
     /// · 在后台线程读：文件可能在「文件」App 的云盘里还没下载，主线程上等下载会卡住、被系统看门狗杀掉；
     /// · 用 NSFileCoordinator 读：别的应用 / 文件提供方正在写时也能拿到完整的文件；
-    /// · 扩展名不对（Telegram 的缓存名等）按内容判断成 epub / txt，复制时改成正确扩展名。
+    /// · 扩展名不对（Telegram 的缓存名等）按内容判断成 epub / mobi / txt，复制时改成正确扩展名。
     /// 不是书时返回 nil（交给主题 / 书源导入）。调用方在这期间保持安全作用域访问。
     nonisolated static func stageIncomingBook(_ url: URL) -> URL? {
         var staged: URL?
@@ -159,7 +161,7 @@ extension LegadoApp {
                                                          error: &coordinationError) { readable in
             let ext = url.pathExtension.lowercased()
             let kind = isDirectory ? (ext == "epub" ? "epub" : nil)
-                : (["epub", "txt"].contains(ext) ? ext : sniffBookKind(readable))
+                : (LocalBookService.importableExtensions.contains(ext) ? ext : sniffBookKind(readable))
             guard let kind else { return }
             let folder = FileManager.default.temporaryDirectory
                 .appendingPathComponent("IncomingBooks", isDirectory: true)
@@ -200,7 +202,7 @@ extension LegadoApp {
                     await importIncomingBook(staged, original: url)
                     return
                 }
-                if ["epub", "txt"].contains(url.pathExtension.lowercased()) {
+                if LocalBookService.importableExtensions.contains(url.pathExtension.lowercased()) {
                     // 明明是书却读不出来（没有权限、文件还没下载完等）：告诉用户，不再悄无声息。
                     importTrace("读取失败 \(url.path)")
                     Self.discardInboxCopy(url)
@@ -368,10 +370,13 @@ extension LegadoApp {
             // 应用自己写的闪退日志、运行轨迹也是 .txt，跳过。
             let ownLogs: Set<String> = [LegadoCrashLog.crashURL.lastPathComponent, LegadoCrashLog.trailURL.lastPathComponent,
                                         LegadoCrashLog.previousTrailURL.lastPathComponent, "闪退日志-已读.txt"]
+            // 「墨卷阅读」文件夹本身不自动收 Markdown（导出的书签等也是 .md）；从别的应用送来的（Inbox、分享）照收。
+            let skipsMarkdown = folder.standardizedFileURL == documents.standardizedFileURL
             candidates += items.filter {
                 !ownLogs.contains($0.lastPathComponent)
                     && !$0.lastPathComponent.contains("闪退日志") && !$0.lastPathComponent.contains("运行轨迹")
-                    && ["epub", "txt"].contains($0.pathExtension.lowercased())
+                    && LocalBookService.importableExtensions.contains($0.pathExtension.lowercased())
+                    && !(skipsMarkdown && LocalBookConversion.markdownExtensions.contains($0.pathExtension.lowercased()))
                     && (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
             }
         }

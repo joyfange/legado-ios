@@ -47,21 +47,29 @@ public actor LocalFileService {
     }
 
     public func importFile(from source: URL) throws -> URL {
-        guard LocalBookService.supports(source) else { throw LocalBookError.unsupportedFormat }
+        guard LocalBookService.canImport(source) else { throw LocalBookError.unsupportedFormat }
         let values = try source.resourceValues(forKeys: [.isRegularFileKey])
         guard values.isRegularFile == true else { throw LocalFileError.missingFile }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // MOBI / AZW3 / AZW / Markdown 导入时转成 EPUB，书库里只存转好的「原文件名.epub」，
+        // 之后和真正的 EPUB 一模一样（同一个阅读引擎、书名作者封面都从 EPUB 里读）。
+        let converts = LocalBookConversion.isConvertible(source)
+        let fileExtension = converts ? "epub" : source.pathExtension
         // File providers can preserve the extension's case differently between
         // imports. Reserve names case-insensitively before asking Cocoa to copy.
         let occupiedNames = Set(try FileManager.default.contentsOfDirectory(atPath: directory.path).map { $0.lowercased() })
         let stem = source.deletingPathExtension().lastPathComponent
-        var target = directory.appendingPathComponent(source.lastPathComponent)
+        var target = directory.appendingPathComponent(converts ? stem + ".epub" : source.lastPathComponent)
         var suffix = 2
         while occupiedNames.contains(target.lastPathComponent.lowercased()) || FileManager.default.fileExists(atPath: target.path) {
-            target = directory.appendingPathComponent("\(stem) (\(suffix)).\(source.pathExtension)")
+            target = directory.appendingPathComponent("\(stem) (\(suffix)).\(fileExtension)")
             suffix += 1
         }
-        try FileManager.default.copyItem(at: source, to: target)
+        if converts {
+            try LocalBookConversion.convertToEPUB(source: source, destination: target, fallbackTitle: stem)
+        } else {
+            try FileManager.default.copyItem(at: source, to: target)
+        }
         return target
     }
 

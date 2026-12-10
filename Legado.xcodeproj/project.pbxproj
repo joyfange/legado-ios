@@ -114,6 +114,21 @@
 		C10000000000000000000016 /* BookExploreService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000016 /* BookExploreService.swift */; };
 		C10000000000000000000017 /* BookSourceDebugger.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000017 /* BookSourceDebugger.swift */; };
 		C10000000000000000000018 /* LocalBookService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000018 /* LocalBookService.swift */; };
+		AD1000000000000000000001 /* EPUBPackageArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000001 /* EPUBPackageArchive.swift */; };
+		AD1000000000000000000002 /* KF8Converter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000002 /* KF8Converter.swift */; };
+		AD1000000000000000000003 /* MOBI6Converter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000003 /* MOBI6Converter.swift */; };
+		AD1000000000000000000004 /* MOBIByteReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000004 /* MOBIByteReader.swift */; };
+		AD1000000000000000000005 /* MOBIConvertedBook.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000005 /* MOBIConvertedBook.swift */; };
+		AD1000000000000000000006 /* MOBIEPUBWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000006 /* MOBIEPUBWriter.swift */; };
+		AD1000000000000000000007 /* MOBIFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000007 /* MOBIFile.swift */; };
+		AD1000000000000000000008 /* MOBIHeaders.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000008 /* MOBIHeaders.swift */; };
+		AD1000000000000000000009 /* MOBIIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000009 /* MOBIIndex.swift */; };
+		AD100000000000000000000A /* MOBIMarkupNormalizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD200000000000000000000A /* MOBIMarkupNormalizer.swift */; };
+		AD100000000000000000000B /* MOBIMetadata.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD200000000000000000000B /* MOBIMetadata.swift */; };
+		AD100000000000000000000C /* PalmDOCDecompressor.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD200000000000000000000C /* PalmDOCDecompressor.swift */; };
+		AD100000000000000000000F /* MOBIZlib.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD200000000000000000000F /* MOBIZlib.swift */; };
+		AD100000000000000000000D /* LocalBookConversion.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD200000000000000000000D /* LocalBookConversion.swift */; };
+		AD100000000000000000000E /* MarkdownEPUBConverter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD200000000000000000000E /* MarkdownEPUBConverter.swift */; };
 		C10000000000000000000019 /* ContentSanitizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000019 /* ContentSanitizer.swift */; };
 		C1000000000000000000001A /* ReplaceRuleRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2000000000000000000001A /* ReplaceRuleRepository.swift */; };
 		C1000000000000000000001B /* ReadingActivityRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2000000000000000000001B /* ReadingActivityRepository.swift */; };
@@ -291,6 +306,21 @@
 		C20000000000000000000016 /* BookExploreService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookExploreService.swift; sourceTree = "<group>"; };
 		C20000000000000000000017 /* BookSourceDebugger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookSourceDebugger.swift; sourceTree = "<group>"; };
 		C20000000000000000000018 /* LocalBookService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalBookService.swift; sourceTree = "<group>"; };
+		AD2000000000000000000001 /* EPUBPackageArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/MOBI/EPUBPackageArchive.swift; sourceTree = SOURCE_ROOT; };
+		AD2000000000000000000002 /* KF8Converter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/MOBI/KF8Converter.swift; sourceTree = SOURCE_ROOT; };
+		AD2000000000000000000003 /* MOBI6Converter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/MOBI/MOBI6Converter.swift; sourceTree = SOURCE_ROOT; };
+		AD2000000000000000000004 /* MOBIByteReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/MOBI/MOBIByteReader.swift; sourceTree = SOURCE_ROOT; };
+		AD2000000000000000000005 /* MOBIConvertedBook.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/MOBI/MOBIConvertedBook.swift; sourceTree = SOURCE_ROOT; };
+		AD2000000000000000000006 /* MOBIEPUBWriter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/MOBI/MOBIEPUBWriter.swift; sourceTree = SOURCE_ROOT; };
+		AD2000000000000000000007 /* MOBIFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/MOBI/MOBIFile.swift; sourceTree = SOURCE_ROOT; };
+		AD2000000000000000000008 /* MOBIHeaders.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/MOBI/MOBIHeaders.swift; sourceTree = SOURCE_ROOT; };
+		AD2000000000000000000009 /* MOBIIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/MOBI/MOBIIndex.swift; sourceTree = SOURCE_ROOT; };
+		AD200000000000000000000A /* MOBIMarkupNormalizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/MOBI/MOBIMarkupNormalizer.swift; sourceTree = SOURCE_ROOT; };
+		AD200000000000000000000B /* MOBIMetadata.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/MOBI/MOBIMetadata.swift; sourceTree = SOURCE_ROOT; };
+		AD200000000000000000000C /* PalmDOCDecompressor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/MOBI/PalmDOCDecompressor.swift; sourceTree = SOURCE_ROOT; };
+		AD200000000000000000000F /* MOBIZlib.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/MOBI/MOBIZlib.swift; sourceTree = SOURCE_ROOT; };
+		AD200000000000000000000D /* LocalBookConversion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/LocalBook/LocalBookConversion.swift; sourceTree = SOURCE_ROOT; };
+		AD200000000000000000000E /* MarkdownEPUBConverter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/LocalBook/MarkdownEPUBConverter.swift; sourceTree = SOURCE_ROOT; };
 		C20000000000000000000019 /* ContentSanitizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentSanitizer.swift; sourceTree = "<group>"; };
 		C2000000000000000000001A /* ReplaceRuleRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReplaceRuleRepository.swift; sourceTree = "<group>"; };
 		C2000000000000000000001B /* ReadingActivityRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadingActivityRepository.swift; sourceTree = "<group>"; };
@@ -587,6 +617,7 @@
 				C3000000000000000000000B /* LocalBook */,
 				C3000000000000000000000C /* RSS */,
 				C3000000000000000000000D /* TTS */,
+				C3000000000000000000000E /* MOBI */,
 			);
 			path = Sources/LegadoCore;
 			sourceTree = "<group>";
@@ -708,6 +739,8 @@
 				EF20000000000000000000C2 /* EPUBStyleSheet.swift */,
 				EF20000000000000000000C3 /* EPUBContentBuilder.swift */,
 				EF20000000000000000000C4 /* EPUBPaginator.swift */,
+				AD200000000000000000000D /* LocalBookConversion.swift */,
+				AD200000000000000000000E /* MarkdownEPUBConverter.swift */,
 			);
 			path = LocalBook;
 			sourceTree = "<group>";
@@ -780,6 +813,26 @@
 			sourceTree = "<group>";
 		};
 		5E0000000000000000000041 /* ShareExtension */ = {isa = PBXGroup; children = (5E0000000000000000000011 /* ShareViewController.swift */, 5E0000000000000000000013 /* Info.plist */, 5E0000000000000000000014 /* LegadoShare.entitlements */, ); path = ShareExtension; sourceTree = "<group>"; };
+		C3000000000000000000000E /* MOBI */ = {
+			isa = PBXGroup;
+			children = (
+				AD2000000000000000000001 /* EPUBPackageArchive.swift */,
+				AD2000000000000000000002 /* KF8Converter.swift */,
+				AD2000000000000000000003 /* MOBI6Converter.swift */,
+				AD2000000000000000000004 /* MOBIByteReader.swift */,
+				AD2000000000000000000005 /* MOBIConvertedBook.swift */,
+				AD2000000000000000000006 /* MOBIEPUBWriter.swift */,
+				AD2000000000000000000007 /* MOBIFile.swift */,
+				AD2000000000000000000008 /* MOBIHeaders.swift */,
+				AD2000000000000000000009 /* MOBIIndex.swift */,
+				AD200000000000000000000A /* MOBIMarkupNormalizer.swift */,
+				AD200000000000000000000B /* MOBIMetadata.swift */,
+				AD200000000000000000000C /* PalmDOCDecompressor.swift */,
+				AD200000000000000000000F /* MOBIZlib.swift */,
+			);
+			path = MOBI;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -1001,6 +1054,21 @@
 				C10000000000000000000016 /* BookExploreService.swift in Sources */,
 				C10000000000000000000017 /* BookSourceDebugger.swift in Sources */,
 				C10000000000000000000018 /* LocalBookService.swift in Sources */,
+				AD1000000000000000000001 /* EPUBPackageArchive.swift in Sources */,
+				AD1000000000000000000002 /* KF8Converter.swift in Sources */,
+				AD1000000000000000000003 /* MOBI6Converter.swift in Sources */,
+				AD1000000000000000000004 /* MOBIByteReader.swift in Sources */,
+				AD1000000000000000000005 /* MOBIConvertedBook.swift in Sources */,
+				AD1000000000000000000006 /* MOBIEPUBWriter.swift in Sources */,
+				AD1000000000000000000007 /* MOBIFile.swift in Sources */,
+				AD1000000000000000000008 /* MOBIHeaders.swift in Sources */,
+				AD1000000000000000000009 /* MOBIIndex.swift in Sources */,
+				AD100000000000000000000A /* MOBIMarkupNormalizer.swift in Sources */,
+				AD100000000000000000000B /* MOBIMetadata.swift in Sources */,
+				AD100000000000000000000C /* PalmDOCDecompressor.swift in Sources */,
+				AD100000000000000000000F /* MOBIZlib.swift in Sources */,
+				AD100000000000000000000D /* LocalBookConversion.swift in Sources */,
+				AD100000000000000000000E /* MarkdownEPUBConverter.swift in Sources */,
 				EB1000000000000000000003 /* EPUBIllustrationsView.swift in Sources */,
 				EB1000000000000000000F02 /* EPUBInlineImages.swift in Sources */,
 				EB1000000000000000000F01 /* EPUBInlineContent.swift in Sources */,
