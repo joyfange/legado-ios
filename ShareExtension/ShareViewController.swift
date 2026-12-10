@@ -101,7 +101,7 @@ final class ShareViewController: UIViewController {
     }
 
     static func sharedInbox() -> URL? {
-        guard let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) else { return nil }
+        guard let container = AppGroupLocator.container?.url else { return nil }
         let inbox = container.appendingPathComponent("ShareInbox", isDirectory: true)
         try? FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
         return FileManager.default.isWritableFile(atPath: inbox.path) ? inbox : nil
@@ -143,5 +143,94 @@ final class ShareViewController: UIViewController {
             index += 1
         }
         return target
+    }
+}
+
+/// App Group 的实际组名：签名工具常把写死的 group.com.epiboly.legado 换成证书自己的组名（例如 group.xxx.yyy），
+/// 写死的名字就打不开共享文件夹。这里在运行时从本程序的签名权限（可执行文件里的代码签名 entitlements）
+/// 和 embedded.mobileprovision 里读出实际的 App Group 列表：写死的那个还在就用它，否则用第一个能打开的。
+/// 主应用和分享扩展各读各的签名；同一个签名工具给两者配的是同一个组，所以会落到同一个文件夹。
+enum AppGroupLocator {
+    static let preferred = "group.com.epiboly.legado"
+
+    /// 能用的 App Group 容器；一个都打不开（签名把 App Group 删掉了）时为 nil。
+    static let container: (group: String, url: URL)? = {
+        var candidates = [preferred]
+        for group in signedGroups() where !candidates.contains(group) { candidates.append(group) }
+        for group in candidates {
+            if let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) {
+                return (group, url)
+            }
+        }
+        return nil
+    }()
+
+    /// 签名里声明的 App Group（代码签名 entitlements 优先，其次描述文件）。
+    static func signedGroups() -> [String] {
+        var result: [String] = []
+        for groups in [codeSignatureGroups(), provisioningGroups()] {
+            for group in groups where !result.contains(group) { result.append(group) }
+        }
+        return result
+    }
+
+    private static func groups(in plist: Data) -> [String] {
+        guard let object = try? PropertyListSerialization.propertyList(from: plist, options: [], format: nil),
+              let dictionary = object as? [String: Any] else { return [] }
+        let entitlements = (dictionary["Entitlements"] as? [String: Any]) ?? dictionary
+        return (entitlements["com.apple.security.application-groups"] as? [String]) ?? []
+    }
+
+    /// embedded.mobileprovision 是 CMS 签名包着的 XML plist：取出 <?xml … </plist> 那一段。
+    private static func provisioningGroups() -> [String] {
+        guard let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+              let data = try? Data(contentsOf: url),
+              let start = data.range(of: Data("<?xml".utf8)),
+              let end = data.range(of: Data("</plist>".utf8), in: start.lowerBound..<data.endIndex) else { return [] }
+        return groups(in: data.subdata(in: start.lowerBound..<end.upperBound))
+    }
+
+    /// 可执行文件的 LC_CODE_SIGNATURE → 签名 SuperBlob → entitlements blob（0xfade7171）里的 XML plist。
+    private static func codeSignatureGroups() -> [String] {
+        guard let url = Bundle.main.executableURL,
+              let data = try? Data(contentsOf: url, options: .alwaysMapped), data.count > 64 else { return [] }
+        func be32(_ offset: Int) -> UInt32? {
+            guard offset >= 0, offset + 4 <= data.count else { return nil }
+            return data[data.startIndex + offset..<data.startIndex + offset + 4].reduce(0) { $0 << 8 | UInt32($1) }
+        }
+        func le32(_ offset: Int) -> UInt32? { be32(offset).map { $0.byteSwapped } }
+        // 胖二进制：挑 arm64 那一片（CPU_TYPE_ARM64 = 0x0100000c），没有就第一片。
+        var sliceOffset = 0
+        if be32(0) == 0xcafebabe, let count = be32(4) {
+            var chosen: Int?
+            for index in 0..<Int(min(count, 8)) {
+                let entry = 8 + index * 20
+                guard let cpu = be32(entry), let offset = be32(entry + 8) else { break }
+                if chosen == nil || cpu == 0x0100000c { chosen = Int(offset) }
+                if cpu == 0x0100000c { break }
+            }
+            sliceOffset = chosen ?? 0
+        }
+        guard le32(sliceOffset) == 0xfeedfacf, let commandCount = le32(sliceOffset + 16) else { return [] }
+        var cursor = sliceOffset + 32
+        var signature: (offset: Int, size: Int)?
+        for _ in 0..<Int(min(commandCount, 4096)) {
+            guard let command = le32(cursor), let size = le32(cursor + 4), size >= 8 else { break }
+            if command == 0x1d, let offset = le32(cursor + 8), let length = le32(cursor + 12) {
+                signature = (sliceOffset + Int(offset), Int(length))
+                break
+            }
+            cursor += Int(size)
+        }
+        guard let signature, be32(signature.offset) == 0xfade0cc0, let count = be32(signature.offset + 8) else { return [] }
+        for index in 0..<Int(min(count, 64)) {
+            let entry = signature.offset + 12 + index * 8
+            guard let blobOffset = be32(entry + 4) else { break }
+            let blob = signature.offset + Int(blobOffset)
+            guard be32(blob) == 0xfade7171, let length = be32(blob + 4), length > 8,
+                  blob + Int(length) <= data.count else { continue }
+            return groups(in: data.subdata(in: data.startIndex + blob + 8..<data.startIndex + blob + Int(length)))
+        }
+        return []
     }
 }
