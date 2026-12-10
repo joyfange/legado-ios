@@ -268,11 +268,15 @@ enum KF8Converter {
             let quote = Array(latin1.substring(with: match.range(at: 2)).utf8)
             let raw = match.range(at: 3)
             var nameEnd = open + 1
-            while nameEnd < close, ![UInt8(ascii: " "), 0x09, 0x0A, 0x0D, UInt8(ascii: "/")].contains(bytes[nameEnd]) {
+            let nameStops: [UInt8] = [0x20, 0x09, 0x0A, 0x0D, 0x2F]
+            while nameEnd < close, !nameStops.contains(bytes[nameEnd]) {
                 nameEnd += 1
             }
-            let insertion = Array(" id=".utf8) + quote + Array("\(kind)-".utf8)
-                + bytes[raw.location..<(raw.location + raw.length)] + quote
+            var insertion: [UInt8] = Array(" id=".utf8)
+            insertion.append(contentsOf: quote)
+            insertion.append(contentsOf: Array("\(kind)-".utf8))
+            insertion.append(contentsOf: bytes[raw.location..<(raw.location + raw.length)])
+            insertion.append(contentsOf: quote)
             return ("\(kind)-" + (try value(raw)), (nameEnd, insertion))
         }
         return nil
