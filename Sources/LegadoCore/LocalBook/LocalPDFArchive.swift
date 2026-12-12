@@ -158,10 +158,10 @@ public enum LocalPDFArchive {
     }
 
     /// 一页的文字（朗读用）：PDF 每行末尾都是硬换行，把同一段里被折断的行接起来（见 `readableText`）。
+    /// 这一页没有文字（插图、扫描页）时是空字符串；页码越界或打不开时为 nil。
     public static func pageText(at url: URL, page: Int) -> String? {
-        guard let document = try? openDocument(at: url), page >= 0, page < document.pageCount,
-              let raw = document.page(at: page)?.string else { return nil }
-        return readableText(raw)
+        guard let document = try? openDocument(at: url), page >= 0, page < document.pageCount else { return nil }
+        return readableText(document.page(at: page)?.string ?? "")
     }
 
     /// 结尾是这些字符的行是一段的结尾；别的行和下一行接起来。
