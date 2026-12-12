@@ -536,8 +536,11 @@ enum LegadoCrashLog {
         let lastLine = previousTrail.split(separator: "\n").last.map(String.init) ?? ""
         // 进了后台之后被划掉、或被系统回收内存，都不算闪退：以前只看最后一行，后台里界面还会写几行日志，
         // 每次划掉应用再打开都会弹「上次闪退记录」。
-        let wasInBackground = UserDefaults.standard.bool(forKey: backgroundFlagKey)
-        UserDefaults.standard.set(false, forKey: backgroundFlagKey)
+        // 上次运行一直没到前台（系统为后台刷新书架在后台拉起，跑完被回收）也不算：
+        // 启动时先记成「后台」，真正回到前台（markActive）才清掉。
+        let wasInBackground = UserDefaults.standard.object(forKey: backgroundFlagKey) == nil
+            || UserDefaults.standard.bool(forKey: backgroundFlagKey)
+        UserDefaults.standard.set(true, forKey: backgroundFlagKey)
         let abnormal = !previousTrail.isEmpty && !lastLine.contains(cleanMark) && !wasInBackground
         if !crashText.isEmpty || abnormal {
             let tail = previousTrail.split(separator: "\n").suffix(40).joined(separator: "\n")
