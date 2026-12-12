@@ -10,7 +10,7 @@ public enum LocalBookError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .unsupportedFormat: "当前支持 TXT、EPUB、MOBI、AZW3、Markdown、HTML 和 CBZ / ZIP 漫画本地书"
+        case .unsupportedFormat: "当前支持 TXT、EPUB、MOBI、AZW3、Markdown、HTML、PDF 和 CBZ / ZIP 漫画本地书"
         case .oversized: "本地书超过当前配置允许的大小"
         case .unreadableEncoding: "无法识别 TXT 编码"
         case .missingFile: "本地书文件已丢失"
@@ -104,22 +104,27 @@ public struct LocalBookService: Sendable {
         LocalBookService(tocRules: TxtTocRuleDefaults.load())
     }
 
-    /// 书架上存的本地书文件：TXT 和 EPUB（MOBI / AZW3 / Markdown / HTML / 漫画包导入时已转成 EPUB）。
+    /// 书架上存的本地书文件：TXT、EPUB（MOBI / AZW3 / Markdown / HTML 导入时已转成 EPUB），
+    /// 以及原样保存、用固定页阅读器读的 CBZ / ZIP 漫画和 PDF。
     public static func supports(_ url: URL) -> Bool {
-        url.isFileURL && ["txt", "epub"].contains(url.pathExtension.lowercased())
+        url.isFileURL && (["txt", "epub"].contains(url.pathExtension.lowercased()) || LocalFixedPageBook.isFixedPage(url))
     }
 
-    /// 能导入的文件：书架直接读的 TXT / EPUB，加上导入时转成 EPUB 的 MOBI / AZW3 / AZW / PRC / Markdown / HTML / CBZ / ZIP 漫画。
+    /// 能导入的文件：书架直接读的 TXT / EPUB / CBZ / ZIP 漫画 / PDF，加上导入时转成 EPUB 的 MOBI / AZW3 / AZW / PRC / Markdown / HTML。
     public static func canImport(_ url: URL) -> Bool {
         supports(url) || (url.isFileURL && LocalBookConversion.isConvertible(url))
     }
 
     /// 能导入的文件扩展名（小写）。
     public static var importableExtensions: Set<String> {
-        Set(["txt", "epub"]).union(LocalBookConversion.convertibleExtensions)
+        Set(["txt", "epub"]).union(LocalFixedPageBook.extensions).union(LocalBookConversion.convertibleExtensions)
     }
 
     public func loadCover(at url: URL) throws -> Data? {
+        if LocalFixedPageBook.isFixedPage(url) {
+            try validateFile(url)
+            return LocalFixedPageBook.coverThumbnail(at: url)
+        }
         guard url.isFileURL, url.pathExtension.lowercased() == "epub" else { return nil }
         try validateFile(url)
         return try EPUBBook(url: url).coverThumbnail()
@@ -131,6 +136,10 @@ public struct LocalBookService: Sendable {
             try validateFile(url)
             return try EPUBBook(url: url).report(url: url, originalName: url.lastPathComponent)
         }
+        if LocalFixedPageBook.isFixedPage(url) {
+            try validateFile(url)
+            return try LocalFixedPageBook.report(url: url, originalName: url.lastPathComponent)
+        }
         return try openTextFile(at: url)
     }
 
@@ -138,8 +147,31 @@ public struct LocalBookService: Sendable {
         guard Self.canImport(source) else { throw LocalBookError.unsupportedFormat }
         try validateFile(source)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if source.pathExtension.lowercased() == "zip", LocalMangaArchive.isEPUBContainer(source) {
+            // 改了扩展名的 EPUB（.zip）：原样存成 EPUB。
+            let destination = directory.appendingPathComponent(UUID().uuidString + ".epub")
+            try FileManager.default.copyItem(at: source, to: destination)
+            do {
+                return try EPUBBook(url: destination).report(url: destination, originalName: source.lastPathComponent)
+            } catch {
+                try? FileManager.default.removeItem(at: destination)
+                throw error
+            }
+        }
+        if LocalFixedPageBook.isFixedPage(source) {
+            // CBZ / ZIP 漫画、PDF：先确认能读，再原样存进书库。
+            try LocalFixedPageBook.validate(source)
+            let destination = directory.appendingPathComponent(UUID().uuidString + "." + source.pathExtension.lowercased())
+            try FileManager.default.copyItem(at: source, to: destination)
+            do {
+                return try LocalFixedPageBook.report(url: destination, originalName: source.lastPathComponent)
+            } catch {
+                try? FileManager.default.removeItem(at: destination)
+                throw error
+            }
+        }
         if LocalBookConversion.isConvertible(source) {
-            // MOBI / AZW3 / Markdown / HTML / 漫画包：转成 EPUB 存进书库，按 EPUB 导入。
+            // MOBI / AZW3 / Markdown / HTML：转成 EPUB 存进书库，按 EPUB 导入。
             let destination = directory.appendingPathComponent(UUID().uuidString + ".epub")
             try LocalBookConversion.convertToEPUB(source: source, destination: destination,
                                                   fallbackTitle: source.deletingPathExtension().lastPathComponent)
@@ -257,6 +289,12 @@ public struct LocalBookService: Sendable {
             try validateFile(url)
             return try .init(chapters: EPUBBook(url: url).chapters(book: book))
         }
+        if let url = URL(string: book.bookUrl), LocalFixedPageBook.isFixedPage(url) {
+            // 漫画、PDF：每页一项（和书架记录的页码一致）。
+            try validateFile(url)
+            let document = try LocalFixedPageBook.inspect(url: url, fallbackTitle: book.name)
+            return .init(chapters: LocalFixedPageBook.pageChapters(bookUrl: book.bookUrl, document: document))
+        }
         let decoded = try read(book)
         let selectionVolumeState = TxtVolumeState()
         let probeText = textProbe(decoded.data, encoding: decoded.encoding)
@@ -281,6 +319,8 @@ public struct LocalBookService: Sendable {
             try validateFile(url)
             return try EPUBBook(url: url).content(chapter: chapter)
         }
+        // 漫画、PDF 没有文字正文（用固定页阅读器读）。
+        if let url = URL(string: book.bookUrl), LocalFixedPageBook.isFixedPage(url) { throw LocalBookError.unsupportedFormat }
         guard let url = URL(string: book.bookUrl), url.isFileURL,
               FileManager.default.fileExists(atPath: url.path) else { throw LocalBookError.missingFile }
         let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0

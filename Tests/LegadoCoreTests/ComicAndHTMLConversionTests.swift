@@ -42,36 +42,11 @@ struct ComicAndHTMLConversionTests {
             ("漫画/.hidden.png", Self.png),
             ("漫画/说明.txt", Data("不是图片".utf8))
         ])
-        let archive = try Archive(url: source, accessMode: .read)
-        let pages = ComicArchiveEPUBConverter.pages(in: archive)
-        #expect(pages.map(\.path) == ["漫画/第1话/1.png", "漫画/第2话/2.png", "漫画/第2话/10.png"])
-        #expect(ComicArchiveEPUBConverter.chapters(for: pages).map(\.title) == ["第1话", "第2话"])
-        #expect(ComicArchiveEPUBConverter.chapters(for: pages).map(\.firstPage) == [0, 1])
-    }
-
-    @Test func comicArchiveBecomesImagePageEPUB() throws {
-        let directory = try temporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let source = directory.appendingPathComponent("测试漫画.zip")
-        try makeZip(at: source, files: [("b/2.png", Self.png), ("a/1.png", Self.png), ("a/3.png", Self.png)])
-        #expect(LocalBookConversion.containsComicImages(source))
-
-        let target = directory.appendingPathComponent("out.epub")
-        try LocalBookConversion.convertToEPUB(source: source, destination: target, fallbackTitle: "测试漫画")
-        let opf = try entryText("OPS/package.opf", in: target)
-        #expect(opf.contains("<dc:title>测试漫画</dc:title>"))
-        #expect(opf.contains("properties=\"cover-image\""))
-        #expect(opf.components(separatedBy: "<itemref ").count - 1 == 3)
-        let page = try entryText("OPS/pages/p0001.xhtml", in: target)
-        #expect(page.contains("<img src=\"../images/p0001.png\""))
-        let nav = try entryText("OPS/nav.xhtml", in: target)
-        #expect(nav.contains(">a<") && nav.contains(">b<"))
-
-        let library = directory.appendingPathComponent("Library", isDirectory: true)
-        let stored = try LocalBookService().importFile(at: source, into: library)
-        #expect(stored.book.name == "测试漫画")
-        #expect(URL(string: stored.book.bookUrl)?.pathExtension == "epub")
-        #expect(stored.chapters.count == 3)
+        let index = try LocalMangaArchive.open(source)
+        #expect(index.imagePaths == ["漫画/第1话/1.png", "漫画/第2话/2.png", "漫画/第2话/10.png"])
+        let chapters = LocalMangaArchive.chapters(forImagePaths: index.imagePaths)
+        #expect(chapters.map(\.title) == ["第1话", "第2话"])
+        #expect(chapters.map(\.startPage) == [0, 1])
     }
 
     @Test func zipWithoutImagesIsRefused() throws {
@@ -80,12 +55,15 @@ struct ComicAndHTMLConversionTests {
         let source = directory.appendingPathComponent("资料.zip")
         try makeZip(at: source, files: [("readme.txt", Data("hello".utf8)), ("__MACOSX/._a.jpg", Data([1]))])
         #expect(!LocalBookConversion.containsComicImages(source))
-        let target = directory.appendingPathComponent("out.epub")
-        #expect(throws: ComicArchiveEPUBConverter.ConversionError.noImages) {
-            try LocalBookConversion.convertToEPUB(source: source, destination: target, fallbackTitle: "资料")
+        #expect(throws: LocalMangaArchiveError.noImagesFound) {
+            try LocalFixedPageBook.validate(source)
         }
-        #expect(!FileManager.default.fileExists(atPath: target.path))
-        #expect(ComicArchiveEPUBConverter.ConversionError.noImages.localizedDescription == "这个 ZIP 里没有可读的图片")
+        let library = directory.appendingPathComponent("Library", isDirectory: true)
+        #expect(throws: LocalMangaArchiveError.noImagesFound) {
+            try LocalBookService().importFile(at: source, into: library)
+        }
+        #expect(((try? FileManager.default.contentsOfDirectory(atPath: library.path)) ?? []).isEmpty)
+        #expect(LocalMangaArchiveError.noImagesFound.localizedDescription == "这个 ZIP 里没有可读的图片")
     }
 
     @Test func htmlSplitsByHeadingsAndReadsDeclaredCharset() throws {

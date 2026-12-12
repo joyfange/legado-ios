@@ -1842,6 +1842,15 @@ struct BookshelfReadView: View {
     private var showsReader: Bool { !model.chapters.isEmpty && model.resolvedBook != nil }
 
     var body: some View {
+        if LocalFixedPageBook.isFixedPage(book) {
+            // CBZ / ZIP 漫画和 PDF：固定页阅读器（漫画阅读器），不读文字目录。
+            FixedPageBookshelfEntry(book: book)
+        } else {
+            textReader
+        }
+    }
+
+    private var textReader: some View {
         Group {
             if showsReader, !model.chapters.isEmpty, let resolvedBook = model.resolvedBook {
                 Group {
@@ -3376,7 +3385,9 @@ private struct BookmarkReaderDestination: View {
     var body: some View {
         Group {
             if let preparedBook, !chapters.isEmpty {
-                if book.origin == "local" {
+                if LocalFixedPageBook.isFixedPage(preparedBook) {
+                    FixedPageReaderView(book: preparedBook, initialPage: preparedBook.durChapterIndex)
+                } else if book.origin == "local" {
                     ReaderView(book: preparedBook, chapters: chapters, initialIndex: preparedBook.durChapterIndex)
                 } else if let source {
                     ReaderView(book: preparedBook, chapters: chapters, initialIndex: preparedBook.durChapterIndex, source: source)
@@ -4526,6 +4537,10 @@ enum BookshelfRemoval {
         }
         BookshelfFolderStore.shared.removeBook(book.bookUrl)
         BookshelfPinStore.shared.forget(book.bookUrl)
+        if LocalFixedPageBook.isFixedPage(book), !library.books.contains(where: { $0.bookUrl == book.bookUrl }) {
+            // 漫画、PDF 这本书自己的阅读模式和开关。
+            FixedPageBookSettingsStore.removeConfiguration(for: book.bookUrl)
+        }
     }
 }
 

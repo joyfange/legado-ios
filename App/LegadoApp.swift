@@ -126,13 +126,14 @@ struct LegadoApp: App {
 
 extension LegadoApp {
     /// 看文件开头判断是不是书：EPUB 是 zip 且第一项是 mimetype=application/epub+zip；
-    /// MOBI / AZW3 在偏移 60 处是「BOOKMOBI」；别的 zip 里有图片时当成漫画包（cbz）；TXT 按能否解成文字判断。
+    /// MOBI / AZW3 在偏移 60 处是「BOOKMOBI」；别的 zip 里有图片时当成漫画包（cbz）；PDF 以「%PDF-」开头；TXT 按能否解成文字判断。
     nonisolated static func sniffBookKind(_ url: URL) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         let head = (try? handle.read(upToCount: 4096)) ?? Data()
         guard head.count >= 4 else { return nil }
         if LocalBookConversion.isMOBI(header: head) { return "mobi" }
+        if LocalPDFArchive.isPDF(header: head) { return "pdf" }
         if head.starts(with: [0x50, 0x4B, 0x03, 0x04]) {
             if String(decoding: head.prefix(200), as: UTF8.self).contains("application/epub+zip") { return "epub" }
             return LocalBookConversion.containsComicImages(url) ? "cbz" : nil
@@ -150,7 +151,7 @@ extension LegadoApp {
     /// 别的应用送来的书先复制到本应用临时目录（参考 Yuedu-reader 的 SharedImportQueueDrainer）：
     /// · 在后台线程读：文件可能在「文件」App 的云盘里还没下载，主线程上等下载会卡住、被系统看门狗杀掉；
     /// · 用 NSFileCoordinator 读：别的应用 / 文件提供方正在写时也能拿到完整的文件；
-    /// · 扩展名不对（Telegram 的缓存名等）按内容判断成 epub / mobi / cbz / txt，复制时改成正确扩展名。
+    /// · 扩展名不对（Telegram 的缓存名等）按内容判断成 epub / mobi / cbz / pdf / txt，复制时改成正确扩展名。
     /// 不是书时返回 nil（交给主题 / 书源导入）。调用方在这期间保持安全作用域访问。
     nonisolated static func stageIncomingBook(_ url: URL) -> URL? {
         var staged: URL?

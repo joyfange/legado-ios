@@ -52,7 +52,7 @@ struct LocalBookDetailView: View {
                         HStack {
                             Label("目录", systemImage: "list.bullet.rectangle.portrait.fill").font(AppFontStyle.headline.themed)
                             Spacer()
-                            Text("\(model.chapters.count) 章").font(AppFontStyle.caption.themed).foregroundStyle(.secondary)
+                            Text("\(model.chapters.count) \(LocalFixedPageBook.isFixedPage(book) ? "页" : "章")").font(AppFontStyle.caption.themed).foregroundStyle(.secondary)
                         }
                         .padding(.bottom, 12)
                         if model.isLoading {
@@ -63,7 +63,7 @@ struct LocalBookDetailView: View {
                             ForEach(model.chapters.prefix(8)) { chapter in
                                 Divider()
                                 NavigationLink {
-                                    ReaderView(book: book, chapters: model.chapters, initialIndex: chapter.index)
+                                    LocalBookChapterReader(book: book, chapters: model.chapters, index: chapter.index)
                                 } label: {
                                     HStack(spacing: 12) {
                                         Text(String(format: "%02d", chapter.index + 1))
@@ -130,7 +130,7 @@ private struct LocalBookTableOfContentsView: View {
         ReadingNavigationStack {
             List(displayed) { chapter in
                 NavigationLink {
-                    ReaderView(book: book, chapters: chapters, initialIndex: chapter.index)
+                    LocalBookChapterReader(book: book, chapters: chapters, index: chapter.index)
                 } label: {
                     HStack {
                         Text("\(chapter.index + 1)").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 42, alignment: .trailing)
@@ -152,6 +152,21 @@ private struct LocalBookTableOfContentsView: View {
                     Button(descending ? "正序" : "倒序", systemImage: "arrow.up.arrow.down") { descending.toggle() }
                 }
             }
+        }
+    }
+}
+
+/// 本地书从目录打开：CBZ / ZIP 漫画和 PDF 用固定页阅读器（目录里每页一项），其余用文字阅读页。
+private struct LocalBookChapterReader: View {
+    let book: Book
+    let chapters: [BookChapter]
+    let index: Int
+
+    var body: some View {
+        if LocalFixedPageBook.isFixedPage(book) {
+            FixedPageReaderView(book: book, initialPage: index)
+        } else {
+            ReaderView(book: book, chapters: chapters, initialIndex: index)
         }
     }
 }

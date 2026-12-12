@@ -128,8 +128,18 @@
 		AD100000000000000000000C /* PalmDOCDecompressor.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD200000000000000000000C /* PalmDOCDecompressor.swift */; };
 		AD100000000000000000000F /* MOBIZlib.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD200000000000000000000F /* MOBIZlib.swift */; };
 		AD100000000000000000000D /* LocalBookConversion.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD200000000000000000000D /* LocalBookConversion.swift */; };
+		AD1000000000000000000020 /* LocalMangaArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000020 /* LocalMangaArchive.swift */; };
+		AD1000000000000000000021 /* LocalPDFArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000021 /* LocalPDFArchive.swift */; };
+		AD1000000000000000000022 /* LocalFixedPageBook.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000022 /* LocalFixedPageBook.swift */; };
+		AD1000000000000000000023 /* FixedPageModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000023 /* FixedPageModels.swift */; };
+		AD1000000000000000000024 /* FixedPageImageLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000024 /* FixedPageImageLoader.swift */; };
+		AD1000000000000000000025 /* PDFPageRasterizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000025 /* PDFPageRasterizer.swift */; };
+		AD1000000000000000000026 /* FixedPageZoom.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000026 /* FixedPageZoom.swift */; };
+		AD1000000000000000000027 /* FixedPagePagedViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000027 /* FixedPagePagedViewController.swift */; };
+		AD1000000000000000000028 /* FixedPageWebtoonViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000028 /* FixedPageWebtoonViewController.swift */; };
+		AD1000000000000000000029 /* FixedPageReaderViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000029 /* FixedPageReaderViewController.swift */; };
+		AD100000000000000000002A /* FixedPageReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD200000000000000000002A /* FixedPageReaderView.swift */; };
 		AD100000000000000000000E /* MarkdownEPUBConverter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD200000000000000000000E /* MarkdownEPUBConverter.swift */; };
-		AD1000000000000000000010 /* ComicArchiveEPUBConverter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000010 /* ComicArchiveEPUBConverter.swift */; };
 		AD1000000000000000000011 /* HTMLEPUBConverter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000011 /* HTMLEPUBConverter.swift */; };
 		C10000000000000000000019 /* ContentSanitizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000019 /* ContentSanitizer.swift */; };
 		C1000000000000000000001A /* ReplaceRuleRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2000000000000000000001A /* ReplaceRuleRepository.swift */; };
@@ -322,8 +332,18 @@
 		AD200000000000000000000C /* PalmDOCDecompressor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/MOBI/PalmDOCDecompressor.swift; sourceTree = SOURCE_ROOT; };
 		AD200000000000000000000F /* MOBIZlib.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/MOBI/MOBIZlib.swift; sourceTree = SOURCE_ROOT; };
 		AD200000000000000000000D /* LocalBookConversion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/LocalBook/LocalBookConversion.swift; sourceTree = SOURCE_ROOT; };
+		AD2000000000000000000020 /* LocalMangaArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/LocalBook/LocalMangaArchive.swift; sourceTree = SOURCE_ROOT; };
+		AD2000000000000000000021 /* LocalPDFArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/LocalBook/LocalPDFArchive.swift; sourceTree = SOURCE_ROOT; };
+		AD2000000000000000000022 /* LocalFixedPageBook.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/LocalBook/LocalFixedPageBook.swift; sourceTree = SOURCE_ROOT; };
+		AD2000000000000000000023 /* FixedPageModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/FixedPageReader/FixedPageModels.swift; sourceTree = SOURCE_ROOT; };
+		AD2000000000000000000024 /* FixedPageImageLoader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/FixedPageReader/FixedPageImageLoader.swift; sourceTree = SOURCE_ROOT; };
+		AD2000000000000000000025 /* PDFPageRasterizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/FixedPageReader/PDFPageRasterizer.swift; sourceTree = SOURCE_ROOT; };
+		AD2000000000000000000026 /* FixedPageZoom.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/FixedPageReader/FixedPageZoom.swift; sourceTree = SOURCE_ROOT; };
+		AD2000000000000000000027 /* FixedPagePagedViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/FixedPageReader/FixedPagePagedViewController.swift; sourceTree = SOURCE_ROOT; };
+		AD2000000000000000000028 /* FixedPageWebtoonViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/FixedPageReader/FixedPageWebtoonViewController.swift; sourceTree = SOURCE_ROOT; };
+		AD2000000000000000000029 /* FixedPageReaderViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/FixedPageReader/FixedPageReaderViewController.swift; sourceTree = SOURCE_ROOT; };
+		AD200000000000000000002A /* FixedPageReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/FixedPageReader/FixedPageReaderView.swift; sourceTree = SOURCE_ROOT; };
 		AD200000000000000000000E /* MarkdownEPUBConverter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/LocalBook/MarkdownEPUBConverter.swift; sourceTree = SOURCE_ROOT; };
-		AD2000000000000000000010 /* ComicArchiveEPUBConverter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/LocalBook/ComicArchiveEPUBConverter.swift; sourceTree = SOURCE_ROOT; };
 		AD2000000000000000000011 /* HTMLEPUBConverter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/LocalBook/HTMLEPUBConverter.swift; sourceTree = SOURCE_ROOT; };
 		C20000000000000000000019 /* ContentSanitizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentSanitizer.swift; sourceTree = "<group>"; };
 		C2000000000000000000001A /* ReplaceRuleRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReplaceRuleRepository.swift; sourceTree = "<group>"; };
@@ -562,6 +582,14 @@
 				EC20000000000000000000A1 /* PageTurnAnimator.swift */,
 				EF20000000000000000000C5 /* EPUBPageView.swift */,
 				EF20000000000000000000C6 /* EPUBNativeReaderController.swift */,
+				AD2000000000000000000023 /* FixedPageModels.swift */,
+				AD2000000000000000000024 /* FixedPageImageLoader.swift */,
+				AD2000000000000000000025 /* PDFPageRasterizer.swift */,
+				AD2000000000000000000026 /* FixedPageZoom.swift */,
+				AD2000000000000000000027 /* FixedPagePagedViewController.swift */,
+				AD2000000000000000000028 /* FixedPageWebtoonViewController.swift */,
+				AD2000000000000000000029 /* FixedPageReaderViewController.swift */,
+				AD200000000000000000002A /* FixedPageReaderView.swift */,
 			);
 			path = Features/Reader;
 			sourceTree = "<group>";
@@ -745,7 +773,9 @@
 				EF20000000000000000000C4 /* EPUBPaginator.swift */,
 				AD200000000000000000000D /* LocalBookConversion.swift */,
 				AD200000000000000000000E /* MarkdownEPUBConverter.swift */,
-				AD2000000000000000000010 /* ComicArchiveEPUBConverter.swift */,
+				AD2000000000000000000020 /* LocalMangaArchive.swift */,
+				AD2000000000000000000021 /* LocalPDFArchive.swift */,
+				AD2000000000000000000022 /* LocalFixedPageBook.swift */,
 				AD2000000000000000000011 /* HTMLEPUBConverter.swift */,
 			);
 			path = LocalBook;
@@ -1075,7 +1105,17 @@
 				AD100000000000000000000F /* MOBIZlib.swift in Sources */,
 				AD100000000000000000000D /* LocalBookConversion.swift in Sources */,
 				AD100000000000000000000E /* MarkdownEPUBConverter.swift in Sources */,
-				AD1000000000000000000010 /* ComicArchiveEPUBConverter.swift in Sources */,
+				AD1000000000000000000020 /* LocalMangaArchive.swift in Sources */,
+				AD1000000000000000000021 /* LocalPDFArchive.swift in Sources */,
+				AD1000000000000000000022 /* LocalFixedPageBook.swift in Sources */,
+				AD1000000000000000000023 /* FixedPageModels.swift in Sources */,
+				AD1000000000000000000024 /* FixedPageImageLoader.swift in Sources */,
+				AD1000000000000000000025 /* PDFPageRasterizer.swift in Sources */,
+				AD1000000000000000000026 /* FixedPageZoom.swift in Sources */,
+				AD1000000000000000000027 /* FixedPagePagedViewController.swift in Sources */,
+				AD1000000000000000000028 /* FixedPageWebtoonViewController.swift in Sources */,
+				AD1000000000000000000029 /* FixedPageReaderViewController.swift in Sources */,
+				AD100000000000000000002A /* FixedPageReaderView.swift in Sources */,
 				AD1000000000000000000011 /* HTMLEPUBConverter.swift in Sources */,
 				EB1000000000000000000003 /* EPUBIllustrationsView.swift in Sources */,
 				EB1000000000000000000F02 /* EPUBInlineImages.swift in Sources */,

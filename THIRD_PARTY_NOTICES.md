@@ -35,11 +35,15 @@
 - 随阅读组件分发的 OpenDyslexic、iA Writer Duospace、AccessibleDfA 字体保留原始资源，版权及许可说明一并收录在上述许可文件中。
 - iOS 依赖版本和来源由 Xcode 工程内的 `Package.resolved` 锁定；未使用 Readium LCP 或云端解密服务。
 
-## Yuedu-reader（MOBI / AZW3 转换、漫画包导入）
+## Yuedu-reader（MOBI / AZW3 转换、漫画与 PDF 阅读器）
 
 - 项目：<https://github.com/CHANG-JUI-LIN/Yuedu-reader>。
 - 用途：导入 MOBI / AZW3 / AZW / PRC 时转成 EPUB。移植的文件在 [Sources/LegadoCore/MOBI](Sources/LegadoCore/MOBI)（`MOBIFile`、`MOBIHeaders`、`MOBIIndex`、`MOBIMetadata`、`MOBIByteReader`、`PalmDOCDecompressor`、`MOBI6Converter`、`KF8Converter`、`MOBIMarkupNormalizer`、`MOBIConvertedBook`、`MOBIEPUBWriter`、`EPUBPackageArchive`、`MOBIZlib`），已去掉 Yuedu 的应用依赖（日志、性能追踪、本地化、书库），ZIP 写入改用 ZIPFoundation 0.9.20 的同步接口。
-- 用途（CBZ / ZIP 漫画导入）：[Sources/LegadoCore/LocalBook/ComicArchiveEPUBConverter.swift](Sources/LegadoCore/LocalBook/ComicArchiveEPUBConverter.swift) 里挑选、排序漫画页（跳过 `__MACOSX` 和隐藏文件、按路径自然排序）和读取 `ComicInfo.xml` 的做法参考自 Yuedu-reader 的 `Modules/Core/Comic/LocalMangaArchive.swift`，该文件同样保留 MPL-2.0 许可声明。
+- 用途（漫画与 PDF 固定页阅读器）：CBZ / ZIP 漫画和 PDF 原样导入，用移植自 Yuedu-reader 的固定页阅读器阅读。
+  - [Sources/LegadoCore/LocalBook/LocalMangaArchive.swift](Sources/LegadoCore/LocalBook/LocalMangaArchive.swift)：移植自 `Modules/Core/Comic/LocalMangaArchive.swift`（漫画页挑选与自然排序、跳过 `__MACOSX` 和隐藏文件、`ComicInfo.xml`、按页从压缩包读取的共享读取器），ZIP 读取改用 ZIPFoundation 0.9.20 的同步接口，增加 GB18030 文件名和按子文件夹分章。
+  - [Sources/LegadoCore/LocalBook/LocalPDFArchive.swift](Sources/LegadoCore/LocalBook/LocalPDFArchive.swift)：移植自 `Modules/Core/PDF/LocalPDFArchive.swift`（打开、书名作者、书签展平成目录），封面改用 Core Graphics 绘制。
+  - [App/Features/FixedPageReader](App/Features/FixedPageReader)：移植自 `Modules/Features/FixedPageReader/`（`FixedPageReaderView`、`FixedPageReaderViewController`、`Paged/`、`Webtoon/`、`FixedPageZoom`、`FixedPageZoomableScrollView`、`FixedPageReaderConfiguration`、`FixedPageReadingMode`、`FixedPageAutoScrollButton` 等）以及 `Modules/Core/Comic/FixedPageImageLoader.swift`、`FixedPageCropBordersProcessor.swift`、`FixedPageSplitProcessor.swift`、`MangaChapter.swift`、`Modules/Core/PDF/PDFPageRasterizer.swift`；图片加载由 Nuke 改为 ImageIO 缩小解码加内存缓存，界面改为兼容 iOS 15 的写法和简体中文，去掉了 Yuedu 的书源、在线漫画、订阅、统计和日志依赖。
+  - Yuedu-reader 在这些文件里注明，翻页 / 条漫模式、双页、切分双页大图、裁切留白、条漫布局等做法改编自 Aidoku（<https://github.com/Aidoku/Aidoku>，GPL-3.0），与本项目的 GPL v3 相容。
 - 许可：Mozilla Public License 2.0（文件级 copyleft），完整文本见 <https://mozilla.org/MPL/2.0/>。这些文件保留 MPL-2.0 许可声明，修改后的源码按 MPL-2.0 随本项目公开；本项目其余部分仍以 GPL v3 提供（MPL-2.0 第 3.3 节允许与 GPL 组合）。
 
 ## foliate-js（MOBI 解析）
