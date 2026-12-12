@@ -140,6 +140,116 @@ public enum LocalPDFArchive {
         return data as Data
     }
 
+    // MARK: 文字层（搜索、朗读）
+
+    /// PDF 有没有文字层：前几页里有一页抽得出文字就算有（扫描版 PDF 每页只是一张图，没有文字可搜、可读）。
+    public static func hasTextLayer(_ document: PDFDocument, samplePages: Int = 12) -> Bool {
+        let count = min(document.pageCount, max(samplePages, 1))
+        for index in 0..<count {
+            let text = document.page(at: index)?.string ?? ""
+            if text.contains(where: { !$0.isWhitespace }) { return true }
+        }
+        return false
+    }
+
+    public static func hasTextLayer(at url: URL) -> Bool {
+        guard let document = try? openDocument(at: url) else { return false }
+        return hasTextLayer(document)
+    }
+
+    /// 一页的文字（朗读用）：PDF 每行末尾都是硬换行，把同一段里被折断的行接起来（见 `readableText`）。
+    public static func pageText(at url: URL, page: Int) -> String? {
+        guard let document = try? openDocument(at: url), page >= 0, page < document.pageCount,
+              let raw = document.page(at: page)?.string else { return nil }
+        return readableText(raw)
+    }
+
+    /// 结尾是这些字符的行是一段的结尾；别的行和下一行接起来。
+    private static let paragraphEndings: Set<Character> = ["。", "！", "？", "…", "」", "』", "”", "：", "；", ".", "!", "?", ":", ";", "\""]
+
+    /// 把 PDF 抽出的文字整理成段落：去掉每行首尾空白和空行，同一段里折断的行接起来
+    /// （英文单词之间补一个空格，中文直接相连），行尾是句号、问号、引号等时另起一段。
+    public static func readableText(_ raw: String) -> String {
+        let lines = raw.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        var paragraphs: [String] = []
+        var current = ""
+        for line in lines {
+            if current.isEmpty {
+                current = line
+            } else if let last = current.last, let first = line.first, last.isASCII, last.isLetter || last == ",", first.isASCII, first.isLetter {
+                current += " " + line
+            } else {
+                current += line
+            }
+            if let last = current.last, paragraphEndings.contains(last) {
+                paragraphs.append(current)
+                current = ""
+            }
+        }
+        if !current.isEmpty { paragraphs.append(current) }
+        return paragraphs.joined(separator: "\n")
+    }
+
+    /// 全书搜索的一处结果：第几页（从 0 开始），这一处前后的一小段文字，关键字在这段文字里的位置（UTF-16）。
+    public struct SearchHit: Equatable, Hashable, Sendable {
+        public let page: Int
+        public let snippet: String
+        public let matchLocation: Int
+        public let matchLength: Int
+
+        public var match: NSRange { NSRange(location: matchLocation, length: matchLength) }
+
+        public init(page: Int, snippet: String, match: NSRange) {
+            self.page = page
+            self.snippet = snippet
+            self.matchLocation = match.location
+            self.matchLength = match.length
+        }
+    }
+
+    /// 在整本 PDF 的文字层里找 `query`（不分大小写、全半角），按页码顺序，最多 `limit` 处。取消时停下，返回已经找到的。
+    public static func search(_ query: String, in url: URL, limit: Int = 300) throws -> [SearchHit] {
+        let document = try openDocument(at: url)
+        return search(query, in: document, limit: limit)
+    }
+
+    public static func search(_ query: String, in document: PDFDocument, limit: Int = 300) -> [SearchHit] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty, limit > 0 else { return [] }
+        var hits: [SearchHit] = []
+        for index in 0..<document.pageCount {
+            if Task.isCancelled { break }
+            guard let raw = document.page(at: index)?.string, !raw.isEmpty else { continue }
+            // 搜索和显示都在折好行的文字上做：关键字跨行时也找得到。
+            let text = readableText(raw) as NSString
+            var searchRange = NSRange(location: 0, length: text.length)
+            while searchRange.length > 0 {
+                let found = text.range(of: needle, options: [.caseInsensitive, .widthInsensitive], range: searchRange)
+                guard found.location != NSNotFound else { break }
+                hits.append(snippetHit(page: index, text: text, match: found))
+                if hits.count >= limit { return hits }
+                let next = NSMaxRange(found)
+                searchRange = NSRange(location: next, length: text.length - next)
+            }
+        }
+        return hits
+    }
+
+    private static func snippetHit(page: Int, text: NSString, match: NSRange) -> SearchHit {
+        let start = max(0, match.location - 20)
+        let end = min(text.length, NSMaxRange(match) + 40)
+        // 不切在代理对中间。
+        let range = text.rangeOfComposedCharacterSequences(for: NSRange(location: start, length: end - start))
+        let piece = text.substring(with: range).replacingOccurrences(of: "\n", with: " ")
+        let prefix = range.location > 0 ? "…" : ""
+        let suffix = NSMaxRange(range) < text.length ? "…" : ""
+        let snippet = prefix + piece + suffix
+        let location = (prefix as NSString).length + (match.location - range.location)
+        return SearchHit(page: page, snippet: snippet, match: NSRange(location: location, length: match.length))
+    }
+
     private static func pageIndex(of outline: PDFOutline, in document: PDFDocument) -> Int? {
         // 大多数书签带目标位置，有的带等价的 GoTo 动作。
         let page = outline.destination?.page ?? (outline.action as? PDFActionGoTo)?.destination.page

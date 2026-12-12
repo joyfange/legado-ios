@@ -74,6 +74,26 @@ actor PDFPageRasterizer {
         return image
     }
 
+    // MARK: 文字层（墨卷：搜索、朗读）
+
+    /// 这本 PDF 有没有文字层（扫描版只有图片，不能搜索、朗读）。
+    func hasTextLayer(fileURL: URL) -> Bool {
+        guard let document = document(for: fileURL) else { return false }
+        return LocalPDFArchive.hasTextLayer(document)
+    }
+
+    /// 全书搜索（在这个 actor 里读打开的文档；调用的任务取消时停下）。
+    func search(_ query: String, fileURL: URL, limit: Int = 300) -> [LocalPDFArchive.SearchHit] {
+        guard let document = document(for: fileURL) else { return [] }
+        return LocalPDFArchive.search(query, in: document, limit: limit)
+    }
+
+    /// 一页整理成段落的文字（朗读用）；这一页没有文字时为空字符串。
+    func pageText(fileURL: URL, page: Int) -> String? {
+        guard let document = document(for: fileURL), page >= 0, page < document.pageCount else { return nil }
+        return LocalPDFArchive.readableText(document.page(at: page)?.string ?? "")
+    }
+
     /// 关掉阅读器时放掉画好的页面和打开的文档。
     func purge() {
         cache.removeAllObjects()

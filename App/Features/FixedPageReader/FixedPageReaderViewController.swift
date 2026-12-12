@@ -79,6 +79,10 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
         state.onPrevChapter = { [weak self] in self?.loadPreviousSection() }
         state.onStopAutoScroll = { [weak self] in self?.reader?.stopAutoScroll() }
         state.onToggleAutoScroll = { [weak self] in self?.reader?.toggleAutoScroll() }
+        state.pageTitle = { [weak self] page in
+            guard let self else { return "第 \(page + 1) 页" }
+            return LocalFixedPageBook.pageTitle(page: page, kind: self.kind, sections: self.sections)
+        }
         state.onReload = { [weak self] in
             guard let self else { return }
             self.loadDocument(startPage: self.hasShownPages ? self.currentPage : self.initialPage)
@@ -162,6 +166,8 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
     private struct LoadedDocument: Sendable {
         var pages: [FixedPage]
         var sections: [LocalFixedPageSection]
+        /// PDF 有文字层（可以搜索、朗读）。
+        var hasTextLayer = false
     }
 
     private enum LoadError: Error {
@@ -236,7 +242,8 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
                 if ratios.indices.contains(index) { page.isWide = ratios[index] >= 1.15 }
                 return page
             }
-            return LoadedDocument(pages: pages, sections: sections)
+            let hasTextLayer = await rasterizer.hasTextLayer(fileURL: fileURL)
+            return LoadedDocument(pages: pages, sections: sections, hasTextLayer: hasTextLayer)
         }
     }
 
@@ -258,6 +265,7 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
             FixedPageChapterListItem(index: offset, title: section.title)
         }
         state.totalPages = pages.count
+        state.hasTextLayer = document.hasTextLayer
         reader?.setPages(pages, startPage: start)
         hasShownPages = true
         syncSection(forPage: start)
