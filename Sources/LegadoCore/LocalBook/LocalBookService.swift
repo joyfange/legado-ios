@@ -10,7 +10,7 @@ public enum LocalBookError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .unsupportedFormat: "当前支持 TXT、EPUB、MOBI、AZW3 和 Markdown 本地书"
+        case .unsupportedFormat: "当前支持 TXT、EPUB、MOBI、AZW3、Markdown、HTML 和 CBZ / ZIP 漫画本地书"
         case .oversized: "本地书超过当前配置允许的大小"
         case .unreadableEncoding: "无法识别 TXT 编码"
         case .missingFile: "本地书文件已丢失"
@@ -104,12 +104,12 @@ public struct LocalBookService: Sendable {
         LocalBookService(tocRules: TxtTocRuleDefaults.load())
     }
 
-    /// 书架上存的本地书文件：TXT 和 EPUB（MOBI / AZW3 / Markdown 导入时已转成 EPUB）。
+    /// 书架上存的本地书文件：TXT 和 EPUB（MOBI / AZW3 / Markdown / HTML / 漫画包导入时已转成 EPUB）。
     public static func supports(_ url: URL) -> Bool {
         url.isFileURL && ["txt", "epub"].contains(url.pathExtension.lowercased())
     }
 
-    /// 能导入的文件：书架直接读的 TXT / EPUB，加上导入时转成 EPUB 的 MOBI / AZW3 / AZW / PRC / Markdown。
+    /// 能导入的文件：书架直接读的 TXT / EPUB，加上导入时转成 EPUB 的 MOBI / AZW3 / AZW / PRC / Markdown / HTML / CBZ / ZIP 漫画。
     public static func canImport(_ url: URL) -> Bool {
         supports(url) || (url.isFileURL && LocalBookConversion.isConvertible(url))
     }
@@ -139,7 +139,7 @@ public struct LocalBookService: Sendable {
         try validateFile(source)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         if LocalBookConversion.isConvertible(source) {
-            // MOBI / AZW3 / Markdown：转成 EPUB 存进书库，按 EPUB 导入。
+            // MOBI / AZW3 / Markdown / HTML / 漫画包：转成 EPUB 存进书库，按 EPUB 导入。
             let destination = directory.appendingPathComponent(UUID().uuidString + ".epub")
             try LocalBookConversion.convertToEPUB(source: source, destination: destination,
                                                   fallbackTitle: source.deletingPathExtension().lastPathComponent)

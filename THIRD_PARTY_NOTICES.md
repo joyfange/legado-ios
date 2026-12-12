@@ -35,10 +35,11 @@
 - 随阅读组件分发的 OpenDyslexic、iA Writer Duospace、AccessibleDfA 字体保留原始资源，版权及许可说明一并收录在上述许可文件中。
 - iOS 依赖版本和来源由 Xcode 工程内的 `Package.resolved` 锁定；未使用 Readium LCP 或云端解密服务。
 
-## Yuedu-reader（MOBI / AZW3 转换）
+## Yuedu-reader（MOBI / AZW3 转换、漫画包导入）
 
 - 项目：<https://github.com/CHANG-JUI-LIN/Yuedu-reader>。
 - 用途：导入 MOBI / AZW3 / AZW / PRC 时转成 EPUB。移植的文件在 [Sources/LegadoCore/MOBI](Sources/LegadoCore/MOBI)（`MOBIFile`、`MOBIHeaders`、`MOBIIndex`、`MOBIMetadata`、`MOBIByteReader`、`PalmDOCDecompressor`、`MOBI6Converter`、`KF8Converter`、`MOBIMarkupNormalizer`、`MOBIConvertedBook`、`MOBIEPUBWriter`、`EPUBPackageArchive`、`MOBIZlib`），已去掉 Yuedu 的应用依赖（日志、性能追踪、本地化、书库），ZIP 写入改用 ZIPFoundation 0.9.20 的同步接口。
+- 用途（CBZ / ZIP 漫画导入）：[Sources/LegadoCore/LocalBook/ComicArchiveEPUBConverter.swift](Sources/LegadoCore/LocalBook/ComicArchiveEPUBConverter.swift) 里挑选、排序漫画页（跳过 `__MACOSX` 和隐藏文件、按路径自然排序）和读取 `ComicInfo.xml` 的做法参考自 Yuedu-reader 的 `Modules/Core/Comic/LocalMangaArchive.swift`，该文件同样保留 MPL-2.0 许可声明。
 - 许可：Mozilla Public License 2.0（文件级 copyleft），完整文本见 <https://mozilla.org/MPL/2.0/>。这些文件保留 MPL-2.0 许可声明，修改后的源码按 MPL-2.0 随本项目公开；本项目其余部分仍以 GPL v3 提供（MPL-2.0 第 3.3 节允许与 GPL 组合）。
 
 ## foliate-js（MOBI 解析）

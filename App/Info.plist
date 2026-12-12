@@ -30,6 +30,9 @@
 				<string>com.amazon.azw</string>
 				<string>com.amazon.mobi-ebook</string>
 				<string>com.amazon.mobi8-ebook</string>
+				<string>com.macitbetter.cbz-archive</string>
+				<string>public.html</string>
+				<string>public.xhtml</string>
 			</array>
 		</dict>
 		<dict>
@@ -236,6 +239,46 @@
 					<string>application/vnd.amazon.ebook</string>
 					<string>application/x-mobi8-ebook</string>
 				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.zip-archive</string>
+				<string>public.content</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>CBZ 漫画</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.macitbetter.cbz-archive</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>cbz</string>
+				</array>
+				<key>public.mime-type</key>
+				<string>application/vnd.comicbook+zip</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.html</string>
+				<string>public.xml</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>XHTML 网页</string>
+			<key>UTTypeIdentifier</key>
+			<string>public.xhtml</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>xhtml</string>
+				</array>
+				<key>public.mime-type</key>
+				<string>application/xhtml+xml</string>
 			</dict>
 		</dict>
 	</array>

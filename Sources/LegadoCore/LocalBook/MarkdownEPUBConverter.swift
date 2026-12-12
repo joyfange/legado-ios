@@ -100,7 +100,8 @@ enum MarkdownEPUBConverter {
 
     // MARK: Package
 
-    private static func write(chapters: [Chapter], images: [Image], title: String, author: String?,
+    /// 打包成 EPUB（HTML 转换也用它）。
+    static func write(chapters: [Chapter], images: [Image], title: String, author: String?,
                               language: String?, identifier: String, to url: URL) throws {
         let escape = MOBIMarkupNormalizer.escaped
         let lang = language ?? (title.unicodeScalars.contains { $0.value >= 0x4E00 && $0.value <= 0x9FFF } ? "zh" : "und")

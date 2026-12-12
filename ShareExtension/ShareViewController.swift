@@ -109,10 +109,11 @@ final class ShareViewController: UIViewController {
 
     static func bestType(for provider: NSItemProvider) -> String? {
         let ids = provider.registeredTypeIdentifiers
-        // MOBI / AZW3 / Markdown 也收（墨卷导入时转成 EPUB）；Markdown 放在纯文本前面，免得被当成 TXT 拿走。
-        let preferred = ["org.idpf.epub-container", "org.mobipocket.mobi", "com.amazon.azw", "com.amazon.azw3",
-                         "com.amazon.mobi8-ebook", "com.amazon.mobi-ebook", "net.daringfireball.markdown",
-                         "public.plain-text", "public.zip-archive", "public.json"]
+        // MOBI / AZW3 / Markdown / CBZ / HTML 也收（墨卷导入时转成 EPUB）；Markdown、HTML 放在纯文本前面，免得被当成 TXT 拿走。
+        var preferred = ["org.idpf.epub-container", "org.mobipocket.mobi", "com.amazon.azw", "com.amazon.azw3",
+                         "com.amazon.mobi8-ebook", "com.amazon.mobi-ebook", "net.daringfireball.markdown"]
+        preferred += ["com.macitbetter.cbz-archive", "public.html", "public.xhtml",
+                      "public.plain-text", "public.zip-archive", "public.json"]
         for want in preferred {
             guard let wanted = UTType(want) else { continue }
             if let id = ids.first(where: { UTType($0)?.conforms(to: wanted) == true }) { return id }
@@ -126,7 +127,8 @@ final class ShareViewController: UIViewController {
         if name.isEmpty { name = url.lastPathComponent }
         name = name.replacingOccurrences(of: "/", with: "_")
         let ext = (name as NSString).pathExtension.lowercased()
-        let known = ["epub", "txt", "zip", "json", "mobi", "azw3", "azw", "prc", "md", "markdown"]
+        var known = ["epub", "txt", "zip", "json", "mobi", "azw3", "azw", "prc", "md", "markdown"]
+        known += ["cbz", "html", "htm", "xhtml"]
         if ext.isEmpty || !known.contains(ext) {
             let urlExt = url.pathExtension.lowercased()
             if known.contains(urlExt) {

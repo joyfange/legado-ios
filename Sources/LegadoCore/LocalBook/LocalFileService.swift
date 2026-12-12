@@ -51,7 +51,7 @@ public actor LocalFileService {
         let values = try source.resourceValues(forKeys: [.isRegularFileKey])
         guard values.isRegularFile == true else { throw LocalFileError.missingFile }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        // MOBI / AZW3 / AZW / Markdown 导入时转成 EPUB，书库里只存转好的「原文件名.epub」，
+        // MOBI / AZW3 / AZW / Markdown / HTML / CBZ / ZIP 漫画导入时转成 EPUB，书库里只存转好的「原文件名.epub」，
         // 之后和真正的 EPUB 一模一样（同一个阅读引擎、书名作者封面都从 EPUB 里读）。
         let converts = LocalBookConversion.isConvertible(source)
         let fileExtension = converts ? "epub" : source.pathExtension

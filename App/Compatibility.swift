@@ -294,11 +294,15 @@ private struct ReadingLocalBookFilePicker: UIViewControllerRepresentable {
         // Keep source JSON out of the local-book picker.
         let epub = UTType(filenameExtension: "epub") ?? UTType(importedAs: "org.idpf.epub-container")
         var types: [UTType] = [.plainText, epub]
-        // MOBI / AZW3 / AZW / PRC、Markdown：导入时转成 EPUB（类型在 Info.plist 的 UTImportedTypeDeclarations 里声明）。
-        let converted: [(String, String)] = [
+        // MOBI / AZW3 / AZW / PRC、Markdown、CBZ / ZIP 漫画、HTML：导入时转成 EPUB（类型在 Info.plist 的 UTImportedTypeDeclarations 里声明）。
+        var converted: [(String, String)] = [
             ("mobi", "org.mobipocket.mobi"), ("prc", "org.mobipocket.mobi"),
             ("azw3", "com.amazon.azw"), ("azw", "com.amazon.azw"),
             ("md", "net.daringfireball.markdown"), ("markdown", "net.daringfireball.markdown")
+        ]
+        converted += [
+            ("cbz", "com.macitbetter.cbz-archive"), ("zip", "public.zip-archive"),
+            ("html", "public.html"), ("htm", "public.html"), ("xhtml", "public.xhtml")
         ]
         for (fileExtension, identifier) in converted {
             let type = UTType(filenameExtension: fileExtension) ?? UTType(importedAs: identifier)

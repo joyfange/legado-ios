@@ -1,11 +1,17 @@
 import Foundation
 
-/// 导入时先转成 EPUB 的本地书格式：MOBI / AZW3 / AZW / PRC（Kindle）和 Markdown。
+/// 导入时先转成 EPUB 的本地书格式：MOBI / AZW3 / AZW / PRC（Kindle）、Markdown、
+/// CBZ / ZIP 漫画（每页一张图）和单个 HTML / HTM / XHTML 网页。
 /// 转好的 EPUB 和真正的 EPUB 走同一条导入、阅读路径（同一个原生 EPUB 引擎），书架上的书名、作者、封面也从转出的 EPUB 里读。
 public enum LocalBookConversion {
     public static let kindleExtensions: Set<String> = ["mobi", "azw3", "azw", "prc"]
     public static let markdownExtensions: Set<String> = ["md", "markdown"]
-    public static var convertibleExtensions: Set<String> { kindleExtensions.union(markdownExtensions) }
+    /// 漫画压缩包：CBZ，以及装着图片的普通 ZIP。
+    public static let comicExtensions: Set<String> = ["cbz", "zip"]
+    public static let htmlExtensions: Set<String> = ["html", "htm", "xhtml"]
+    public static var convertibleExtensions: Set<String> {
+        kindleExtensions.union(markdownExtensions).union(comicExtensions).union(htmlExtensions)
+    }
 
     public static func isConvertible(_ url: URL) -> Bool {
         convertibleExtensions.contains(url.pathExtension.lowercased())
@@ -16,13 +22,23 @@ public enum LocalBookConversion {
         MOBIFile.isMOBI(data)
     }
 
+    /// ZIP / CBZ 里有没有能当漫画页的图片（jpg / jpeg / png / gif / webp，不算 __MACOSX 和隐藏文件）。
+    public static func containsComicImages(_ url: URL) -> Bool {
+        ComicArchiveEPUBConverter.containsImages(url)
+    }
+
     /// 把 `source` 转成 EPUB 写到 `destination`（覆盖已有文件）。
     /// `fallbackTitle` 是文件里没有书名时用的书名（一般是原文件名去掉扩展名）。
     /// 失败时抛出带简体中文说明的错误（DRM、压缩方式不支持、文件损坏等），并删掉写了一半的文件。
     public static func convertToEPUB(source: URL, destination: URL, fallbackTitle: String) throws {
+        let fileExtension = source.pathExtension.lowercased()
         do {
-            if markdownExtensions.contains(source.pathExtension.lowercased()) {
+            if markdownExtensions.contains(fileExtension) {
                 try MarkdownEPUBConverter.convert(source: source, to: destination, fallbackTitle: fallbackTitle)
+            } else if htmlExtensions.contains(fileExtension) {
+                try HTMLEPUBConverter.convert(source: source, to: destination, fallbackTitle: fallbackTitle)
+            } else if comicExtensions.contains(fileExtension) {
+                try convertComic(source: source, destination: destination, fallbackTitle: fallbackTitle)
             } else {
                 try convertKindle(source: source, destination: destination, fallbackTitle: fallbackTitle)
             }
@@ -30,6 +46,18 @@ public enum LocalBookConversion {
             try? FileManager.default.removeItem(at: destination)
             throw error
         }
+    }
+
+    private static func convertComic(source: URL, destination: URL, fallbackTitle: String) throws {
+        // 改了扩展名的 EPUB（.zip）：原样存成 EPUB。
+        if source.pathExtension.lowercased() == "zip", ComicArchiveEPUBConverter.isEPUBContainer(source) {
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try FileManager.default.removeItem(at: destination)
+            }
+            try FileManager.default.copyItem(at: source, to: destination)
+            return
+        }
+        try ComicArchiveEPUBConverter.convert(source: source, to: destination, fallbackTitle: fallbackTitle)
     }
 
     private static func convertKindle(source: URL, destination: URL, fallbackTitle: String) throws {

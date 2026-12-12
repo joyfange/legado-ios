@@ -9,7 +9,7 @@ import ZIPFoundation
 
 /// Packs the files of an EPUB that a converter wrote (MOBI, Markdown) into
 /// one OCF archive: `mimetype` first and stored, as OCF requires, then every entry
-/// deflated, in the order given.
+/// deflated (unless marked stored), in the order given.
 ///
 /// 墨卷: synchronous, on the plain ZIPFoundation 0.9.20 API (Yuedu uses Readium's
 /// async fork); entries are written straight from memory, no staging folder.
@@ -24,6 +24,8 @@ enum EPUBPackageArchive {
         /// The path inside the archive, e.g. `OPS/package.opf`.
         var path: String
         var content: Content
+        /// 墨卷: false 时原样存储不压缩（JPEG / PNG 等本身已压缩的图片，再压一遍只是白费时间）。
+        var compressed: Bool = true
 
         static func data(_ path: String, _ data: Data) -> Entry { Entry(path: path, content: .data(data)) }
         static func text(_ path: String, _ text: String) -> Entry { Entry(path: path, content: .data(Data(text.utf8))) }
@@ -53,7 +55,7 @@ enum EPUBPackageArchive {
         try add(.data("mimetype", Data("application/epub+zip".utf8)), to: archive, compression: .none)
         var written: Set<String> = ["mimetype"]
         for entry in entries where written.insert(entry.path).inserted {
-            try add(entry, to: archive, compression: .deflate)
+            try add(entry, to: archive, compression: entry.compressed ? .deflate : .none)
         }
     }
 

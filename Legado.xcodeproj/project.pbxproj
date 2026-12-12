@@ -129,6 +129,8 @@
 		AD100000000000000000000F /* MOBIZlib.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD200000000000000000000F /* MOBIZlib.swift */; };
 		AD100000000000000000000D /* LocalBookConversion.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD200000000000000000000D /* LocalBookConversion.swift */; };
 		AD100000000000000000000E /* MarkdownEPUBConverter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD200000000000000000000E /* MarkdownEPUBConverter.swift */; };
+		AD1000000000000000000010 /* ComicArchiveEPUBConverter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000010 /* ComicArchiveEPUBConverter.swift */; };
+		AD1000000000000000000011 /* HTMLEPUBConverter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2000000000000000000011 /* HTMLEPUBConverter.swift */; };
 		C10000000000000000000019 /* ContentSanitizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000019 /* ContentSanitizer.swift */; };
 		C1000000000000000000001A /* ReplaceRuleRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2000000000000000000001A /* ReplaceRuleRepository.swift */; };
 		C1000000000000000000001B /* ReadingActivityRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2000000000000000000001B /* ReadingActivityRepository.swift */; };
@@ -321,6 +323,8 @@
 		AD200000000000000000000F /* MOBIZlib.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/MOBI/MOBIZlib.swift; sourceTree = SOURCE_ROOT; };
 		AD200000000000000000000D /* LocalBookConversion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/LocalBook/LocalBookConversion.swift; sourceTree = SOURCE_ROOT; };
 		AD200000000000000000000E /* MarkdownEPUBConverter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/LocalBook/MarkdownEPUBConverter.swift; sourceTree = SOURCE_ROOT; };
+		AD2000000000000000000010 /* ComicArchiveEPUBConverter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/LocalBook/ComicArchiveEPUBConverter.swift; sourceTree = SOURCE_ROOT; };
+		AD2000000000000000000011 /* HTMLEPUBConverter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/LocalBook/HTMLEPUBConverter.swift; sourceTree = SOURCE_ROOT; };
 		C20000000000000000000019 /* ContentSanitizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentSanitizer.swift; sourceTree = "<group>"; };
 		C2000000000000000000001A /* ReplaceRuleRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReplaceRuleRepository.swift; sourceTree = "<group>"; };
 		C2000000000000000000001B /* ReadingActivityRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadingActivityRepository.swift; sourceTree = "<group>"; };
@@ -741,6 +745,8 @@
 				EF20000000000000000000C4 /* EPUBPaginator.swift */,
 				AD200000000000000000000D /* LocalBookConversion.swift */,
 				AD200000000000000000000E /* MarkdownEPUBConverter.swift */,
+				AD2000000000000000000010 /* ComicArchiveEPUBConverter.swift */,
+				AD2000000000000000000011 /* HTMLEPUBConverter.swift */,
 			);
 			path = LocalBook;
 			sourceTree = "<group>";
@@ -1069,6 +1075,8 @@
 				AD100000000000000000000F /* MOBIZlib.swift in Sources */,
 				AD100000000000000000000D /* LocalBookConversion.swift in Sources */,
 				AD100000000000000000000E /* MarkdownEPUBConverter.swift in Sources */,
+				AD1000000000000000000010 /* ComicArchiveEPUBConverter.swift in Sources */,
+				AD1000000000000000000011 /* HTMLEPUBConverter.swift in Sources */,
 				EB1000000000000000000003 /* EPUBIllustrationsView.swift in Sources */,
 				EB1000000000000000000F02 /* EPUBInlineImages.swift in Sources */,
 				EB1000000000000000000F01 /* EPUBInlineContent.swift in Sources */,
