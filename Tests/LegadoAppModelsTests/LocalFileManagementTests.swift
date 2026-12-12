@@ -100,13 +100,14 @@ struct LocalFileManagementTests {
         let (root, original, model) = try await fixture()
         defer { try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("原文件.txt")
-        let unsupported = root.appendingPathComponent("unsupported.pdf")
-        try Data("pdf".utf8).write(to: unsupported)
+        // PDF 现在能导入（固定页阅读器）；换一个仍不支持的格式。
+        let unsupported = root.appendingPathComponent("unsupported.mp3")
+        try Data("mp3".utf8).write(to: unsupported)
         await model.importLocalFiles([source, unsupported, source])
         // 同一文件导入两次只新增一本书，第二次识别为已在书架上
         #expect(model.books.count == 2)
         #expect(model.books.first == original)
-        #expect(model.errorMessage?.contains("unsupported.pdf") == true)
+        #expect(model.errorMessage?.contains("unsupported.mp3") == true)
         #expect(try await model.localFiles.list().count == 2)
     }
 

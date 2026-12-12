@@ -68,8 +68,10 @@ struct FixedPageBookTests {
         #expect(stored.book.coverUrl?.hasPrefix("data:image/png;base64,") == true)
         #expect(stored.chapters.map(\.title) == ["第1话", "第2话", "第2话 · 第 2 页"])
 
+        // 书库里的文件名是 UUID（LocalBookService.importFile），重新打开时书名来自文件名；页数、目录照旧。
         let reopened = try LocalBookService().openFile(at: storedURL)
-        #expect(reopened.book.name == "测试漫画")
+        #expect(reopened.book.totalChapterNum == 3)
+        #expect(reopened.chapters.map(\.title) == stored.chapters.map(\.title))
         let chapters = try LocalBookService().loadChapters(book: stored.book).chapters
         #expect(chapters.count == 3)
         #expect(try LocalBookService().loadCover(at: storedURL) != nil)
