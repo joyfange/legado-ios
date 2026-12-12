@@ -246,19 +246,26 @@ struct LocalMangaArchiveIndex {
     }
 
     /// 图片的像素尺寸（已按 EXIF 方向转正），只读条目开头的一小段；读不出时再读整张。
+    /// 每读一块（16 KB）就试着读尺寸，读到就停：打开「自动切分双页大图」时要量全书每一页，
+    /// 以前每页固定解压 128 KB，几百页的漫画打开要等好几秒。
     func imagePixelSize(forEntryPath path: String) -> CGSize? {
         guard let entry = entriesByPath[path], entry.uncompressedSize <= LocalMangaArchive.entrySizeLimit else { return nil }
         var head = Data()
+        var found: CGSize?
         do {
             _ = try archive.extract(entry, skipCRC32: true) { chunk in
                 head.append(chunk)
+                if let size = Self.pixelSize(of: head) {
+                    found = size
+                    throw HeaderComplete()
+                }
                 if head.count >= 128 * 1_024 { throw HeaderComplete() }
             }
         } catch is HeaderComplete {
         } catch {
             return nil
         }
-        if let size = Self.pixelSize(of: head) { return size }
+        if let size = found ?? Self.pixelSize(of: head) { return size }
         guard head.count >= 128 * 1_024, let whole = try? data(forEntryPath: path) else { return nil }
         return Self.pixelSize(of: whole)
     }

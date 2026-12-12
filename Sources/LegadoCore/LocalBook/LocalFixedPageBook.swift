@@ -98,7 +98,8 @@ public enum LocalFixedPageBook {
 
     /// 「章名 · 第 n 页」：漫画按章内页码，PDF 按全书页码；章的第一页就是章名；没有目录时是「第 n 页」。
     public static func pageTitle(page: Int, kind: Kind, sections: [LocalFixedPageSection]) -> String {
-        guard let section = sections.last(where: { $0.startPage <= page }) else { return "第 \(page + 1) 页" }
+        guard let index = sectionIndex(forPage: page, sections: sections) else { return "第 \(page + 1) 页" }
+        let section = sections[index]
         let title = section.title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return "第 \(page + 1) 页" }
         if page == section.startPage { return title }
@@ -108,6 +109,45 @@ public enum LocalFixedPageBook {
 
     public static func pageTitle(page: Int, document: Document) -> String {
         pageTitle(page: page, kind: document.kind, sections: document.sections)
+    }
+
+    // MARK: 目录跳转
+
+    /// `page` 所在的那一节（目录里的下标）：开始页不晚于 `page` 的节里开始得最晚的那个，同一页开始的取目录里靠后的。
+    /// 在第一节开始之前（PDF 的封面、前言常常不在书签里）返回 nil。PDF 的书签不一定按页码排序，这里不依赖顺序。
+    public static func sectionIndex(forPage page: Int, sections: [LocalFixedPageSection]) -> Int? {
+        var best: Int?
+        for (index, section) in sections.enumerated() where section.startPage <= page {
+            if let current = best, sections[current].startPage > section.startPage { continue }
+            best = index
+        }
+        return best
+    }
+
+    /// 「下一章」跳到的页：`page` 之后最近的一节的开始页；后面没有节时为 nil。
+    /// 在第一节之前时跳到第一节（以前会跳过第一节直接到第二节）。
+    public static func nextSectionStart(after page: Int, sections: [LocalFixedPageSection]) -> Int? {
+        sections.map(\.startPage).filter { $0 > page }.min()
+    }
+
+    /// 「上一章」跳到的页：已经过了这一节的开头时回到这一节开头，否则到上一节开头；前面没有节时为 nil。
+    public static func previousSectionStart(before page: Int, sections: [LocalFixedPageSection]) -> Int? {
+        sections.map(\.startPage).filter { $0 < page }.max()
+    }
+
+    // MARK: 解码尺寸
+
+    /// 解码一页图片时最长边最多多少像素（ImageIO 缩略图解码的上限）。
+    /// 不裁边：缩到显示宽度；图本来就不比显示宽时按原尺寸。
+    /// 裁边：先按显示宽度的 2.5 倍解码再找边框（裁边最多裁掉 60%，裁完仍不比显示宽度窄），
+    /// 以前裁边时整张按原尺寸解码，上万像素的扫描图一页就要几百 MB。
+    /// 尺寸未知或显示宽度未知时按原尺寸。
+    public static func decodeMaxPixelSize(pixelWidth: Double, pixelHeight: Double, wantedWidth: Double, cropBorders: Bool) -> Double {
+        let original = max(pixelWidth, pixelHeight, 1)
+        guard pixelWidth > 0, pixelHeight > 0, wantedWidth > 0 else { return original }
+        let decodeWidth = cropBorders ? wantedWidth * 2.5 : wantedWidth
+        guard pixelWidth > decodeWidth else { return original }
+        return max(decodeWidth, (decodeWidth * pixelHeight / pixelWidth).rounded(.up))
     }
 
     /// 书架封面：第一页缩成长边 512 像素的 PNG。

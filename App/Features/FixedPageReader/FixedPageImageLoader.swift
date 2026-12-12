@@ -123,26 +123,16 @@ enum FixedPageImageLoader {
         let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
         if orientation >= 5 { swap(&pixelWidth, &pixelHeight) }
         let wantedWidth = targetWidth > 0 ? Double(targetWidth * scale) : 0
-        var cgImage: CGImage?
-        if cropBorders || wantedWidth <= 0 || pixelWidth <= 0 || pixelHeight <= 0 || pixelWidth <= wantedWidth {
-            // 不用缩小（或要先裁边再缩）：按原尺寸解码（带方向）。
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceThumbnailMaxPixelSize: max(pixelWidth, pixelHeight, 1)
-            ]
-            cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
-        } else {
-            let longSide = max(wantedWidth, (wantedWidth * pixelHeight / pixelWidth).rounded(.up))
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceThumbnailMaxPixelSize: longSide
-            ]
-            cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
-        }
+        // 按显示宽度缩小解码（裁边时留出余量），大图不整张解出来。
+        let maxPixelSize = LocalFixedPageBook.decodeMaxPixelSize(pixelWidth: pixelWidth, pixelHeight: pixelHeight,
+                                                                 wantedWidth: wantedWidth, cropBorders: cropBorders)
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
         guard var decoded = cgImage else { return nil }
         if cropBorders, let rect = FixedPageCropBorders.contentRect(in: decoded), let cropped = decoded.cropping(to: rect) {
             decoded = cropped

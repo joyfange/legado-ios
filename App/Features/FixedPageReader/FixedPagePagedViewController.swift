@@ -30,6 +30,8 @@ final class FixedPagePagedViewController: UIViewController, FixedPageModeReader,
     private var spreadZooms: [Int: FixedPageSpreadViewController.Zoom] = [:]
     private var spreadsGeneration = 0
     private var controlsShown = false
+    /// 当前的跨页是不是按双页排的（自动双页随横竖屏变化时比较）。
+    private var spreadsBuiltForDoublePages = false
 
     init(configuration: FixedPageReaderConfiguration, targetWidth: FixedPageTargetWidth) {
         self.configuration = configuration
@@ -62,10 +64,10 @@ final class FixedPagePagedViewController: UIViewController, FixedPageModeReader,
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         // 自动双页：横竖屏变化时重排跨页。
+        // 按「上次是按双页排的」判断，不按「有没有两页的跨页」：只有一页（或封面单页偏移后只剩单页）的书
+        // 横屏时永远没有两页的跨页，以前每次布局（菜单出现、消失）都重排一次，缩放被重置、页面闪一下。
         if configuration.pageSpreadLayout == .auto, !displayPages.isEmpty {
-            let wasDouble = spreads.contains { $0.count > 1 }
-            let isLandscape = view.bounds.width > view.bounds.height
-            if wasDouble != isLandscape {
+            if spreadsBuiltForDoublePages != shouldDisplayDoublePages {
                 let currentPage = currentPageIndex()
                 buildSpreads()
                 goToPage(currentPage, animated: false)
@@ -142,6 +144,7 @@ final class FixedPagePagedViewController: UIViewController, FixedPageModeReader,
     private func buildSpreads() {
         spreadsGeneration += 1
         spreadZooms = [:]
+        spreadsBuiltForDoublePages = shouldDisplayDoublePages
         guard !displayPages.isEmpty else {
             spreads = []
             return

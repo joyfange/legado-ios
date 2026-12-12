@@ -247,6 +247,10 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
         }
         pages = document.pages
         sections = document.sections
+        // 还没排过版（宽度是 0）时先用视图或屏幕的宽度：宽度 0 时 PDF 页画不出来、漫画页按原尺寸解码。
+        if targetWidthSource.value <= 0 {
+            targetWidthSource.value = view.bounds.width > 0 ? view.bounds.width : UIScreen.main.bounds.width
+        }
         let start = max(0, min(startPage, pages.count - 1))
         currentPage = start
         // 没有目录时菜单不显示「目录」按钮。
@@ -268,32 +272,36 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
             if state.chapterTitle != bookTitle { state.chapterTitle = bookTitle }
             return
         }
-        let index = sections.lastIndex { $0.startPage <= page } ?? 0
+        // 第一节之前（PDF 的封面、前言常常不在书签里）：标题是书名，目录里不打勾。
+        guard let index = LocalFixedPageBook.sectionIndex(forPage: page, sections: sections) else {
+            if state.currentChapterIndex != -1 { state.currentChapterIndex = -1 }
+            if state.chapterTitle != bookTitle { state.chapterTitle = bookTitle }
+            return
+        }
         let title = sections[index].title.trimmingCharacters(in: .whitespacesAndNewlines)
         if state.currentChapterIndex != index { state.currentChapterIndex = index }
         if state.chapterTitle != title { state.chapterTitle = title }
     }
 
-    private var currentSectionIndex: Int? {
-        guard !sections.isEmpty else { return nil }
-        return sections.lastIndex { $0.startPage <= currentPage } ?? 0
-    }
-
     private func jumpToSection(at index: Int) {
         guard sections.indices.contains(index) else { return }
-        showPage(sections[index].startPage)
-        syncSection(forPage: sections[index].startPage)
+        jump(toSectionStart: sections[index].startPage)
+    }
+
+    private func jump(toSectionStart page: Int) {
+        showPage(page)
+        syncSection(forPage: page)
     }
 
     private func loadNextSection() {
-        guard let current = currentSectionIndex else { return }
-        jumpToSection(at: current + 1)
+        guard let start = LocalFixedPageBook.nextSectionStart(after: currentPage, sections: sections) else { return }
+        jump(toSectionStart: start)
     }
 
     private func loadPreviousSection() {
-        guard let current = currentSectionIndex else { return }
         // 已经过了这一节的第一页：先回到这一节开头。
-        jumpToSection(at: sections[current].startPage < currentPage ? current : current - 1)
+        guard let start = LocalFixedPageBook.previousSectionStart(before: currentPage, sections: sections) else { return }
+        jump(toSectionStart: start)
     }
 
     // MARK: Configuration
