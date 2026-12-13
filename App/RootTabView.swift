@@ -1842,8 +1842,8 @@ struct BookshelfReadView: View {
     private var showsReader: Bool { !model.chapters.isEmpty && model.resolvedBook != nil }
 
     var body: some View {
-        if LocalFixedPageBook.isFixedPage(book) {
-            // CBZ / ZIP 漫画和 PDF：固定页阅读器（漫画阅读器），不读文字目录。
+        if LocalFixedPageBook.isFixedPage(book) || LocalAudiobook.isAudiobook(book) {
+            // CBZ / ZIP 漫画和 PDF：固定页阅读器（漫画阅读器）；本地有声书：有声书播放器。都不读文字目录。
             FixedPageBookshelfEntry(book: book)
         } else {
             textReader
@@ -3385,7 +3385,9 @@ private struct BookmarkReaderDestination: View {
     var body: some View {
         Group {
             if let preparedBook, !chapters.isEmpty {
-                if LocalFixedPageBook.isFixedPage(preparedBook) {
+                if LocalAudiobook.isAudiobook(preparedBook) {
+                    LocalAudiobookPlayerView(book: preparedBook, initialChapter: preparedBook.durChapterIndex)
+                } else if LocalFixedPageBook.isFixedPage(preparedBook) {
                     FixedPageReaderView(book: preparedBook, initialPage: preparedBook.durChapterIndex)
                 } else if book.origin == "local" {
                     ReaderView(book: preparedBook, chapters: chapters, initialIndex: preparedBook.durChapterIndex)
@@ -4540,6 +4542,10 @@ enum BookshelfRemoval {
         if LocalFixedPageBook.isFixedPage(book), !library.books.contains(where: { $0.bookUrl == book.bookUrl }) {
             // 漫画、PDF 这本书自己的阅读模式和开关。
             FixedPageBookSettingsStore.removeConfiguration(for: book.bookUrl)
+        }
+        if LocalAudiobook.isAudiobook(book), !library.books.contains(where: { $0.bookUrl == book.bookUrl }) {
+            // 有声书播放时解压到缓存里的音频。
+            LocalAudiobookPlayer.removeCache(forBookURL: book.bookUrl)
         }
     }
 }

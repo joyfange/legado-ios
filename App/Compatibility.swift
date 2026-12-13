@@ -294,8 +294,11 @@ private struct ReadingLocalBookFilePicker: UIViewControllerRepresentable {
         // Keep source JSON out of the local-book picker.
         let epub = UTType(filenameExtension: "epub") ?? UTType(importedAs: "org.idpf.epub-container")
         var types: [UTType] = [.plainText, epub]
-        // PDF 和 CBZ / ZIP 漫画原样导入，用固定页阅读器读。
+        // PDF 和 CBZ / ZIP 漫画原样导入，用固定页阅读器读；音频（有声书）原样导入，用有声书播放器听。
         types.append(.pdf)
+        types.append(.audio)
+        // JSON 电子书（章节正文）导入时转成 EPUB；书源等配置 JSON 选了会提示不支持。
+        types.append(.json)
         // MOBI / AZW3 / AZW / PRC、Markdown、HTML：导入时转成 EPUB（类型在 Info.plist 的 UTImportedTypeDeclarations 里声明）。
         var converted: [(String, String)] = [
             ("mobi", "org.mobipocket.mobi"), ("prc", "org.mobipocket.mobi"),
@@ -304,7 +307,8 @@ private struct ReadingLocalBookFilePicker: UIViewControllerRepresentable {
         ]
         converted += [
             ("cbz", "com.macitbetter.cbz-archive"), ("zip", "public.zip-archive"),
-            ("html", "public.html"), ("htm", "public.html"), ("xhtml", "public.xhtml")
+            ("html", "public.html"), ("htm", "public.html"), ("xhtml", "public.xhtml"),
+            ("m4b", "com.apple.protected-mpeg-4-audio"), ("flac", "org.xiph.flac"), ("audiobook", "public.zip-archive")
         ]
         for (fileExtension, identifier) in converted {
             let type = UTType(filenameExtension: fileExtension) ?? UTType(importedAs: identifier)

@@ -55,18 +55,23 @@ public actor LocalFileService {
         // 之后和真正的 EPUB 一模一样（同一个阅读引擎、书名作者封面都从 EPUB 里读）。
         // 改了扩展名的 EPUB（.zip）原样存成「原文件名.epub」。
         // CBZ / ZIP 漫画和 PDF 先确认能读（ZIP 里要有图片、PDF 没有密码），再原样保存，用固定页阅读器读。
+        // MP3 / M4A / M4B / AAC / FLAC / WAV 有声书原样保存；装着音频的 ZIP 原样存成「原文件名.audiobook」（和漫画 ZIP 分开）。
         let converts = LocalBookConversion.isConvertible(source)
         let isRenamedEPUB = source.pathExtension.lowercased() == "zip" && LocalMangaArchive.isEPUBContainer(source)
-        if !isRenamedEPUB, LocalFixedPageBook.isFixedPage(source) {
+        let audiobookExtension = isRenamedEPUB ? nil : LocalAudiobook.storedExtension(forImporting: source)
+        if audiobookExtension != nil {
+            try LocalAudiobook.validate(source)
+        } else if !isRenamedEPUB, LocalFixedPageBook.isFixedPage(source) {
             try LocalFixedPageBook.validate(source)
         }
         let storesAsEPUB = converts || isRenamedEPUB
-        let fileExtension = storesAsEPUB ? "epub" : source.pathExtension
+        let renamedExtension = storesAsEPUB ? "epub" : audiobookExtension.flatMap { $0 == source.pathExtension.lowercased() ? nil : $0 }
+        let fileExtension = renamedExtension ?? source.pathExtension
         // File providers can preserve the extension's case differently between
         // imports. Reserve names case-insensitively before asking Cocoa to copy.
         let occupiedNames = Set(try FileManager.default.contentsOfDirectory(atPath: directory.path).map { $0.lowercased() })
         let stem = source.deletingPathExtension().lastPathComponent
-        var target = directory.appendingPathComponent(storesAsEPUB ? stem + ".epub" : source.lastPathComponent)
+        var target = directory.appendingPathComponent(renamedExtension.map { stem + "." + $0 } ?? source.lastPathComponent)
         var suffix = 2
         while occupiedNames.contains(target.lastPathComponent.lowercased()) || FileManager.default.fileExists(atPath: target.path) {
             target = directory.appendingPathComponent("\(stem) (\(suffix)).\(fileExtension)")
@@ -150,7 +155,10 @@ public actor BookFileExporter {
     }
 
     public func originalFile(_ source: URL, filename: String) throws -> BookFileExport {
-        let target = try destination(filename: filename, extension: source.pathExtension.lowercased())
+        // 书库里的有声书压缩包（.audiobook）导出时还原成别的应用认得的 .zip。
+        var fileExtension = source.pathExtension.lowercased()
+        if fileExtension == LocalAudiobook.archiveExtension { fileExtension = "zip" }
+        let target = try destination(filename: filename, extension: fileExtension)
         do {
             try FileManager.default.copyItem(at: source, to: target)
             return .init(url: target, cachedChapters: 0, totalChapters: 0)

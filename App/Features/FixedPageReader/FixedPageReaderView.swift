@@ -440,7 +440,7 @@ struct FixedPageReaderView: View {
     }
 }
 
-/// 从书架打开漫画、PDF：本地书文件不在记录的位置（应用更新后沙盒路径变了）时，先在书库目录里找回来再打开。
+/// 从书架打开漫画、PDF、本地有声书：本地书文件不在记录的位置（应用更新后沙盒路径变了）时，先在书库目录里找回来再打开。
 struct FixedPageBookshelfEntry: View {
     let book: Book
     @EnvironmentObject private var library: BookLibraryModel
@@ -455,7 +455,11 @@ struct FixedPageBookshelfEntry: View {
     var body: some View {
         Group {
             if let resolved {
-                FixedPageReaderView(book: resolved)
+                if LocalAudiobook.isAudiobook(resolved) {
+                    LocalAudiobookPlayerView(book: resolved)
+                } else {
+                    FixedPageReaderView(book: resolved)
+                }
             } else {
                 Color.black.ignoresSafeArea()
                     .navigationBarHidden(true)

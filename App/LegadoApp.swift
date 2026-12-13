@@ -136,7 +136,16 @@ extension LegadoApp {
         if LocalPDFArchive.isPDF(header: head) { return "pdf" }
         if head.starts(with: [0x50, 0x4B, 0x03, 0x04]) {
             if String(decoding: head.prefix(200), as: UTF8.self).contains("application/epub+zip") { return "epub" }
+            // 装着音频的 ZIP 是有声书（先看音频，和 Yuedu 一样：有声书包里常夹着封面图）。
+            if LocalAudiobook.containsAudio(url) { return "zip" }
             return LocalBookConversion.containsComicImages(url) ? "cbz" : nil
+        }
+        if let audio = LocalAudiobookSniffer.audioExtension(header: head) { return audio }
+        // JSON 电子书（章节正文）：转成 EPUB 导入；书源、规则等配置 JSON 照旧走原来的导入。
+        let fileExtension = url.pathExtension.lowercased()
+        if fileExtension.isEmpty || fileExtension == "json",
+           let first = head.first(where: { ![9, 10, 13, 32, 0xEF, 0xBB, 0xBF].contains($0) }), first == 0x7B || first == 0x5B {
+            return JSONBookEPUBConverter.isBook(url) ? "json" : nil
         }
         // 只有没有扩展名的文件才按文字判断成 TXT（.json 等书源、规则文件照旧走原来的导入）。
         guard url.pathExtension.isEmpty, !head.contains(0) else { return nil }
@@ -151,7 +160,7 @@ extension LegadoApp {
     /// 别的应用送来的书先复制到本应用临时目录（参考 Yuedu-reader 的 SharedImportQueueDrainer）：
     /// · 在后台线程读：文件可能在「文件」App 的云盘里还没下载，主线程上等下载会卡住、被系统看门狗杀掉；
     /// · 用 NSFileCoordinator 读：别的应用 / 文件提供方正在写时也能拿到完整的文件；
-    /// · 扩展名不对（Telegram 的缓存名等）按内容判断成 epub / mobi / cbz / pdf / txt，复制时改成正确扩展名。
+    /// · 扩展名不对（Telegram 的缓存名等）按内容判断成 epub / mobi / cbz / pdf / 音频 / json / txt，复制时改成正确扩展名。
     /// 不是书时返回 nil（交给主题 / 书源导入）。调用方在这期间保持安全作用域访问。
     nonisolated static func stageIncomingBook(_ url: URL) -> URL? {
         var staged: URL?
@@ -377,13 +386,16 @@ extension LegadoApp {
             let isOwnFolder = folder.standardizedFileURL == documents.standardizedFileURL
             candidates += items.filter {
                 let ext = $0.pathExtension.lowercased()
+                // 别的应用、分享送来的 JSON 电子书也收（书源等配置 JSON 不收）。
+                let isJSONBook = !isOwnFolder && ext == "json" && LocalBookConversion.isJSONBook($0)
                 guard !ownLogs.contains($0.lastPathComponent),
                       !$0.lastPathComponent.contains("闪退日志"), !$0.lastPathComponent.contains("运行轨迹"),
-                      LocalBookService.importableExtensions.contains(ext),
+                      LocalBookService.importableExtensions.contains(ext) || isJSONBook,
                       (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return false }
                 guard isOwnFolder else { return true }
                 if LocalBookConversion.markdownExtensions.contains(ext) { return false }
-                if ext == "zip" { return LocalBookConversion.containsComicImages($0) }
+                // ZIP 只收漫画包和有声书包。
+                if ext == "zip" { return LocalAudiobook.containsAudio($0) || LocalBookConversion.containsComicImages($0) }
                 return true
             }
         }

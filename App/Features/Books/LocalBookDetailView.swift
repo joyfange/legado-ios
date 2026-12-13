@@ -156,14 +156,16 @@ private struct LocalBookTableOfContentsView: View {
     }
 }
 
-/// 本地书从目录打开：CBZ / ZIP 漫画和 PDF 用固定页阅读器（目录里每页一项），其余用文字阅读页。
+/// 本地书从目录打开：CBZ / ZIP 漫画和 PDF 用固定页阅读器（目录里每页一项），有声书用有声书播放器（每章一项），其余用文字阅读页。
 private struct LocalBookChapterReader: View {
     let book: Book
     let chapters: [BookChapter]
     let index: Int
 
     var body: some View {
-        if LocalFixedPageBook.isFixedPage(book) {
+        if LocalAudiobook.isAudiobook(book) {
+            LocalAudiobookPlayerView(book: book, initialChapter: index)
+        } else if LocalFixedPageBook.isFixedPage(book) {
             FixedPageReaderView(book: book, initialPage: index)
         } else {
             ReaderView(book: book, chapters: chapters, initialIndex: index)

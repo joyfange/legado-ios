@@ -10,7 +10,7 @@ public enum LocalBookError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .unsupportedFormat: "当前支持 TXT、EPUB、MOBI、AZW3、Markdown、HTML、PDF 和 CBZ / ZIP 漫画本地书"
+        case .unsupportedFormat: "当前支持 TXT、EPUB、MOBI、AZW3、Markdown、HTML、JSON 电子书、PDF、CBZ / ZIP 漫画和有声书（MP3 / M4A / M4B / AAC / FLAC / WAV 或装着音频的 ZIP）本地书"
         case .oversized: "本地书超过当前配置允许的大小"
         case .unreadableEncoding: "无法识别 TXT 编码"
         case .missingFile: "本地书文件已丢失"
@@ -106,11 +106,13 @@ public struct LocalBookService: Sendable {
 
     /// 书架上存的本地书文件：TXT、EPUB（MOBI / AZW3 / Markdown / HTML 导入时已转成 EPUB），
     /// 以及原样保存、用固定页阅读器读的 CBZ / ZIP 漫画和 PDF。
+    /// 还有原样保存、用有声书播放器听的音频文件和音频压缩包（`.audiobook`）。
     public static func supports(_ url: URL) -> Bool {
-        url.isFileURL && (["txt", "epub"].contains(url.pathExtension.lowercased()) || LocalFixedPageBook.isFixedPage(url))
+        url.isFileURL && (["txt", "epub"].contains(url.pathExtension.lowercased()) || LocalFixedPageBook.isFixedPage(url)
+            || LocalAudiobook.isAudiobook(url))
     }
 
-    /// 能导入的文件：书架直接读的 TXT / EPUB / CBZ / ZIP 漫画 / PDF，加上导入时转成 EPUB 的 MOBI / AZW3 / AZW / PRC / Markdown / HTML。
+    /// 能导入的文件：书架直接读的 TXT / EPUB / CBZ / ZIP 漫画 / PDF / 有声书，加上导入时转成 EPUB 的 MOBI / AZW3 / AZW / PRC / Markdown / HTML / JSON 电子书。
     public static func canImport(_ url: URL) -> Bool {
         supports(url) || (url.isFileURL && LocalBookConversion.isConvertible(url))
     }
@@ -118,9 +120,14 @@ public struct LocalBookService: Sendable {
     /// 能导入的文件扩展名（小写）。
     public static var importableExtensions: Set<String> {
         Set(["txt", "epub"]).union(LocalFixedPageBook.extensions).union(LocalBookConversion.convertibleExtensions)
+            .union(LocalAudiobook.storedExtensions)
     }
 
     public func loadCover(at url: URL) throws -> Data? {
+        if LocalAudiobook.isAudiobook(url) {
+            try validateFile(url)
+            return LocalAudiobook.coverThumbnail(at: url)
+        }
         if LocalFixedPageBook.isFixedPage(url) {
             try validateFile(url)
             return LocalFixedPageBook.coverThumbnail(at: url)
@@ -140,6 +147,10 @@ public struct LocalBookService: Sendable {
             try validateFile(url)
             return try LocalFixedPageBook.report(url: url, originalName: url.lastPathComponent)
         }
+        if LocalAudiobook.isAudiobook(url) {
+            try validateFile(url)
+            return try LocalAudiobook.report(url: url, originalName: url.lastPathComponent)
+        }
         return try openTextFile(at: url)
     }
 
@@ -153,6 +164,18 @@ public struct LocalBookService: Sendable {
             try FileManager.default.copyItem(at: source, to: destination)
             do {
                 return try EPUBBook(url: destination).report(url: destination, originalName: source.lastPathComponent)
+            } catch {
+                try? FileManager.default.removeItem(at: destination)
+                throw error
+            }
+        }
+        if let fileExtension = LocalAudiobook.storedExtension(forImporting: source) {
+            // 有声书：音频文件原样存；装着音频的 ZIP 原样存成 .audiobook（播放时才解压用到的那一个音频）。
+            try LocalAudiobook.validate(source)
+            let destination = directory.appendingPathComponent(UUID().uuidString + "." + fileExtension)
+            try FileManager.default.copyItem(at: source, to: destination)
+            do {
+                return try LocalAudiobook.report(url: destination, originalName: source.lastPathComponent)
             } catch {
                 try? FileManager.default.removeItem(at: destination)
                 throw error
@@ -289,6 +312,12 @@ public struct LocalBookService: Sendable {
             try validateFile(url)
             return try .init(chapters: EPUBBook(url: url).chapters(book: book))
         }
+        if let url = URL(string: book.bookUrl), LocalAudiobook.isAudiobook(url) {
+            // 有声书：每章一项（压缩包里的每个音频，或文件里的章节标记）。
+            try validateFile(url)
+            let info = try LocalAudiobook.inspect(url: url, fallbackTitle: book.name)
+            return .init(chapters: LocalAudiobook.bookChapters(bookUrl: book.bookUrl, info: info))
+        }
         if let url = URL(string: book.bookUrl), LocalFixedPageBook.isFixedPage(url) {
             // 漫画、PDF：每页一项（和书架记录的页码一致）。
             try validateFile(url)
@@ -320,7 +349,9 @@ public struct LocalBookService: Sendable {
             return try EPUBBook(url: url).content(chapter: chapter)
         }
         // 漫画、PDF 没有文字正文（用固定页阅读器读）。
-        if let url = URL(string: book.bookUrl), LocalFixedPageBook.isFixedPage(url) { throw LocalBookError.unsupportedFormat }
+        if let url = URL(string: book.bookUrl), LocalFixedPageBook.isFixedPage(url) || LocalAudiobook.isAudiobook(url) {
+            throw LocalBookError.unsupportedFormat
+        }
         guard let url = URL(string: book.bookUrl), url.isFileURL,
               FileManager.default.fileExists(atPath: url.path) else { throw LocalBookError.missingFile }
         let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0

@@ -1,6 +1,6 @@
 import Foundation
 
-/// 导入时先转成 EPUB 的本地书格式：MOBI / AZW3 / AZW / PRC（Kindle）、Markdown 和单个 HTML / HTM / XHTML 网页。
+/// 导入时先转成 EPUB 的本地书格式：MOBI / AZW3 / AZW / PRC（Kindle）、Markdown、单个 HTML / HTM / XHTML 网页和 JSON 电子书。
 /// 转好的 EPUB 和真正的 EPUB 走同一条导入、阅读路径（同一个原生 EPUB 引擎），书架上的书名、作者、封面也从转出的 EPUB 里读。
 /// CBZ / ZIP 漫画和 PDF 不转换，原样保存，用固定页阅读器读（见 `LocalFixedPageBook`）。
 public enum LocalBookConversion {
@@ -14,7 +14,13 @@ public enum LocalBookConversion {
     }
 
     public static func isConvertible(_ url: URL) -> Bool {
-        convertibleExtensions.contains(url.pathExtension.lowercased())
+        convertibleExtensions.contains(url.pathExtension.lowercased()) || isJSONBook(url)
+    }
+
+    /// JSON 电子书（`.json`，里面是章节正文；书源、订阅、规则等配置 JSON 不算）：导入时转成 EPUB。
+    /// 不放进 `convertibleExtensions`：JSON 大多是书源、规则，按扩展名一律当书收会抢走它们的导入。
+    public static func isJSONBook(_ url: URL) -> Bool {
+        url.isFileURL && url.pathExtension.lowercased() == "json" && JSONBookEPUBConverter.isBook(url)
     }
 
     /// 文件开头（至少 68 字节）是不是 Mobipocket / KF8：偏移 60 处是「BOOKMOBI」。
@@ -37,6 +43,8 @@ public enum LocalBookConversion {
                 try MarkdownEPUBConverter.convert(source: source, to: destination, fallbackTitle: fallbackTitle)
             } else if htmlExtensions.contains(fileExtension) {
                 try HTMLEPUBConverter.convert(source: source, to: destination, fallbackTitle: fallbackTitle)
+            } else if fileExtension == "json" {
+                try JSONBookEPUBConverter.convert(source: source, to: destination, fallbackTitle: fallbackTitle)
             } else {
                 try convertKindle(source: source, destination: destination, fallbackTitle: fallbackTitle)
             }
