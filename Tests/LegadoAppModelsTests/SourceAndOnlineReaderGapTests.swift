@@ -97,27 +97,25 @@ struct SourceAndOnlineReaderGapTests {
 
     @Test func staleTOCTrackerNeedsThreeDistinctChapters() {
         var tracker = ReaderStaleTOCTracker()
-        #expect(!tracker.recordFailure(chapterIndex: 4))
-        #expect(!tracker.recordFailure(chapterIndex: 4))
-        #expect(!tracker.recordFailure(chapterIndex: 5))
-        #expect(!tracker.recordFailure(chapterIndex: 5))
-        #expect(tracker.recordFailure(chapterIndex: 6))
+        var results: [Bool] = []
+        for index in [4, 4, 5, 5, 6] { results.append(tracker.recordFailure(chapterIndex: index)) }
+        #expect(results == [false, false, false, false, true])
         #expect(tracker.hasRevalidated)
         // 每次打开书只重取一次。
-        #expect(!tracker.recordFailure(chapterIndex: 7))
-        #expect(!tracker.recordFailure(chapterIndex: 8))
-        #expect(!tracker.recordFailure(chapterIndex: 9))
+        var later: [Bool] = []
+        for index in [7, 8, 9] { later.append(tracker.recordFailure(chapterIndex: index)) }
+        #expect(later == [false, false, false])
     }
 
     @Test func staleTOCTrackerResetsAfterASuccessfulChapter() {
         var tracker = ReaderStaleTOCTracker()
-        #expect(!tracker.recordFailure(chapterIndex: 1))
-        #expect(!tracker.recordFailure(chapterIndex: 2))
+        var results: [Bool] = []
+        for index in [1, 2] { results.append(tracker.recordFailure(chapterIndex: index)) }
         tracker.recordSuccess()
-        #expect(tracker.failedChapters.isEmpty)
-        #expect(!tracker.recordFailure(chapterIndex: 3))
-        #expect(!tracker.recordFailure(chapterIndex: 4))
-        #expect(tracker.recordFailure(chapterIndex: 5))
+        let emptied = tracker.failedChapters.isEmpty
+        for index in [3, 4, 5] { results.append(tracker.recordFailure(chapterIndex: index)) }
+        #expect(emptied)
+        #expect(results == [false, false, false, false, true])
     }
 
     @Test func readerRequestsTOCRevalidationOnceAfterRepeatedFailures() async throws {

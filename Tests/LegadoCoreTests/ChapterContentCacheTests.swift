@@ -7,15 +7,18 @@ struct ChapterContentCacheTests {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let cache = ChapterContentCache(directory: directory)
-        #expect(try await cache.cachedChapterURLs(bookURL: "book", chapterURLs: ["c1"]).isEmpty)
+        let before = try await cache.cachedChapterURLs(bookURL: "book", chapterURLs: ["c1"])
+        #expect(before.isEmpty)
         try await cache.save(.init(bookURL: "book", chapterURL: "c1", content: "一"))
         try await cache.save(.init(bookURL: "book", chapterURL: "c3", content: "三"))
         try await cache.save(.init(bookURL: "other", chapterURL: "c2", content: "别的书"))
         let cached = try await cache.cachedChapterURLs(bookURL: "book", chapterURLs: ["c1", "c2", "c3", "c4"])
         #expect(cached == ["c1", "c3"])
-        #expect(try await cache.cachedChapterURLs(bookURL: "book", chapterURLs: []).isEmpty)
+        let none = try await cache.cachedChapterURLs(bookURL: "book", chapterURLs: [])
+        #expect(none.isEmpty)
         try await cache.remove(bookURL: "book", chapterURL: "c1")
-        #expect(try await cache.cachedChapterURLs(bookURL: "book", chapterURLs: ["c1", "c3"]) == ["c3"])
+        let after = try await cache.cachedChapterURLs(bookURL: "book", chapterURLs: ["c1", "c3"])
+        #expect(after == ["c3"])
     }
 
     @Test func failedPageDoesNotTurnPartialContentIntoSuccessfulCache() async throws {
