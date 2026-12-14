@@ -269,11 +269,9 @@ enum FixedPageGlobalSettings {
 
 /// 每本书自己的阅读模式和开关，按书库里的文件名存（应用更新后沙盒路径会变，文件名不变）。
 enum FixedPageBookSettingsStore {
-    private static let prefix = "fixedPage.configuration."
-
+    /// 键在 LegadoCore 里定义：删书、改名时书库那边也要清理 / 改名（`LocalBookArtifacts`）。
     private static func key(for bookURL: String) -> String {
-        let name = URL(string: bookURL)?.lastPathComponent ?? bookURL
-        return prefix + name
+        LocalBookArtifacts.fixedPageConfigurationKey(forBookURL: bookURL)
     }
 
     static func configuration(for bookURL: String) -> FixedPageReaderConfiguration? {

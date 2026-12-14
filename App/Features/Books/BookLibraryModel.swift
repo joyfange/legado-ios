@@ -604,6 +604,7 @@ final class BookLibraryModel: ObservableObject {
         for url in urls where !books.contains(where: { $0.bookUrl == url }) {
             pendingProgress[url] = nil
             try? await chapterRepository.remove(bookURL: url)
+            Self.removeLocalArtifacts(forBookURL: url)
         }
         persistPendingProgress()
     }
@@ -635,6 +636,10 @@ final class BookLibraryModel: ObservableObject {
                            !books.contains(where: { $0.bookUrl == previous }),
                            let staged = try? await localFiles.stageRemoval(old) {
                             try? await localFiles.finishRemoval(staged)
+                        }
+                        // 书架那条记录换成了新文件：按文件名存的阅读设置跟过来，旧文件的播放缓存清掉。
+                        if let old = URL(string: previous), old.isFileURL, old.lastPathComponent != stored.lastPathComponent {
+                            LocalBookArtifacts.move(from: previous, to: stored.absoluteString)
                         }
                     }
                 } catch {
@@ -806,6 +811,8 @@ final class BookLibraryModel: ObservableObject {
             persistPendingProgress()
         }
         try? await chapterRepository.remove(bookURL: url.absoluteString)
+        // 漫画 / PDF 的阅读设置按文件名存：跟着改名（以前改名后设置就丢了），有声书的播放缓存清掉重新解压。
+        LocalBookArtifacts.move(from: url.absoluteString, to: target.absoluteString)
     }
 
     func deleteLocalFile(at url: URL) async throws {
@@ -826,7 +833,15 @@ final class BookLibraryModel: ObservableObject {
         pendingProgress[url.absoluteString] = nil
         persistPendingProgress()
         try? await chapterRepository.remove(bookURL: url.absoluteString)
+        // 文件管理里删、书架删都走这里：漫画 / PDF 的阅读设置、有声书解压的音频一起清掉。
+        Self.removeLocalArtifacts(forBookURL: url.absoluteString)
         if let staged { try await localFiles.finishRemoval(staged) }
+    }
+
+    /// 按书库文件名存的附属数据（固定页阅读设置、有声书播放缓存）。只管本地文件。
+    private static func removeLocalArtifacts(forBookURL bookURL: String) {
+        guard let url = URL(string: bookURL), url.isFileURL else { return }
+        LocalBookArtifacts.remove(forBookURL: bookURL)
     }
 
     func clearError() { errorMessage = nil }

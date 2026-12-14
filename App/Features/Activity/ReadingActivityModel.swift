@@ -139,6 +139,14 @@ final class ReadingActivityModel: ObservableObject {
         await record(book: book, elapsed: now.timeIntervalSince(start), now: now)
     }
 
+    /// 只在这本书还在计时的时候记一笔（不像 `checkpoint` 那样没在计时就重新开始计时）。
+    /// 给关页时还在路上的保存用：页面已经 `cancelReading`，晚到的记录不能又开出一段计时，
+    /// 否则下次打开这本书时从关页那一刻算起，几个小时都记成阅读时长。
+    func checkpointIfReading(_ book: Book, now: Date = Date()) async {
+        guard sessions[book.bookUrl] != nil else { return }
+        await checkpoint(book, now: now)
+    }
+
     func endReading(_ book: Book, now: Date = Date()) async {
         guard let start = sessions.removeValue(forKey: book.bookUrl) else { return }
         await record(book: book, elapsed: now.timeIntervalSince(start), now: now)

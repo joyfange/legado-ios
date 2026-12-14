@@ -133,7 +133,8 @@ struct FixedPageReaderView: View {
             state.onPageChanged = {
                 guard UserDefaults.standard.object(forKey: "enableReadRecord") as? Bool ?? true else { return }
                 let current = book
-                Task { await activity.checkpoint(current) }
+                // 翻页的记录晚于关页 / 退到后台才执行时不再重新开始计时。
+                Task { await activity.checkpointIfReading(current) }
             }
         }
         .onDisappear {

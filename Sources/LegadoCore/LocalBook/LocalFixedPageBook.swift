@@ -174,3 +174,37 @@ public enum LocalFixedPageBook {
         return LocalPDFArchive.pngData(image)
     }
 }
+
+/// 按书库文件名存的附属数据：漫画 / PDF 这本书自己的阅读设置（UserDefaults）、有声书播放时解压的音频（Caches）。
+/// 删书、给书库文件改名时一起清掉或跟着改名，以前只有书架长按删除会清，文件管理里删、左滑删都留着；
+/// 改名后设置丢失、缓存变成没人管的垃圾；之后同名的新文件还会读到旧书的缓存音频。
+public enum LocalBookArtifacts {
+    static let fixedPageConfigurationPrefix = "fixedPage.configuration."
+
+    /// 漫画 / PDF 这本书自己的阅读设置的键（按书库里的文件名：应用更新后沙盒路径会变，文件名不变）。
+    public static func fixedPageConfigurationKey(forBookURL bookURL: String) -> String {
+        let name = URL(string: bookURL)?.lastPathComponent ?? bookURL
+        return fixedPageConfigurationPrefix + (name.isEmpty ? bookURL : name)
+    }
+
+    /// 书从书架上拿掉、文件删掉以后：清掉这本书的阅读设置和播放缓存。
+    public static func remove(forBookURL bookURL: String, defaults: UserDefaults = .standard, cacheRoot: URL? = nil) {
+        defaults.removeObject(forKey: fixedPageConfigurationKey(forBookURL: bookURL))
+        LocalAudiobook.removePlaybackCache(forBookURL: bookURL, root: cacheRoot)
+    }
+
+    /// 书库文件改了名：阅读设置跟着新名字走；播放缓存按章序号命名，直接删掉，播放时重新解压。
+    public static func move(from oldBookURL: String, to newBookURL: String, defaults: UserDefaults = .standard, cacheRoot: URL? = nil) {
+        let oldKey = fixedPageConfigurationKey(forBookURL: oldBookURL)
+        let newKey = fixedPageConfigurationKey(forBookURL: newBookURL)
+        guard oldKey != newKey else { return }
+        if let data = defaults.data(forKey: oldKey) {
+            defaults.set(data, forKey: newKey)
+        } else {
+            defaults.removeObject(forKey: newKey)
+        }
+        defaults.removeObject(forKey: oldKey)
+        LocalAudiobook.removePlaybackCache(forBookURL: oldBookURL, root: cacheRoot)
+        LocalAudiobook.removePlaybackCache(forBookURL: newBookURL, root: cacheRoot)
+    }
+}

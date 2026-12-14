@@ -82,6 +82,10 @@ public actor LocalFileService {
         } else {
             try FileManager.default.copyItem(at: source, to: target)
         }
+        if audiobookExtension != nil {
+            // 播放缓存按书库文件名分文件夹：以前同名的书删掉后留下的缓存不能拿来当这本书的音频。
+            LocalAudiobook.removePlaybackCache(forBookURL: target.absoluteString)
+        }
         return target
     }
 

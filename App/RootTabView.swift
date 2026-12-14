@@ -4539,14 +4539,7 @@ enum BookshelfRemoval {
         }
         BookshelfFolderStore.shared.removeBook(book.bookUrl)
         BookshelfPinStore.shared.forget(book.bookUrl)
-        if LocalFixedPageBook.isFixedPage(book), !library.books.contains(where: { $0.bookUrl == book.bookUrl }) {
-            // 漫画、PDF 这本书自己的阅读模式和开关。
-            FixedPageBookSettingsStore.removeConfiguration(for: book.bookUrl)
-        }
-        if LocalAudiobook.isAudiobook(book), !library.books.contains(where: { $0.bookUrl == book.bookUrl }) {
-            // 有声书播放时解压到缓存里的音频。
-            LocalAudiobookPlayer.removeCache(forBookURL: book.bookUrl)
-        }
+        // 漫画、PDF 这本书自己的阅读设置和有声书解压的音频：书库在移出书架 / 删文件时统一清理（LocalBookArtifacts）。
     }
 }
 

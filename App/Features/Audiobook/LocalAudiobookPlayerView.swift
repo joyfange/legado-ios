@@ -59,7 +59,13 @@ final class LocalAudiobookPlayer: ObservableObject {
     private var loadGeneration = 0
     private var sleepTask: Task<Void, Never>?
     private var nowPlayingArtwork: MPMediaItemArtwork?
-    private var isClosed = false
+    private(set) var isClosed = false
+    private var openGeneration = 0
+    /// 用户要它在放（按了播放、换章接着放）。电话、Siri 打断结束后只有这时才自动接着放；
+    /// 用户暂停、定时关闭、拔掉耳机后不接着放。
+    private var intendsToPlay = false
+    private var interruptionObserver: NSObjectProtocol?
+    private var routeChangeObserver: NSObjectProtocol?
 
     /// 压缩包里的音频解压到这里，只留正在听的这一章和下一章。
     private var cacheDirectory: URL? {
@@ -67,12 +73,9 @@ final class LocalAudiobookPlayer: ObservableObject {
         return Self.cacheDirectory(forBookURL: book.bookUrl)
     }
 
-    /// 按书库里的文件名分文件夹（应用更新后沙盒路径会变，文件名不变）。
+    /// 按书库里的文件名分文件夹（应用更新后沙盒路径会变，文件名不变）。删书、改名时书库那边会清掉（LocalBookArtifacts）。
     nonisolated static func cacheDirectory(forBookURL bookURL: String) -> URL {
-        let name = URL(string: bookURL)?.lastPathComponent ?? "book"
-        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("LocalAudiobooks", isDirectory: true)
-            .appendingPathComponent(name.isEmpty ? "book" : name, isDirectory: true)
+        LocalAudiobook.playbackCacheDirectory(forBookURL: bookURL)
     }
 
     var currentTitle: String {
@@ -85,8 +88,13 @@ final class LocalAudiobookPlayer: ObservableObject {
     // MARK: 打开
 
     func open(book: Book, fileURL: URL, chapter: Int, positionMs: Int) {
+        // 播放页消失后又出现（SwiftUI 有时会这样）：重新打开，不再是一个按了没反应的空播放器。
+        isClosed = false
+        openGeneration &+= 1
+        let generation = openGeneration
         self.book = book
         self.fileURL = fileURL
+        loadedFileURL = nil
         isArchive = fileURL.pathExtension.lowercased() == LocalAudiobook.archiveExtension
         isLoading = true
         errorMessage = nil
@@ -94,7 +102,7 @@ final class LocalAudiobookPlayer: ObservableObject {
             let result = await Task.detached(priority: .userInitiated) { () -> Result<LocalAudiobookInfo, Error> in
                 Result { try LocalAudiobook.inspect(url: fileURL, fallbackTitle: book.name) }
             }.value
-            guard !self.isClosed else { return }
+            guard !self.isClosed, self.openGeneration == generation else { return }
             switch result {
             case .failure(let error):
                 self.isLoading = false
@@ -122,7 +130,10 @@ final class LocalAudiobookPlayer: ObservableObject {
         guard !isClosed else { return }
         saveProgress(force: true)
         isClosed = true
+        intendsToPlay = false
         sleepTask?.cancel()
+        sleepMinutesRemaining = 0
+        stopsAtChapterEnd = false
         player.pause()
         player.replaceCurrentItem(with: nil)
         if let timeObserver { player.removeTimeObserver(timeObserver) }
@@ -130,6 +141,11 @@ final class LocalAudiobookPlayer: ObservableObject {
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = nil
         statusObservation = nil
+        if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }
+        interruptionObserver = nil
+        if let routeChangeObserver { NotificationCenter.default.removeObserver(routeChangeObserver) }
+        routeChangeObserver = nil
+        loadedFileURL = nil
         for (command, target) in remoteTargets { command.removeTarget(target) }
         remoteTargets = []
         let center = MPRemoteCommandCenter.shared()
@@ -143,9 +159,16 @@ final class LocalAudiobookPlayer: ObservableObject {
 
     func togglePlay() {
         if isPlaying {
+            intendsToPlay = false
             player.pause()
             saveProgress(force: true)
         } else {
+            guard !isClosed, chapters.indices.contains(currentIndex) else { return }
+            // 整本听完了（进度停在最后一章末尾）：从这一章开头重新放，不再按了播放没反应。
+            if duration > 0, elapsed >= duration - 1, !canGoNext {
+                seek(toChapterTime: 0)
+            }
+            intendsToPlay = true
             activateAudioSession()
             player.playImmediately(atRate: rate)
         }
@@ -202,6 +225,7 @@ final class LocalAudiobookPlayer: ObservableObject {
                 self.sleepMinutesRemaining -= 1
                 if self.sleepMinutesRemaining <= 0 {
                     self.sleepMinutesRemaining = 0
+                    self.intendsToPlay = false
                     self.player.pause()
                     self.saveProgress(force: true)
                     return
@@ -239,7 +263,7 @@ final class LocalAudiobookPlayer: ObservableObject {
             do {
                 url = try await self.playableURL(for: index, chapter: chapter, archive: fileURL)
             } catch {
-                guard self.loadGeneration == generation else { return }
+                guard self.loadGeneration == generation, !self.isClosed else { return }
                 self.isLoading = false
                 self.errorMessage = error.localizedDescription
                 return
@@ -256,6 +280,7 @@ final class LocalAudiobookPlayer: ObservableObject {
             self.beginSeek(to: (chapter.start ?? 0) + self.elapsed)
             self.isLoading = false
             if play {
+                self.intendsToPlay = true
                 self.activateAudioSession()
                 self.player.playImmediately(atRate: self.rate)
             }
@@ -270,10 +295,10 @@ final class LocalAudiobookPlayer: ObservableObject {
         guard let entryPath = chapter.entryPath, isArchive, let directory = cacheDirectory else { return archive }
         let target = Self.cachedURL(index: index, entryPath: entryPath, in: directory)
         if FileManager.default.fileExists(atPath: target.path) { return target }
-        let keep: Set<String> = [target.lastPathComponent]
+        // 只留正在听的这一章：别的章删掉，不占地方。在这里马上删（几个文件），不放进后台任务：
+        // 后台任务晚执行时按的是旧的「要留哪几章」，会把这时正在放的那一章删掉。
+        Self.pruneCache(in: directory, keeping: [target.lastPathComponent])
         try await Task.detached(priority: .userInitiated) {
-            // 只留正在听的这一章：别的章删掉，不占地方。
-            Self.pruneCache(in: directory, keeping: keep)
             try LocalAudiobook.extractEntry(entryPath, from: archive, to: target)
         }.value
         return target
@@ -285,29 +310,27 @@ final class LocalAudiobookPlayer: ObservableObject {
               let currentPath = chapters[index].entryPath, let nextPath = chapters[index + 1].entryPath else { return }
         let current = Self.cachedURL(index: index, entryPath: currentPath, in: directory)
         let next = Self.cachedURL(index: index + 1, entryPath: nextPath, in: directory)
+        // 正在听的这一章和下一章以外的删掉（同上，马上删）。
+        Self.pruneCache(in: directory, keeping: [current.lastPathComponent, next.lastPathComponent])
         guard !FileManager.default.fileExists(atPath: next.path) else { return }
-        let keep: Set<String> = [current.lastPathComponent, next.lastPathComponent]
         Task.detached(priority: .utility) {
-            Self.pruneCache(in: directory, keeping: keep)
+            // 换章时可能同时在解同一个文件：各自写自己的临时文件，先解完的那份算数（见 extractEntry）。
             try? LocalAudiobook.extractEntry(nextPath, from: fileURL, to: next)
         }
     }
 
     nonisolated private static func cachedURL(index: Int, entryPath: String, in directory: URL) -> URL {
-        let fileExtension = (entryPath as NSString).pathExtension.lowercased()
-        return directory.appendingPathComponent(String(format: "%04d.%@", index, fileExtension))
+        LocalAudiobook.cachedTrackURL(index: index, entryPath: entryPath, in: directory)
     }
 
+    /// 删掉别的章（正在解压的、要留的那几章的临时文件不删）。
     nonisolated private static func pruneCache(in directory: URL, keeping names: Set<String>) {
-        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        for file in files where !names.contains(file.lastPathComponent) {
-            try? FileManager.default.removeItem(at: file)
-        }
+        LocalAudiobook.pruneCache(in: directory, keeping: names)
     }
 
     /// 删书时清掉这本书解压出来的音频。
     nonisolated static func removeCache(forBookURL bookURL: String) {
-        try? FileManager.default.removeItem(at: cacheDirectory(forBookURL: bookURL))
+        LocalAudiobook.removePlaybackCache(forBookURL: bookURL)
     }
 
     // MARK: 进度
@@ -339,6 +362,7 @@ final class LocalAudiobookPlayer: ObservableObject {
                 duration = chapters[index].duration ?? 0
                 if stopsAtChapterEnd, index > finished {
                     stopsAtChapterEnd = false
+                    intendsToPlay = false
                     player.pause()
                     seek(toChapterTime: 0)
                 }
@@ -359,14 +383,18 @@ final class LocalAudiobookPlayer: ObservableObject {
         if isArchive, canGoNext {
             if stopsAtChapterEnd {
                 stopsAtChapterEnd = false
+                intendsToPlay = false
                 load(chapter: currentIndex + 1, at: 0, play: false)
             } else {
                 load(chapter: currentIndex + 1, at: 0, play: true)
             }
         } else {
-            // 听完了：进度停在最后。
-            elapsed = duration
+            // 听完了：进度停在最后（再按播放从这一章开头放）。「本章结束」也算到了。
+            stopsAtChapterEnd = false
+            intendsToPlay = false
+            if duration > 0 { elapsed = duration }
             saveProgress(force: true)
+            updateNowPlaying()
         }
     }
 
@@ -389,8 +417,25 @@ final class LocalAudiobookPlayer: ObservableObject {
     }
 
     private func installObservers() {
-        guard timeObserver == nil else { return }
-        timeObserver = Self.observeTime(of: player, owner: self)
+        if timeObserver == nil { timeObserver = Self.observeTime(of: player, owner: self) }
+        if interruptionObserver == nil { interruptionObserver = Self.observeInterruptions(owner: self) }
+        if routeChangeObserver == nil { routeChangeObserver = Self.observeRouteChanges(owner: self) }
+    }
+
+    /// 电话、Siri、闹钟打断：系统已经让播放器停下；打断结束、系统说可以接着放时，用户原本在听就接着放。
+    fileprivate func audioInterruption(began: Bool, shouldResume: Bool) {
+        guard !isClosed else { return }
+        if began {
+            saveProgress(force: true)
+        } else if shouldResume, intendsToPlay, !isPlaying {
+            activateAudioSession()
+            player.playImmediately(atRate: rate)
+        }
+    }
+
+    /// 拔掉耳机、断开蓝牙：系统停下播放，之后的打断结束也不再自动接着放（不从扬声器突然放出来）。
+    fileprivate func audioRouteLost() {
+        intendsToPlay = false
     }
 
     fileprivate func playbackStateChanged(_ playing: Bool) {
@@ -498,6 +543,27 @@ final class LocalAudiobookPlayer: ObservableObject {
         }
     }
 
+    nonisolated private static func observeInterruptions(owner: LocalAudiobookPlayer) -> NSObjectProtocol {
+        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification,
+                                               object: AVAudioSession.sharedInstance(), queue: .main) { [weak owner] note in
+            let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let options = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            guard let type, let kind = AVAudioSession.InterruptionType(rawValue: type) else { return }
+            let began = kind == .began
+            let shouldResume = AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume)
+            Task { @MainActor in owner?.audioInterruption(began: began, shouldResume: shouldResume) }
+        }
+    }
+
+    nonisolated private static func observeRouteChanges(owner: LocalAudiobookPlayer) -> NSObjectProtocol {
+        NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification,
+                                               object: AVAudioSession.sharedInstance(), queue: .main) { [weak owner] note in
+            let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            guard reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
+            Task { @MainActor in owner?.audioRouteLost() }
+        }
+    }
+
     /// 播放 / 暂停状态（timeControlStatus 在系统线程里变化）。
     nonisolated fileprivate static func observePlayback(of player: AVPlayer, owner: LocalAudiobookPlayer) -> NSKeyValueObservation {
         player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak owner] player, _ in
@@ -575,8 +641,10 @@ struct LocalAudiobookPlayerView: View {
             let chapter = BookChapter(url: "audio:\(index)", title: title, bookUrl: target.bookUrl, index: index)
             Task {
                 await library.updateProgress(for: target, chapter: chapter, position: milliseconds)
+                // 关掉播放页时最后那次保存晚于 cancelReading 执行：不能又开出一段计时
+                // （以前下次打开时把关页以来的几个小时都记成收听时长）。
                 if UserDefaults.standard.object(forKey: "enableReadRecord") as? Bool ?? true {
-                    await activity.checkpoint(target)
+                    await activity.checkpointIfReading(target)
                 }
             }
         }

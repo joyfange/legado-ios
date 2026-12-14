@@ -361,6 +361,34 @@ enum OpenedURLInbox {
 extension LegadoApp {
     /// 在系统「文件」App 里把 EPUB / TXT 放进「墨卷阅读」文件夹（或从别处「存储到文件 → 墨卷阅读」）后，
     /// 回到应用自动加入书架。以前这些文件只是躺在文件夹里，书架上一直看不到。
+    /// 文件夹里能自动导入的书（在后台线程调用）。
+    nonisolated static func droppedBookCandidates(in folders: [URL], documents: URL, ownLogs: Set<String>) -> [URL] {
+        let fm = FileManager.default
+        var candidates: [URL] = []
+        for folder in folders {
+            guard let items = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey],
+                                                          options: [.skipsHiddenFiles]) else { continue }
+            // 「墨卷阅读」文件夹本身不自动收 Markdown（导出的书签等也是 .md），ZIP 只收里面有图片的漫画包和有声书包
+            // （别的压缩包放在这里不报错）；从别的应用送来的（Inbox、分享）照收。
+            let isOwnFolder = folder.standardizedFileURL == documents.standardizedFileURL
+            candidates += items.filter {
+                let ext = $0.pathExtension.lowercased()
+                guard !ownLogs.contains($0.lastPathComponent),
+                      !$0.lastPathComponent.contains("闪退日志"), !$0.lastPathComponent.contains("运行轨迹"),
+                      (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return false }
+                // 别的应用、分享送来的 JSON 电子书也收（书源等配置 JSON 不收）。
+                let isJSONBook = !isOwnFolder && ext == "json" && LocalBookConversion.isJSONBook($0)
+                guard LocalBookService.importableExtensions.contains(ext) || isJSONBook else { return false }
+                guard isOwnFolder else { return true }
+                if LocalBookConversion.markdownExtensions.contains(ext) { return false }
+                // ZIP 只收漫画包和有声书包。
+                if ext == "zip" { return LocalAudiobook.containsAudio($0) || LocalBookConversion.containsComicImages($0) }
+                return true
+            }
+        }
+        return candidates
+    }
+
     @MainActor
     func importDroppedBooks() async {
         let fm = FileManager.default
@@ -375,30 +403,15 @@ extension LegadoApp {
         }
         // 分享扩展放进 App Group 的文件。
         if let shared = Self.sharedInboxURL() { folders.append(shared) }
-        for folder in folders {
-            guard let items = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey],
-                                                          options: [.skipsHiddenFiles]) else { continue }
-            // 应用自己写的闪退日志、运行轨迹也是 .txt，跳过。
-            let ownLogs: Set<String> = [LegadoCrashLog.crashURL.lastPathComponent, LegadoCrashLog.trailURL.lastPathComponent,
-                                        LegadoCrashLog.previousTrailURL.lastPathComponent, "闪退日志-已读.txt"]
-            // 「墨卷阅读」文件夹本身不自动收 Markdown（导出的书签等也是 .md），ZIP 只收里面有图片的漫画包
-            // （别的压缩包放在这里不报错）；从别的应用送来的（Inbox、分享）照收。
-            let isOwnFolder = folder.standardizedFileURL == documents.standardizedFileURL
-            candidates += items.filter {
-                let ext = $0.pathExtension.lowercased()
-                // 别的应用、分享送来的 JSON 电子书也收（书源等配置 JSON 不收）。
-                let isJSONBook = !isOwnFolder && ext == "json" && LocalBookConversion.isJSONBook($0)
-                guard !ownLogs.contains($0.lastPathComponent),
-                      !$0.lastPathComponent.contains("闪退日志"), !$0.lastPathComponent.contains("运行轨迹"),
-                      LocalBookService.importableExtensions.contains(ext) || isJSONBook,
-                      (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return false }
-                guard isOwnFolder else { return true }
-                if LocalBookConversion.markdownExtensions.contains(ext) { return false }
-                // ZIP 只收漫画包和有声书包。
-                if ext == "zip" { return LocalAudiobook.containsAudio($0) || LocalBookConversion.containsComicImages($0) }
-                return true
-            }
-        }
+        // 应用自己写的闪退日志、运行轨迹也是 .txt，跳过。
+        let ownLogs: Set<String> = [LegadoCrashLog.crashURL.lastPathComponent, LegadoCrashLog.trailURL.lastPathComponent,
+                                    LegadoCrashLog.previousTrailURL.lastPathComponent, "闪退日志-已读.txt"]
+        // 看 ZIP 里有没有音频 / 图片要读压缩包目录，认 JSON 电子书要把整个 JSON 解析一遍（最大 64 MB）：
+        // 放到后台做。以前在主线程上做，每次回到前台扫「墨卷阅读」文件夹时，里面的大压缩包会让界面卡住。
+        let scanFolders = folders
+        candidates += await Task.detached(priority: .utility) {
+            Self.droppedBookCandidates(in: scanFolders, documents: documents, ownLogs: ownLogs)
+        }.value
         importTrace("扫描 Inbox：\(folders.map { $0.lastPathComponent }.joined(separator: ",")) 找到 \(candidates.count) 个（App Group \(AppGroupLocator.container.map { "可用 " + $0.group } ?? "不可用，签名里有：" + AppGroupLocator.signedGroups().joined(separator: ","))）")
         let busy = candidates.filter { OpenedURLInbox.inFlight.contains($0.standardizedFileURL.path) }
         if !busy.isEmpty {

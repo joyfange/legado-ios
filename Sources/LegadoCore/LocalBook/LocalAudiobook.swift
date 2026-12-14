@@ -224,24 +224,78 @@ public enum LocalAudiobook {
 
     // MARK: 播放
 
-    /// 把压缩包里的一个音频解压到 `destination`（已有时覆盖）。
+    /// 把压缩包里的一个音频解压到 `destination`。
+    ///
+    /// 先解到同一文件夹里一个独有名字的临时文件（`<目标文件名>.<UUID>.part`），解完再移到 `destination`：
+    /// 预先解压下一章和换章时的解压可能同时解同一个文件，以前两边共用一个 `.part`，一边开始时删掉另一边写了一半的文件，
+    /// 先写完的那边可能把对方没写完的文件移过去（播放到一半就断）。`destination` 已经有了（另一边先解完）时就用它，不覆盖。
     public static func extractEntry(_ path: String, from archiveURL: URL, to destination: URL) throws {
         let archive = try openArchive(archiveURL)
         guard let entry = namedEntries(in: archive).first(where: { $0.path == path })?.entry else {
             throw LocalAudiobookError.noAudioFound
         }
         let fileManager = FileManager.default
-        try? fileManager.removeItem(at: destination)
+        if fileManager.fileExists(atPath: destination.path) { return }
         try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let partial = destination.appendingPathExtension("part")
-        try? fileManager.removeItem(at: partial)
+        let partial = destination.deletingLastPathComponent()
+            .appendingPathComponent(destination.lastPathComponent + "." + UUID().uuidString + ".part")
         do {
             _ = try archive.extract(entry, to: partial, skipCRC32: true)
-            try fileManager.moveItem(at: partial, to: destination)
         } catch {
             try? fileManager.removeItem(at: partial)
             throw LocalAudiobookError.extractionFailed
         }
+        if fileManager.fileExists(atPath: destination.path) {
+            try? fileManager.removeItem(at: partial)
+            return
+        }
+        do {
+            try fileManager.moveItem(at: partial, to: destination)
+        } catch {
+            try? fileManager.removeItem(at: partial)
+            // 另一边刚好先移进来了：照样能用。
+            guard fileManager.fileExists(atPath: destination.path) else { throw LocalAudiobookError.extractionFailed }
+        }
+    }
+
+    // MARK: 播放缓存
+    //
+    // 压缩包里的音频播放时解压到 Caches/LocalAudiobooks/<书库文件名>/（应用更新后沙盒路径会变，文件名不变），
+    // 文件名是「章序号.扩展名」（`0003.mp3`），只留正在听的一章和下一章。删书、给书库文件改名、同名文件重新导入时清掉。
+
+    public static func playbackCacheRoot() -> URL {
+        (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory)
+            .appendingPathComponent("LocalAudiobooks", isDirectory: true)
+    }
+
+    /// 这本书（书架记录的 `bookUrl`）的播放缓存文件夹。
+    public static func playbackCacheDirectory(forBookURL bookURL: String, root: URL? = nil) -> URL {
+        let name = URL(string: bookURL)?.lastPathComponent ?? ""
+        let safe = name.isEmpty || name == "." || name == ".." ? "book" : name
+        return (root ?? playbackCacheRoot()).appendingPathComponent(safe, isDirectory: true)
+    }
+
+    /// 第 `index` 章解压出来的文件名：「0003.mp3」（条目路径里的特殊字符不进文件名）。
+    public static func cachedTrackURL(index: Int, entryPath: String, in directory: URL) -> URL {
+        let fileExtension = (entryPath as NSString).pathExtension.lowercased()
+        let safeExtension = audioExtensions.contains(fileExtension) ? fileExtension : "audio"
+        return directory.appendingPathComponent(String(format: "%04d.%@", max(index, 0), safeExtension))
+    }
+
+    /// 删掉缓存文件夹里不在 `names` 里的文件；要留的文件正在解压的临时文件（`<名字>.<UUID>.part`）也留着。
+    public static func pruneCache(in directory: URL, keeping names: Set<String>) {
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        for file in files {
+            let name = file.lastPathComponent
+            if names.contains(name) { continue }
+            if name.hasSuffix(".part"), names.contains(where: { name.hasPrefix($0 + ".") }) { continue }
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    /// 删掉这本书的播放缓存。
+    public static func removePlaybackCache(forBookURL bookURL: String, root: URL? = nil) {
+        try? FileManager.default.removeItem(at: playbackCacheDirectory(forBookURL: bookURL, root: root))
     }
 
     /// 单个文件里第 `time` 秒在第几章（按章节标记的开始时间）。
@@ -360,6 +414,25 @@ public enum LocalAudiobookSniffer {
             if brand.hasPrefix("M4B") { return "m4b" }
             if brand.hasPrefix("M4A") { return "m4a" }
         }
-        return nil
+        // 没有 ID3 标签的 MP3 / ADTS 封装的 AAC（很多下载、录音、聊天软件缓存的音频）：开头直接是帧头。
+        return frameHeaderExtension(bytes)
+    }
+
+    /// 帧同步（11 个 1）后面的字段都得合法才算：MP3 只认 Layer III、码率和采样率不是保留值；
+    /// ADTS 的 layer 是 00、采样率序号小于 13。UTF-16 文本的 BOM（FF FE）是 Layer I，不会被认成音频。
+    static func frameHeaderExtension(_ bytes: [UInt8]) -> String? {
+        guard bytes.count >= 4, bytes[0] == 0xFF, bytes[1] & 0xE0 == 0xE0 else { return nil }
+        let version = (bytes[1] >> 3) & 0x03
+        let layer = (bytes[1] >> 1) & 0x03
+        if layer == 0x00 {
+            // ADTS：12 位同步（FFF），之后 1 位 MPEG 版本、2 位 layer（00）、1 位校验标记。
+            guard bytes[1] & 0xF6 == 0xF0 else { return nil }
+            let frequency = (bytes[2] >> 2) & 0x0F
+            return frequency < 13 ? "aac" : nil
+        }
+        guard layer == 0x01, version != 0x01 else { return nil }
+        let bitrate = bytes[2] >> 4
+        let sampleRate = (bytes[2] >> 2) & 0x03
+        return bitrate != 0x00 && bitrate != 0x0F && sampleRate != 0x03 ? "mp3" : nil
     }
 }

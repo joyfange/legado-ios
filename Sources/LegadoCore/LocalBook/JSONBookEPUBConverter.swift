@@ -42,7 +42,9 @@ public enum JSONBookEPUBConverter {
     static let configurationKeys: Set<String> = [
         "booksourceurl", "booksourcename", "booksourcetype", "rulesearch", "rulecontent", "ruletoc", "rulebookinfo",
         "sourceurl", "sourcename", "rulearticles", "pattern", "replacement", "isregex", "scope",
-        "contenttype", "loginurl", "concurrentrate", "rule", "example", "urlrule", "showrule"
+        "contenttype", "loginurl", "concurrentrate", "rule", "example", "urlrule", "showrule",
+        // 书源 / 订阅源的订阅清单（`{"sourceUrls": [链接…]}`，书源导入会挨个下载），导出的书签（带摘录 `bookText`）。
+        "sourceurls", "booktext"
     ]
 
     // MARK: 识别
@@ -61,6 +63,8 @@ public enum JSONBookEPUBConverter {
               let root = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]),
               !looksLikeConfiguration(root) else { return nil }
         var chapters = extractChapters(from: root).filter { !$0.body.isEmpty || !$0.title.isEmpty }
+        // 只有一串链接（订阅清单、书单链接）不是书：书源导入能认 `["https://…/a.json", …]` 这种清单。
+        if isLinkList(chapters) { return nil }
         // 至少有一章有正文：只有标题的列表（目录、书单）不是书。
         if !chapters.contains(where: { !$0.body.isEmpty }) {
             // 整本只有一段正文：{"title": …, "content": …}。
@@ -82,6 +86,17 @@ public enum JSONBookEPUBConverter {
         if hasConfigurationKey(root) { return true }
         if let array = root as? [Any] { return array.prefix(5).contains(where: hasConfigurationKey) }
         return false
+    }
+
+    /// 每一章都只有正文、正文就是一个链接（没有空白的 http / https 地址）。
+    static func isLinkList(_ chapters: [Chapter]) -> Bool {
+        let bodies = chapters.filter { !$0.body.isEmpty }
+        guard !bodies.isEmpty, chapters.allSatisfy({ $0.title.isEmpty }) else { return false }
+        return bodies.allSatisfy { chapter in
+            let lower = chapter.body.lowercased()
+            return (lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("legado://"))
+                && !chapter.body.contains(where: { $0.isWhitespace })
+        }
     }
 
     // MARK: 转换
