@@ -61,4 +61,34 @@ struct BookSourceDebuggerTests {
         #expect(report.steps.first(where: { $0.stage == .detail })?.status == .skipped)
         #expect(!report.passed)
     }
+    @Test func contentOnlyDebugUsesTheChapterBeingRead() async {
+        let pages = ["https://debug.example.test/chapter/9": "<article>本章调试正文</article>"]
+        var source = BookSource(bookSourceUrl: "https://debug.example.test", bookSourceName: "调试源")
+        var content = ContentRule()
+        content.content = "@CSS:article@text"
+        source.ruleContent = content
+        let book = Book(bookUrl: "https://debug.example.test/book/1", name: "调试之书", origin: source.bookSourceUrl)
+        let chapter = BookChapter(url: "https://debug.example.test/chapter/9", title: "第九章", bookUrl: book.bookUrl, index: 8)
+
+        let report = await BookSourceDebugger(transport: DebuggerMockTransport(pages: pages))
+            .runContent(source: source, book: book, chapter: chapter)
+
+        #expect(report.steps.map(\.stage) == [.content])
+        #expect(report.steps.first?.status == .passed)
+        #expect(report.sampleChapterTitle == "第九章")
+        #expect(report.contentPreview == "本章调试正文")
+        #expect(report.passed)
+    }
+
+    @Test func contentOnlyDebugReportsMissingContentRule() async {
+        let source = BookSource(bookSourceUrl: "https://debug.example.test", bookSourceName: "空源")
+        let book = Book(bookUrl: "https://debug.example.test/book/1", name: "书", origin: source.bookSourceUrl)
+        let chapter = BookChapter(url: "https://debug.example.test/chapter/1", title: "一", bookUrl: book.bookUrl, index: 0)
+
+        let report = await BookSourceDebugger(transport: DebuggerMockTransport(pages: [:]))
+            .runContent(source: source, book: book, chapter: chapter)
+
+        #expect(report.steps.first?.status == .failed)
+        #expect(!report.passed)
+    }
 }

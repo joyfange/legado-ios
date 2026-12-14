@@ -3,6 +3,9 @@ import LegadoCore
 #endif
 import Foundation
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 final class SourceImportFile: @unchecked Sendable {
     let url: URL
@@ -475,6 +478,91 @@ final class SourceLibraryModel: ObservableObject {
             updated[index].removeGroups(group)
         }
         await persist(updated, successTitle: "已删除分组 \(group)")
+    }
+
+    /// 一键全部启用 / 全部停用。
+    func setAllEnabled(_ enabled: Bool) async {
+        guard !sources.isEmpty else { return }
+        var updated = sources
+        for index in updated.indices { updated[index].enabled = enabled }
+        await persist(updated, successTitle: enabled ? "已全部启用" : "已全部停用")
+    }
+
+    // MARK: 导出 / 复制
+
+    /// 按书源列表原来的顺序取出选中的书源。
+    func sourcesWithIDs(_ ids: Set<String>) -> [BookSource] {
+        sources.filter { ids.contains($0.id) }
+    }
+
+    func sourcesInGroup(_ group: String) -> [BookSource] {
+        sources.filter { $0.hasGroup(group) }
+    }
+
+    /// 书源 JSON（Legado 格式，数组）：导出文件和复制到剪贴板共用。
+    nonisolated static func exportData(_ sources: [BookSource]) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return try encoder.encode(sources)
+    }
+
+    /// 单个书源复制成 JSON 对象，多个书源复制成数组；导入时两种都认。
+    nonisolated static func exportText(_ sources: [BookSource]) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let data = sources.count == 1 ? try encoder.encode(sources[0]) : try encoder.encode(sources)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// 导出文件名：去掉文件名里不能用的字符。
+    nonisolated static func exportFileName(_ name: String) -> String {
+        let invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>\n\r\t")
+        let cleaned = name.components(separatedBy: invalid).joined(separator: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (cleaned.isEmpty ? "bookSource" : cleaned) + ".json"
+    }
+
+    /// 写到临时目录，交给分享面板（存到文件、发给别的应用）。
+    nonisolated static func writeExportFile(_ sources: [BookSource], name: String,
+                                            directory: URL = FileManager.default.temporaryDirectory) throws -> URL {
+        let folder = directory.appendingPathComponent("SourceExport", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appendingPathComponent(exportFileName(name))
+        try exportData(sources).write(to: url, options: .atomic)
+        return url
+    }
+
+    /// 导出到文件；失败时给出提示并返回 nil。
+    func exportFile(_ sources: [BookSource], name: String) -> URL? {
+        guard !sources.isEmpty else {
+            notice = .init(kind: .error, title: "没有可导出的书源", detail: "")
+            return nil
+        }
+        do {
+            return try Self.writeExportFile(sources, name: name)
+        } catch {
+            notice = .init(kind: .error, title: "导出失败", detail: error.localizedDescription)
+            return nil
+        }
+    }
+
+    /// 复制书源 JSON 到剪贴板。
+    func copyToPasteboard(_ sources: [BookSource]) {
+        guard !sources.isEmpty else { return }
+        do {
+            let text = try Self.exportText(sources)
+            #if canImport(UIKit)
+            UIPasteboard.general.string = text
+            #endif
+            notice = .init(kind: .success, title: "已复制 \(sources.count) 个书源", detail: "")
+        } catch {
+            notice = .init(kind: .error, title: "复制失败", detail: error.localizedDescription)
+        }
+    }
+
+    /// 多选「反选」：当前列表里没选的变成选中，选中的取消。
+    nonisolated static func invertedSelection(_ selected: Set<String>, visibleIDs: [String]) -> Set<String> {
+        Set(visibleIDs).subtracting(selected)
     }
 
     func handleDeepLink(_ url: URL) async {

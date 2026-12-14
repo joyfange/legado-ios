@@ -90,6 +90,10 @@ private struct SourceLoginWebView: UIViewRepresentable {
         webView.backgroundColor = UIColor(ReadingTheme.canvas)
         webView.scrollView.backgroundColor = UIColor(ReadingTheme.canvas)
         webView.navigationDelegate = context.coordinator
+        // 书源请求头里的 User-Agent：WKWebView 不认请求里的 UA 头，要设到网页视图上。
+        if let agent = request.value(forHTTPHeaderField: "User-Agent"), !agent.isEmpty {
+            webView.customUserAgent = agent
+        }
         context.coordinator.installExistingCookies(in: webView) { webView.load(request) }
         return webView
     }
@@ -144,11 +148,15 @@ private struct SourceLoginWebView: UIViewRepresentable {
         }
 
         func installExistingCookies(in webView: WKWebView, completion: @escaping () -> Void) {
-            guard let url = URL(string: parent.sourceURL) else {
-                completion()
-                return
+            var cookies: [HTTPCookie] = []
+            if let url = URL(string: parent.sourceURL) {
+                cookies += HTTPCookieStorage.shared.cookies(for: url) ?? []
             }
-            let cookies = HTTPCookieStorage.shared.cookies(for: url) ?? []
+            // 打开的不是书源首页（如章节网页）：这个网址自己的 Cookie，加上请求头里带的 Cookie。
+            if let url = parent.request.url, url.absoluteString != parent.sourceURL {
+                cookies += HTTPCookieStorage.shared.cookies(for: url) ?? []
+            }
+            cookies += Self.headerCookies(of: parent.request)
             guard !cookies.isEmpty else {
                 completion()
                 return
@@ -161,10 +169,21 @@ private struct SourceLoginWebView: UIViewRepresentable {
             group.notify(queue: .main, execute: completion)
         }
 
+        /// 请求头里的「Cookie: a=1; b=2」转成网页能用的 Cookie（域名取请求的主机）。
+        static func headerCookies(of request: URLRequest) -> [HTTPCookie] {
+            guard let header = request.value(forHTTPHeaderField: "Cookie"), !header.isEmpty,
+                  let host = request.url?.host, !host.isEmpty else { return [] }
+            return header.split(separator: ";").compactMap { part -> HTTPCookie? in
+                let pair = part.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+                guard pair.count == 2, !pair[0].isEmpty else { return nil }
+                return HTTPCookie(properties: [.domain: host, .path: "/", .name: pair[0], .value: pair[1]])
+            }
+        }
+
         private func syncCookies(from webView: WKWebView) {
             webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
                 cookies.forEach(HTTPCookieStorage.shared.setCookie)
-                guard let url = URL(string: self.parent.sourceURL) else { return }
+                guard !self.parent.sourceID.isEmpty, let url = URL(string: self.parent.sourceURL) else { return }
                 let matching = HTTPCookieStorage.shared.cookies(for: url) ?? []
                 let header = HTTPCookie.requestHeaderFields(with: matching)["Cookie"] ?? ""
                 Task {
@@ -183,6 +202,63 @@ private struct SourceLoginWebView: UIViewRepresentable {
             guard let text = value.map(String.init(describing:))?.lowercased() else { return false }
             return !text.isEmpty && !["false", "0", "null", "undefined"].contains(text)
         }
+    }
+}
+
+/// 应用内打开书源网页（阅读页「浏览器打开」）：带上书源请求头（含登录头）和 Cookie，
+/// 需要登录的站点打开就是登录状态；网页里登录后 Cookie 也同步回书源请求。
+struct SourceWebPageView: View {
+    let url: URL
+    let source: BookSource
+    @Environment(\.openURL) private var openURL
+    @State private var request: URLRequest?
+    @State private var reloadID = UUID()
+    @State private var status = ""
+    @State private var isChecking = false
+
+    var body: some View {
+        Group {
+            if let request {
+                SourceLoginWebView(
+                    request: request,
+                    sourceURL: source.bookSourceUrl,
+                    sourceID: source.id,
+                    loginCheckJavaScript: nil,
+                    reloadID: reloadID,
+                    status: $status,
+                    isChecking: $isChecking
+                )
+                .ignoresSafeArea(edges: .bottom)
+            } else {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .navigationTitle(source.bookSourceName)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("重新载入", systemImage: "arrow.clockwise") { reloadID = UUID() }
+                    .disabled(request == nil)
+                Button("在 Safari 中打开", systemImage: "safari") { openURL(url) }
+            }
+        }
+        .task { await prepare() }
+    }
+
+    private func prepare() async {
+        guard request == nil else { return }
+        let source = source
+        let url = url
+        var headers = await Task.detached(priority: .userInitiated) {
+            (try? BookSourceHeaderResolver().resolve(source)) ?? [:]
+        }.value
+        let cookie = await SourceNetworkPolicy.shared.cookieHeader(sourceID: source.id, url: url)
+        if !cookie.isEmpty, !headers.keys.contains(where: { $0.caseInsensitiveCompare("Cookie") == .orderedSame }) {
+            headers["Cookie"] = cookie
+        }
+        var value = URLRequest(url: url)
+        for (key, header) in headers { value.setValue(header, forHTTPHeaderField: key) }
+        request = value
     }
 }
 

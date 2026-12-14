@@ -157,6 +157,24 @@ public actor ChapterContentCache {
         return counts
     }
 
+    /// 一本书里已缓存的章节地址（阅读页目录的「已缓存」标记；只看文件名，不读内容）。
+    public func cachedChapterURLs(bookURL: String, chapterURLs: [String]) throws -> Set<String> {
+        guard !bookURL.isEmpty, !chapterURLs.isEmpty,
+              FileManager.default.fileExists(atPath: directory.path) else { return [] }
+        let prefix = digest(bookURL) + "-"
+        var stored = Set<String>()
+        for name in try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            where name.hasPrefix(prefix) && name.hasSuffix(".json") {
+            stored.insert(String(name.dropFirst(prefix.count).dropLast(5)))
+        }
+        guard !stored.isEmpty else { return [] }
+        var result = Set<String>()
+        for url in chapterURLs where !url.isEmpty && stored.contains(digest(url)) {
+            result.insert(url)
+        }
+        return result
+    }
+
     /// 每本书的缓存章节数和占用字节（缓存管理页按书列出、单独清理）。
     public func cachedUsage(bookURLs: [String]) throws -> [String: (entries: Int, bytes: Int)] {
         var byDigest: [String: String] = [:]

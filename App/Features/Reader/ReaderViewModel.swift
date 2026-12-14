@@ -23,6 +23,54 @@ enum ReaderPositionResolver {
     }
 }
 
+/// 连续多章正文失败时怀疑目录过期（章节地址失效）：不同的章节失败到 3 章就重取一次目录，
+/// 每次打开书最多一次；中间有一章成功就重新计数（参考 Yuedu 的 StaleTOCSuspicion）。
+struct ReaderStaleTOCTracker: Equatable, Sendable {
+    static let threshold = 3
+    private(set) var failedChapters: Set<Int> = []
+    private(set) var hasRevalidated = false
+
+    mutating func recordSuccess() {
+        failedChapters.removeAll()
+    }
+
+    /// 记一章失败；返回 true 表示现在该重取目录（之后不会再返回 true）。
+    mutating func recordFailure(chapterIndex: Int) -> Bool {
+        guard !hasRevalidated else { return false }
+        failedChapters.insert(chapterIndex)
+        guard failedChapters.count >= Self.threshold else { return false }
+        hasRevalidated = true
+        failedChapters.removeAll()
+        return true
+    }
+}
+
+/// 阅读页里章节的网页地址、目录标记等纯计算。
+enum ReaderChapterLink {
+    /// 章节在书源网站上的网页地址：去掉 Legado 的「,{请求选项}」后缀，相对地址按书籍地址补全；只认 http(s)。
+    static func webURL(chapterURL raw: String, bookURL: String) -> URL? {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = value.range(of: #",\s*\{"#, options: .regularExpression) {
+            value = String(value[..<range.lowerBound])
+        }
+        guard !value.isEmpty else { return nil }
+        let base = URL(string: bookURL)
+        let resolved = URL(string: value, relativeTo: base)?.absoluteURL
+            ?? value.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap {
+                URL(string: $0, relativeTo: base)?.absoluteURL
+            }
+        guard let resolved, let scheme = resolved.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              resolved.host?.isEmpty == false else { return nil }
+        return resolved
+    }
+
+    /// 目录里付费章节的锁：未购买的 VIP 章节上锁，已购买的显示开锁。
+    static func lockSymbol(isVip: Bool, isPay: Bool) -> String? {
+        guard isVip else { return nil }
+        return isPay ? "lock.open" : "lock.fill"
+    }
+}
+
 @MainActor
 final class ReaderViewModel: ObservableObject {
     @Published private(set) var isLoading = false
@@ -45,6 +93,9 @@ final class ReaderViewModel: ObservableObject {
     @Published private(set) var scrollRevision = 0
     @Published private(set) var isLoadingScrollAhead = false
     @Published private(set) var isLoadingScrollBehind = false
+    /// 连续多章正文失败、该重取目录时加一（阅读页收到后重取目录并重试本章）。
+    @Published private(set) var staleTOCRevalidationRequest = 0
+    private var staleTOC = ReaderStaleTOCTracker()
 
     @Published private(set) var book: Book
     private(set) var chapters: [BookChapter] {
@@ -289,6 +340,24 @@ final class ReaderViewModel: ObservableObject {
     }
 
     var canEditContent: Bool { source != nil }
+
+    /// 阅读页里改了书籍变量：本次阅读的书立即生效（书源 JS 的 book.getVariable 读这里）。
+    func updateBookVariable(_ variable: String?) {
+        book.variable = variable
+    }
+
+    /// 书源章节加载结果：用于判断目录是否过期。
+    private func noteSourceChapterResult(index: Int, failed: Bool) {
+        guard source != nil, demoChapterContent == nil, chapters.indices.contains(index) else { return }
+        let chapter = chapters[index]
+        // 卷名、未购买的 VIP 章节拿不到正文是正常的，不算目录过期的证据。
+        guard !chapter.isVolume, !(chapter.isVip && !chapter.isPay) else { return }
+        if failed {
+            if staleTOC.recordFailure(chapterIndex: index) { staleTOCRevalidationRequest &+= 1 }
+        } else {
+            staleTOC.recordSuccess()
+        }
+    }
     var usesReplaceRules: Bool { book.readConfig?.useReplaceRule ?? true }
     var currentChapterError: String? {
         guard hasLoadedCurrentChapter, !isLoading,
@@ -334,6 +403,7 @@ final class ReaderViewModel: ObservableObject {
         self.source = source
         demoChapterContent = nil
         sourceCacheNeedsInvalidation = true
+        staleTOC = ReaderStaleTOCTracker()
         discardReadyChapters()
         select(index: Self.validIndex(report.book.durChapterIndex, chapters: chapters), position: report.book.durChapterPos)
         pendingSourceContent = report.verifiedContent
@@ -383,6 +453,11 @@ final class ReaderViewModel: ObservableObject {
             )
             fromCache = result.loadedFromCache
             report = result.report
+            if requestedGeneration == chapterLoadGeneration, !Task.isCancelled {
+                let failed = report.diagnostics.contains(where: { $0.severity == .error })
+                    || report.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                noteSourceChapterResult(index: requestedIndex, failed: failed)
+            }
         } else {
             fromCache = false
             do {
@@ -486,6 +561,11 @@ final class ReaderViewModel: ObservableObject {
                     )
                     let error = (result.report.diagnostics + processed.diagnostics).first(where: { $0.severity == .error })?.message
                     value = (processed.title, processed.content, error)
+                    if !Task.isCancelled, self.chapters.indices.contains(index), self.chapters[index].url == chapter.url {
+                        let failed = error != nil
+                            || result.report.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        self.noteSourceChapterResult(index: index, failed: failed)
+                    }
                 } else {
                     value = await self.loadAdjacentChapter(chapter, rules: rules)
                 }

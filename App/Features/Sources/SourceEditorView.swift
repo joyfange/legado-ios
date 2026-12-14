@@ -15,6 +15,7 @@ struct SourceEditorView: View {
     @State private var debugSource: BookSource?
     @State private var isSaving = false
     @State private var showsDiscard = false
+    @State private var showsVariables = false
     private let initialJSON: String
 
     init(source: BookSource? = nil, onSaved: ((BookSource) -> Void)? = nil) {
@@ -30,6 +31,10 @@ struct SourceEditorView: View {
     }
 
     private var isDirty: Bool { mode == 1 ? jsonText != initialJSON : (try? document.json()) != initialJSON }
+    /// 源变量按书源地址保存：用草稿里的地址（新建书源先填地址）。
+    private var draftSourceURL: String {
+        (document.value(at: "bookSourceUrl")?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     private var currentSection: BookSourceEditorSection {
         BookSourceEditorSchema.sections.first { $0.id == sectionID } ?? BookSourceEditorSchema.sections[0]
     }
@@ -98,6 +103,13 @@ struct SourceEditorView: View {
                         Button("格式化 JSON", systemImage: "text.alignleft") { perform { try synchronize(); jsonText = try document.json() } }
                         Button("校验配置", systemImage: "checkmark.shield") { check() }
                         Button("调试当前草稿", systemImage: "stethoscope") { perform { try synchronize(); debugSource = try document.source() } }
+                        Button("设置源变量", systemImage: "curlybraces") {
+                            perform {
+                                try synchronize()
+                                if draftSourceURL.isEmpty { errorMessage = "请先在「基础」里填写书源地址，源变量按书源地址保存。" }
+                                else { showsVariables = true }
+                            }
+                        }
                         Button("复制 JSON", systemImage: "doc.on.doc") { perform { try synchronize(); UIPasteboard.general.string = try document.json() } }
                         Button("粘贴 JSON", systemImage: "doc.on.clipboard") {
                             perform {
@@ -119,6 +131,10 @@ struct SourceEditorView: View {
                 set: { if !$0 { debugSource = nil } }
             )) {
                 if let debugSource { SourceDebugView(source: debugSource) }
+            }
+            .sheet(isPresented: $showsVariables) {
+                SourceVariableEditorSheet(sourceURL: draftSourceURL,
+                                          comment: document.value(at: "variableComment")?.stringValue)
             }
             .alert("无法完成操作", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
                 Button("好", role: .cancel) {}

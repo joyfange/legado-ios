@@ -13,6 +13,10 @@ struct ReaderTOCEntry: Identifiable, Equatable, Sendable {
     let number: Int
     let title: String
     let isVolume: Bool
+    /// 章节地址（判断是否已缓存）。
+    let url: String
+    /// 付费章节的锁图标（未购买 lock.fill，已购买 lock.open）。
+    let lockSymbol: String?
 
     static func build(from chapters: [BookChapter]) -> [ReaderTOCEntry] {
         var result: [ReaderTOCEntry] = []
@@ -25,7 +29,9 @@ struct ReaderTOCEntry: Identifiable, Equatable, Sendable {
                 index: offset,
                 number: chapter.isVolume ? 0 : readable,
                 title: chapter.title,
-                isVolume: chapter.isVolume
+                isVolume: chapter.isVolume,
+                url: chapter.url,
+                lockSymbol: chapter.isVolume ? nil : ReaderChapterLink.lockSymbol(isVip: chapter.isVip, isPay: chapter.isPay)
             ))
         }
         return result
@@ -55,6 +61,8 @@ struct ReaderTableOfContentsView: View {
     let currentIndex: Int
     let progress: Double
     @Binding var descending: Bool
+    /// 在线书的书籍地址：扫一遍正文缓存，给已缓存的章节打标记（本地书不传）。
+    var cacheBookURL: String? = nil
     let onClose: () -> Void
     let onSelect: (Int) -> Void
 
@@ -63,6 +71,7 @@ struct ReaderTableOfContentsView: View {
     @State private var search = ""
     @State private var readableCount = 0
     @State private var builtKey: ReaderTOCKey?
+    @State private var cachedURLs: Set<String> = []
 
     private var currentEntryID: String? {
         entries.indices.contains(currentIndex) ? entries[currentIndex].id : nil
@@ -75,7 +84,7 @@ struct ReaderTableOfContentsView: View {
                     Section {
                         ForEach(visible) { entry in
                             if entry.isVolume {
-                                ReaderTOCRow(entry: entry, isCurrent: false, progress: 0)
+                                ReaderTOCRow(entry: entry, isCurrent: false, progress: 0, isCached: false)
                                     .equatable()
                                     .listRowBackground(ReadingTheme.accent.opacity(0.07))
                             } else {
@@ -83,7 +92,8 @@ struct ReaderTableOfContentsView: View {
                                 Button {
                                     onSelect(entry.index)
                                 } label: {
-                                    ReaderTOCRow(entry: entry, isCurrent: isCurrent, progress: isCurrent ? progress : 0)
+                                    ReaderTOCRow(entry: entry, isCurrent: isCurrent, progress: isCurrent ? progress : 0,
+                                                 isCached: cachedURLs.contains(entry.url))
                                         .equatable()
                                 }
                                 .buttonStyle(.plain)
@@ -105,6 +115,7 @@ struct ReaderTableOfContentsView: View {
                 .onChange(of: ReaderTOCKey(chapters)) { _ in
                     rebuildIfNeeded()
                 }
+                .task(id: ReaderTOCKey(chapters)) { await loadCachedChapters() }
                 .onChange(of: descending) { _ in
                     refilter()
                     scroll(proxy, animated: false, delay: 0)
@@ -145,7 +156,9 @@ struct ReaderTableOfContentsView: View {
             HStack {
                 Text(bookName).font(.headline).lineLimit(1)
                 Spacer()
-                Text("\(readableCount) 章")
+                Text(cacheBookURL != nil && !cachedURLs.isEmpty
+                     ? "\(readableCount) 章 · 已缓存 \(cachedURLs.count)"
+                     : "\(readableCount) 章")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -161,6 +174,14 @@ struct ReaderTableOfContentsView: View {
 
     private var currentNumber: Int {
         entries.indices.contains(currentIndex) ? max(entries[currentIndex].number, 1) : max(currentIndex + 1, 1)
+    }
+
+    private func loadCachedChapters() async {
+        guard let bookURL = cacheBookURL else { return }
+        let urls = chapters.compactMap { $0.isVolume ? nil : $0.url }
+        let cached = (try? await ChapterContentCache.live().cachedChapterURLs(bookURL: bookURL, chapterURLs: urls)) ?? []
+        guard !Task.isCancelled else { return }
+        cachedURLs = cached
     }
 
     private func rebuildIfNeeded() {
@@ -205,6 +226,7 @@ private struct ReaderTOCRow: View, Equatable {
     let entry: ReaderTOCEntry
     let isCurrent: Bool
     let progress: Double
+    let isCached: Bool
 
     var body: some View {
         if entry.isVolume {
@@ -238,6 +260,18 @@ private struct ReaderTOCRow: View, Equatable {
                     }
                 }
                 Spacer(minLength: 8)
+                if let lock = entry.lockSymbol {
+                    Image(systemName: lock)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .accessibilityLabel(lock == "lock.fill" ? "付费章节" : "已购买")
+                }
+                if isCached {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("已缓存")
+                }
                 if isCurrent {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(ReadingTheme.accent)

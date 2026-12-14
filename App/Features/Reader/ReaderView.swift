@@ -109,6 +109,8 @@ struct ReaderView: View {
     @State private var isWaitingForChapterTurn = false
     @State private var chapterTurnToken = 0
     @State private var reviewPage: ReaderReviewPage?
+    /// 书源相关的面板（登录、源变量、书籍变量、书籍详情、调试正文、应用内网页）：合成一个状态。
+    @State private var sourceSheet: ReaderSourceSheet?
     @AppStorage("showsReviewBubbles") private var showsReviewBubbles = true
     @ObservedObject private var bubbleStyles = BubbleStyleStore.shared
     @ObservedObject private var highlightRules = ReaderHighlightStore.shared
@@ -601,6 +603,11 @@ struct ReaderView: View {
             }
         }
         .sheet(isPresented: $showsReaderSettings) { readerSettings.readerPanelAppearance(followsPanelTheme).readerGlassSheet(!followsPanelTheme) }
+        .sheet(item: $sourceSheet) { sheet in sourceSheetView(sheet) }
+        .onChange(of: model.staleTOCRevalidationRequest) { _ in
+            // 连续多章正文失败：目录网址可能过期了，重取一次目录再重试本章（每次打开书最多一次）。
+            refreshTableOfContents(retryFailedChapter: true)
+        }
         .sheet(isPresented: $showsClickActionSettings) { clickActionSettings }
         .sheet(isPresented: $showsContentEditor) { contentEditor }
         .task(id: model.chapterLoadGeneration) {
@@ -1023,6 +1030,15 @@ struct ReaderView: View {
                     Label("换源", systemImage: "arrow.triangle.2.circlepath")
                 }
                 .accessibilityIdentifier("reader.failureChangeSource")
+            }
+            if let source = sourceLoginTarget {
+                Button {
+                    showsReaderMenu = false
+                    sourceSheet = .login(source)
+                } label: {
+                    Label("登录", systemImage: "person.badge.key")
+                }
+                .accessibilityIdentifier("reader.failureLogin")
             }
         }
         .readingSecondaryButtonStyle()
@@ -1658,7 +1674,22 @@ struct ReaderView: View {
             .padding(.horizontal, 14)
             .frame(maxWidth: .infinity, minHeight: 44)
             .background { readerGlass(Capsule()) }
+            .contentShape(Capsule())
+            // 轻点书名胶囊打开书籍卡片，长按直接换源（参考 Yuedu）。
+            .onTapGesture { toggleBookActionsCard() }
+            .onLongPressGesture(minimumDuration: 0.45) {
+                guard model.canEditContent else { return }
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                showsBookActions = false
+                openSourceSwitch()
+            }
             .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityHint("轻点打开书籍卡片，长按换源")
+            .accessibilityAction { toggleBookActionsCard() }
+            .accessibilityAction(named: Text("换源")) {
+                if model.canEditContent { openSourceSwitch() }
+            }
             readerCoverButton
         }
         .foregroundStyle(readerChromeTint)
@@ -1774,6 +1805,17 @@ struct ReaderView: View {
                     } label: { Label("阅读设置", systemImage: "gearshape") }
                     if model.canEditContent {
                         Button(action: openSourceSwitch) { Label("换源", systemImage: "arrow.triangle.2.circlepath") }
+                        if model.currentChapter != nil {
+                            Divider()
+                            Button {
+                                showsReaderMenu = false
+                                copyChapterURL()
+                            } label: { Label("复制正文网址", systemImage: "link") }
+                            Button {
+                                showsReaderMenu = false
+                                openContentDebug()
+                            } label: { Label("调试正文", systemImage: "stethoscope") }
+                        }
                     }
                 } label: {
                     Image(systemName: "ellipsis")
@@ -1821,8 +1863,7 @@ struct ReaderView: View {
     /// 右上角的圆形封面：轻点打开「书籍操作」面板（原「更多」菜单里的功能都在里面）。
     private var readerCoverButton: some View {
         Button {
-            showsQuickStyle = false
-            withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) { showsBookActions.toggle() }
+            toggleBookActionsCard()
         } label: {
             BookCoverArtwork(title: book.name, author: book.author, remoteURL: book.displayCoverUrl, width: 40, height: 56)
                 .frame(width: 38, height: 38, alignment: .center)
@@ -1835,6 +1876,11 @@ struct ReaderView: View {
         .buttonStyle(.plain)
         .accessibilityLabel("更多")
         .accessibilityHint("书籍操作：搜索正文、书签列表、自动阅读等")
+    }
+
+    private func toggleBookActionsCard() {
+        showsQuickStyle = false
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) { showsBookActions.toggle() }
     }
 
     /// 关掉「书籍操作」面板后再打开另一个面板（两个 sheet 不能同时弹出）。
@@ -1996,9 +2042,27 @@ struct ReaderView: View {
                     readerInfoTag("进度", "\(model.readableNumber(at: model.currentIndex)) / \(model.readableChapterCount)")
                 }
                 Spacer(minLength: 0)
+                if canOpenBookDetail {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(readerChromeTint.opacity(0.35))
+                        .padding(.top, 28)
+                        .accessibilityHidden(true)
+                }
             }
             .padding(12)
             .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(readerChromeTint.opacity(0.05)))
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            // 点书本信息进书籍详情（在线书进书籍详情页，本地书进本地书详情）。
+            .onTapGesture {
+                guard canOpenBookDetail else { return }
+                // 先把当前进度写进书架，详情页读到的是最新进度。
+                saveProgress(immediate: true)
+                afterBookActions { sourceSheet = .detail }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(canOpenBookDetail ? .isButton : [])
+            .accessibilityHint(canOpenBookDetail ? "打开书籍详情" : "")
             ReaderBookActionGrid(items: bookActionItems, columns: 4) { item in
                 bookAction(item.icon, item.title, enabled: item.enabled, action: item.action)
             }
@@ -2035,10 +2099,108 @@ struct ReaderView: View {
     /// 本章在书源网站上的地址（网络书籍才有）。
     private var chapterWebURL: URL? {
         guard model.canEditContent, let raw = model.currentChapter?.url else { return nil }
-        let base = URL(string: book.bookUrl)
-        let resolved = URL(string: raw, relativeTo: base)?.absoluteURL ?? URL(string: raw)
-        guard let resolved, let scheme = resolved.scheme?.lowercased(), ["http", "https"].contains(scheme) else { return nil }
-        return resolved
+        return ReaderChapterLink.webURL(chapterURL: raw, bookURL: book.bookUrl)
+    }
+
+    /// 这本书现在用的书源（书源管理里改过就用改过的）。
+    private var currentSource: BookSource? {
+        guard let source = model.source else { return nil }
+        return sourceLibrary.sources.first { $0.id == source.id } ?? source
+    }
+
+    /// 书源配置了登录地址：书籍卡片和加载失败页显示「登录」。
+    private var sourceLoginTarget: BookSource? {
+        guard let source = currentSource,
+              !(source.loginUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return source
+    }
+
+    /// 书籍卡片头能不能点进详情：本地书，或者有书源的在线书（示范书、丢了书源的在线书不行）。
+    private var canOpenBookDetail: Bool {
+        book.origin == "local" || currentSource != nil
+    }
+
+    /// 复制本章正文网址（没有网页地址时复制原始章节地址）。
+    private func copyChapterURL() {
+        guard let chapter = model.currentChapter else { return }
+        UIPasteboard.general.string = chapterWebURL?.absoluteString ?? chapter.url
+        showReaderNotice("已复制正文网址")
+    }
+
+    /// 调试正文：用本章地址直接走书源的正文规则。
+    private func openContentDebug() {
+        guard let source = currentSource, let chapter = model.currentChapter else { return }
+        sourceSheet = .debug(SourceDebugContentTarget(book: model.book, chapter: chapter,
+                                                      nextChapterURL: model.nextChapter?.url), source)
+    }
+
+    /// 阅读页里改书籍变量：本次阅读立即生效，书在书架上时一起保存。
+    private func saveBookVariable(_ value: String) {
+        let variable = BookVariableCoding.setting(value, in: model.book.variable)
+        model.updateBookVariable(variable)
+        if var stored = library.books.first(where: { $0.bookUrl == model.book.bookUrl }) {
+            stored.variable = variable
+            let updated = stored
+            Task { await library.addOrUpdate(updated) }
+        }
+        showReaderNotice(value.isEmpty ? "已清除书籍变量" : "书籍变量已保存")
+    }
+
+    @ViewBuilder
+    private func sourceSheetView(_ sheet: ReaderSourceSheet) -> some View {
+        switch sheet {
+        case .login(let source):
+            ReadingNavigationStack {
+                SourceLoginView(source: source)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("关闭") { sourceSheet = nil } }
+                    }
+            }
+        case .sourceVariable(let source):
+            SourceVariableEditorSheet(sourceURL: source.bookSourceUrl, comment: source.variableComment) { value in
+                showReaderNotice(value.isEmpty ? "已清除源变量" : "源变量已保存")
+            }
+        case .bookVariable:
+            BookVariableEditorSheet(
+                title: "书籍变量",
+                caption: "书籍变量 (bookVariable)",
+                hint: "可在 JS 中通过 book.getVariable(\"custom\") 获取",
+                clearTitle: "清除书籍变量",
+                comment: currentSource?.variableComment,
+                initial: BookVariableCoding.customValue(model.book.variable)
+            ) { value in saveBookVariable(value) }
+        case .detail:
+            ReadingNavigationStack {
+                Group {
+                    if book.origin != "local", let source = currentSource {
+                        BookDetailView(book: library.books.first { $0.bookUrl == book.bookUrl } ?? model.book, source: source)
+                    } else {
+                        LocalBookDetailView(book: library.books.first { $0.bookUrl == book.bookUrl } ?? model.book)
+                    }
+                }
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("关闭") { sourceSheet = nil } }
+                }
+            }
+            .environmentObject(library)
+            .environmentObject(sourceLibrary)
+            .environmentObject(replaceRules)
+            .environmentObject(activity)
+        case .debug(let target, let source):
+            ReadingNavigationStack {
+                SourceDebugView(source: source, contentTarget: target)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("关闭") { sourceSheet = nil } }
+                    }
+            }
+        case .web(let url, let source):
+            ReadingNavigationStack {
+                SourceWebPageView(url: url, source: source)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("关闭") { sourceSheet = nil } }
+                    }
+            }
+        }
     }
 
     private func showReaderNotice(_ text: String) {
@@ -2052,10 +2214,10 @@ struct ReaderView: View {
     }
 
     /// 刷新目录：重新向书源取目录，换上新目录后当前章按地址找回，书架同步更新。
-    private func refreshTableOfContents() {
+    private func refreshTableOfContents(retryFailedChapter: Bool = false) {
         guard let source = model.source, !isRefreshingToc else { return }
         isRefreshingToc = true
-        showReaderNotice("正在刷新目录…")
+        showReaderNotice(retryFailedChapter ? "多章正文加载失败，正在重新获取目录…" : "正在刷新目录…")
         let stored = model.book
         let all = sourceLibrary.sources
         Task {
@@ -2077,6 +2239,11 @@ struct ReaderView: View {
                 await library.addOrUpdate(updated)
             }
             showReaderNotice("目录已刷新，共 \(detail.chapters.filter { !$0.isVolume }.count) 章")
+            // 自动重取目录后：本章还是失败的就按新目录重新获取。
+            if retryFailedChapter, model.currentChapterError != nil || model.content.isEmpty {
+                await model.load(rules: model.usesReplaceRules ? replaceRules.rules : [], forceRefresh: true,
+                                 prefetchNextChapter: pageAnimation != 3)
+            }
         }
     }
 
@@ -2121,10 +2288,16 @@ struct ReaderView: View {
             afterBookActions { showsBookmarks = true }
         }))
         if networkOnly {
-            items.append(ReaderBookActionItem("safari", "浏览器打开", enabled: chapterWebURL != nil, action: {
-                showsBookActions = false
-                if let url = chapterWebURL { openURL(url) }
+            // 应用内打开本章网页，带上书源请求头和 Cookie（需要登录的站点也是登录状态）。
+            items.append(ReaderBookActionItem("safari", "浏览器打开", enabled: chapterWebURL != nil && currentSource != nil, action: {
+                guard let url = chapterWebURL, let source = currentSource else { return }
+                afterBookActions { sourceSheet = .web(url, source) }
             }))
+            if let source = sourceLoginTarget {
+                items.append(ReaderBookActionItem("person.badge.key", "登录", action: {
+                    afterBookActions { sourceSheet = .login(source) }
+                }))
+            }
         }
         items.append(ReaderBookActionItem(bookmarkSaved ? "bookmark.fill" : "bookmark.circle", bookmarkSaved ? "取消书签" : "添加书签",
                    enabled: !isSavingBookmark, action: {
@@ -2179,6 +2352,22 @@ struct ReaderView: View {
         if model.sourceDefines("getAuthorSay") {
             items.append(ReaderBookActionItem("pencil.and.outline", "作家说", action: {
                 afterBookActions { openSourceScript(chapterCommentScript("getAuthorSay")) }
+            }))
+        }
+        if networkOnly {
+            items.append(ReaderBookActionItem("curlybraces", "源变量", enabled: currentSource != nil, action: {
+                guard let source = currentSource else { return }
+                afterBookActions { sourceSheet = .sourceVariable(source) }
+            }))
+            items.append(ReaderBookActionItem("square.text.square", "书籍变量", action: {
+                afterBookActions { sourceSheet = .bookVariable }
+            }))
+            items.append(ReaderBookActionItem("link", "复制网址", enabled: model.currentChapter != nil && model.canEditContent, action: {
+                showsBookActions = false
+                copyChapterURL()
+            }))
+            items.append(ReaderBookActionItem("stethoscope", "调试正文", enabled: model.currentChapter != nil && currentSource != nil, action: {
+                afterBookActions { openContentDebug() }
             }))
         }
         return items
@@ -3208,6 +3397,7 @@ struct ReaderView: View {
             currentIndex: model.currentIndex,
             progress: chapterProgress,
             descending: $tocDescending,
+            cacheBookURL: model.canEditContent ? book.bookUrl : nil,
             onClose: { showsTableOfContents = false },
             onSelect: { index in
                 guard model.chapters.indices.contains(index) else { return }
@@ -4771,6 +4961,27 @@ extension View {
     }
 }
 
+
+/// 阅读页里和书源有关的面板。
+enum ReaderSourceSheet: Identifiable {
+    case login(BookSource)
+    case sourceVariable(BookSource)
+    case bookVariable
+    case detail
+    case debug(SourceDebugContentTarget, BookSource)
+    case web(URL, BookSource)
+
+    var id: String {
+        switch self {
+        case .login(let source): "login:\(source.id)"
+        case .sourceVariable(let source): "sourceVariable:\(source.id)"
+        case .bookVariable: "bookVariable"
+        case .detail: "detail"
+        case .debug(let target, _): "debug:\(target.chapter.url)"
+        case .web(let url, _): "web:\(url.absoluteString)"
+        }
+    }
+}
 
 /// 书籍操作卡片里的一个操作。
 struct ReaderBookActionItem: Identifiable {

@@ -18,6 +18,9 @@ struct SourceManagementView: View {
     @State private var searchText = ""
     @State private var isSelecting = false
     @State private var selectedSourceIDs = Set<String>()
+    @State private var confirmsBatchDelete = false
+    @State private var variableSource: BookSource?
+    @State private var exportURL: URL?
     @AppStorage("bookSourceSort") private var sortMode = "manual"
     @AppStorage("bookSourceSortDescending") private var sortDescending = false
 
@@ -135,6 +138,8 @@ struct SourceManagementView: View {
                                     Button(source.enabledExplore ? "停用发现" : "启用发现", systemImage: "safari") {
                                         Task { await library.setExploreEnabled(!source.enabledExplore, for: source.id) }
                                     }
+                                    Button("设置源变量", systemImage: "curlybraces") { variableSource = source }
+                                    Button("复制 JSON", systemImage: "doc.on.doc") { library.copyToPasteboard([source]) }
                                     Button("删除", systemImage: "trash", role: .destructive) {
                                         Task { await library.remove(sourceIDs: [source.id]) }
                                     }
@@ -185,6 +190,26 @@ struct SourceManagementView: View {
                         groupManagerFocusesNew = false
                         showsGroupManager = true
                     }
+                    Divider()
+                    Button("全部启用", systemImage: "checkmark.circle") {
+                        Task { await library.setAllEnabled(true) }
+                    }
+                    Button("全部停用", systemImage: "pause.circle") {
+                        Task { await library.setAllEnabled(false) }
+                    }
+                    Divider()
+                    Button("导出全部书源", systemImage: "square.and.arrow.up") {
+                        exportURL = library.exportFile(library.sources, name: "bookSource")
+                    }
+                    Button("复制全部书源", systemImage: "doc.on.doc") { library.copyToPasteboard(library.sources) }
+                    if let group = selectedGroup, !group.isEmpty {
+                        Button("导出分组「\(group)」", systemImage: "square.and.arrow.up") {
+                            exportURL = library.exportFile(library.sourcesInGroup(group), name: "bookSource-\(group)")
+                        }
+                        Button("复制分组「\(group)」", systemImage: "doc.on.doc") {
+                            library.copyToPasteboard(library.sourcesInGroup(group))
+                        }
+                    }
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -226,24 +251,46 @@ struct SourceManagementView: View {
         }
         .safeAreaInset(edge: .bottom) {
             if isSelecting {
-                HStack(spacing: 18) {
-                    Button(selectedSourceIDs.count == filteredSources.count ? "取消全选" : "全选") {
-                        if selectedSourceIDs.count == filteredSources.count { selectedSourceIDs.removeAll() }
+                HStack(spacing: 16) {
+                    Button(allVisibleSelected ? "取消全选" : "全选") {
+                        if allVisibleSelected { selectedSourceIDs.removeAll() }
                         else { selectedSourceIDs = Set(filteredSources.map(\.id)) }
                     }
-                    Spacer()
-                    Button("移到分组", systemImage: "folder") {
-                        batchSourceIDs = selectedSourceIDs
-                        showsBatchGroups = true
+                    Button("反选") {
+                        selectedSourceIDs = SourceLibraryModel.invertedSelection(
+                            selectedSourceIDs, visibleIDs: filteredSources.map(\.id))
                     }
-                        .disabled(selectedSourceIDs.isEmpty)
-                    Button("启用", systemImage: "checkmark.circle") {
-                        Task { await library.setEnabled(true, for: selectedSourceIDs) }
+                    .disabled(filteredSources.isEmpty)
+                    Text("\(selectedSourceIDs.count)/\(filteredSources.count)")
+                        .font(AppFontStyle.caption.themed)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Group {
+                        Button("移到分组", systemImage: "folder") {
+                            batchSourceIDs = selectedSourceIDs
+                            showsBatchGroups = true
+                        }
+                        Button("启用", systemImage: "checkmark.circle") {
+                            Task { await library.setEnabled(true, for: selectedSourceIDs) }
+                        }
+                        Button("停用", systemImage: "pause.circle") {
+                            Task { await library.setEnabled(false, for: selectedSourceIDs) }
+                        }
+                        Menu {
+                            Button("导出选中", systemImage: "square.and.arrow.up") {
+                                exportURL = library.exportFile(library.sourcesWithIDs(selectedSourceIDs), name: "bookSource-selected")
+                            }
+                            Button("复制选中", systemImage: "doc.on.doc") {
+                                library.copyToPasteboard(library.sourcesWithIDs(selectedSourceIDs))
+                            }
+                            Divider()
+                            Button("删除选中", systemImage: "trash", role: .destructive) { confirmsBatchDelete = true }
+                        } label: {
+                            Label("更多", systemImage: "ellipsis.circle")
+                        }
                     }
-                    .disabled(selectedSourceIDs.isEmpty)
-                    Button("停用", systemImage: "pause.circle") {
-                        Task { await library.setEnabled(false, for: selectedSourceIDs) }
-                    }
+                    .labelStyle(.iconOnly)
                     .disabled(selectedSourceIDs.isEmpty)
                 }
                 .font(AppFontStyle.subheadline.weight(.semibold).themed)
@@ -252,6 +299,20 @@ struct SourceManagementView: View {
             }
         }
         .sheet(isPresented: $showsNewSource) { SourceEditorView().environmentObject(library) }
+        .sheet(item: $variableSource) { source in
+            SourceVariableEditorSheet(sourceURL: source.bookSourceUrl, comment: source.variableComment)
+        }
+        .systemShare(url: $exportURL)
+        .confirmationDialog("删除选中的 \(selectedSourceIDs.count) 个书源？", isPresented: $confirmsBatchDelete, titleVisibility: .visible) {
+            Button("删除", role: .destructive) {
+                let ids = selectedSourceIDs
+                selectedSourceIDs.removeAll()
+                Task { await library.remove(sourceIDs: ids) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("删除后不能恢复，可以先导出备份。")
+        }
         .sheet(isPresented: $showsQRImporter) {
             QRCodeImportView { value in Task { await library.previewInput(value) } }
         }
@@ -347,6 +408,11 @@ struct SourceManagementView: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    /// 当前列表里的书源都已选中（列表为空时不算）。
+    private var allVisibleSelected: Bool {
+        !filteredSources.isEmpty && filteredSources.allSatisfy { selectedSourceIDs.contains($0.id) }
     }
 
     private func presentFileImporter() {
@@ -499,6 +565,7 @@ private struct SourceGroupManagerView: View {
     @State private var renaming: String?
     @State private var renamedValue = ""
     @State private var pendingDelete: String?
+    @State private var exportURL: URL?
     @FocusState private var newGroupFocused: Bool
     var focusesNewGroup = false
 
@@ -554,6 +621,14 @@ private struct SourceGroupManagerView: View {
                                     renaming = group
                                     renamedValue = group
                                 } label: { Label("重命名", systemImage: "pencil") }
+                                Button {
+                                    exportURL = library.exportFile(library.sourcesInGroup(group), name: "bookSource-\(group)")
+                                } label: { Label("导出分组", systemImage: "square.and.arrow.up") }
+                                .disabled(library.sourceCount(inGroup: group) == 0)
+                                Button {
+                                    library.copyToPasteboard(library.sourcesInGroup(group))
+                                } label: { Label("复制分组", systemImage: "doc.on.doc") }
+                                .disabled(library.sourceCount(inGroup: group) == 0)
                                 Button(role: .destructive) {
                                     pendingDelete = group
                                 } label: { Label("删除分组", systemImage: "trash") }
@@ -574,6 +649,7 @@ private struct SourceGroupManagerView: View {
             .navigationTitle("书源分组")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+            .systemShare(url: $exportURL)
             .task {
                 guard focusesNewGroup else { return }
                 try? await Task.sleep(nanoseconds: 500_000_000)

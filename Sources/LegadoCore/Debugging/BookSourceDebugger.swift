@@ -157,6 +157,45 @@ public struct BookSourceDebugger: Sendable {
         return report
     }
 
+    /// 只调试一章正文（阅读页「调试正文」）：用阅读中的书和章节地址直接走正文规则。
+    public func runContent(
+        source: BookSource,
+        book: Book,
+        chapter: BookChapter,
+        nextChapterURL: String? = nil
+    ) async -> BookSourceDebugReport {
+        var report = BookSourceDebugReport(sourceID: source.id, keyword: "")
+        report.sampleBookName = book.name
+        report.sampleChapterTitle = chapter.title
+        guard source.ruleContent?.content?.isEmpty == false else {
+            report.steps.append(.init(
+                stage: .content,
+                status: .failed,
+                summary: "缺少正文配置",
+                diagnostics: [.init(severity: .error, code: "debug.configuration", message: "缺少正文配置", rule: source.bookSourceName)]
+            ))
+            return report
+        }
+        let started = ProcessInfo.processInfo.systemUptime
+        let content = await bookService.loadContent(
+            book: book,
+            chapter: chapter,
+            source: source,
+            nextChapterURL: nextChapterURL,
+            maxPages: 5
+        )
+        let cleaned = content.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        report.contentPreview = cleaned.isEmpty ? nil : String(cleaned.prefix(600))
+        report.steps.append(step(
+            stage: .content,
+            hasOutput: !cleaned.isEmpty,
+            summary: cleaned.isEmpty ? "没有解析到正文" : "正文 \(cleaned.count) 字，访问 \(content.pagesVisited) 页",
+            diagnostics: content.diagnostics,
+            started: started
+        ))
+        return report
+    }
+
     private func missingConfiguration(_ source: BookSource) -> [String] {
         var missing: [String] = []
         if source.searchUrl?.isEmpty != false || source.ruleSearch == nil { missing.append("搜索") }

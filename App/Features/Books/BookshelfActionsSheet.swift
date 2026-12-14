@@ -481,14 +481,7 @@ struct BookshelfBookActionsSheet: View {
             .readingPresentationDetents([.medium, .large])
         case .sourceVariable:
             if let source {
-                BookVariableEditorSheet(
-                    title: "源变量",
-                    caption: "源变量 (sourceVariable)",
-                    hint: "可在 JS 中通过 source.getVariable() 获取",
-                    clearTitle: "清除源变量",
-                    initial: BookSourceRuntimeStore.shared.get(sourceID: source.bookSourceUrl, key: "sourceVariable")
-                ) { value in
-                    BookSourceRuntimeStore.shared.put(sourceID: source.bookSourceUrl, key: "sourceVariable", value: value)
+                SourceVariableEditorSheet(sourceURL: source.bookSourceUrl, comment: source.variableComment) { value in
                     showNotice(value.isEmpty ? "已清除源变量" : "源变量已保存")
                 }
             }
@@ -739,15 +732,20 @@ struct BookVariableEditorSheet: View {
     let caption: String
     let hint: String
     let clearTitle: String
+    /// 书源的变量说明（variableComment）：告诉用户这里该填什么。
+    let comment: String?
     let onSave: (String) -> Void
     @State private var text: String
     @FocusState private var focused: Bool
 
-    init(title: String, caption: String, hint: String, clearTitle: String, initial: String, onSave: @escaping (String) -> Void) {
+    init(title: String, caption: String, hint: String, clearTitle: String, comment: String? = nil,
+         initial: String, onSave: @escaping (String) -> Void) {
         self.title = title
         self.caption = caption
         self.hint = hint
         self.clearTitle = clearTitle
+        let trimmed = comment?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.comment = trimmed.isEmpty ? nil : trimmed
         self.onSave = onSave
         _text = State(initialValue: initial)
     }
@@ -759,6 +757,15 @@ struct BookVariableEditorSheet: View {
                     Text(caption)
                         .font(AppFontStyle.subheadline.weight(.semibold).themed)
                         .foregroundStyle(ReadingTheme.ink)
+                    if let comment {
+                        Text(comment)
+                            .font(AppFontStyle.footnote.themed)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                            .background(ThemeSurface(shape: RoundedRectangle(cornerRadius: 14, style: .continuous)))
+                    }
                     ZStack(alignment: .topLeading) {
                         if text.isEmpty {
                             Text(hint)
@@ -805,6 +812,27 @@ struct BookVariableEditorSheet: View {
                     }
                 }
             }
+        }
+    }
+}
+
+/// 书源的源变量（source.getVariable()）编辑面板：书源管理长按、编辑页、书架长按、阅读页共用。
+struct SourceVariableEditorSheet: View {
+    let sourceURL: String
+    let comment: String?
+    var onSaved: ((String) -> Void)? = nil
+
+    var body: some View {
+        BookVariableEditorSheet(
+            title: "源变量",
+            caption: "源变量 (sourceVariable)",
+            hint: "可在 JS 中通过 source.getVariable() 获取",
+            clearTitle: "清除源变量",
+            comment: comment,
+            initial: BookSourceRuntimeStore.shared.get(sourceID: sourceURL, key: "sourceVariable")
+        ) { value in
+            BookSourceRuntimeStore.shared.put(sourceID: sourceURL, key: "sourceVariable", value: value)
+            onSaved?(value)
         }
     }
 }

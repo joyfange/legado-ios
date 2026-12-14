@@ -3,6 +3,21 @@ import Testing
 @testable import LegadoCore
 
 struct ChapterContentCacheTests {
+    @Test func cachedChapterURLsMarksOnlyThisBooksSavedChapters() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = ChapterContentCache(directory: directory)
+        #expect(try await cache.cachedChapterURLs(bookURL: "book", chapterURLs: ["c1"]).isEmpty)
+        try await cache.save(.init(bookURL: "book", chapterURL: "c1", content: "一"))
+        try await cache.save(.init(bookURL: "book", chapterURL: "c3", content: "三"))
+        try await cache.save(.init(bookURL: "other", chapterURL: "c2", content: "别的书"))
+        let cached = try await cache.cachedChapterURLs(bookURL: "book", chapterURLs: ["c1", "c2", "c3", "c4"])
+        #expect(cached == ["c1", "c3"])
+        #expect(try await cache.cachedChapterURLs(bookURL: "book", chapterURLs: []).isEmpty)
+        try await cache.remove(bookURL: "book", chapterURL: "c1")
+        #expect(try await cache.cachedChapterURLs(bookURL: "book", chapterURLs: ["c1", "c3"]) == ["c3"])
+    }
+
     @Test func failedPageDoesNotTurnPartialContentIntoSuccessfulCache() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

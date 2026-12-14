@@ -28,17 +28,45 @@ final class SourceDebugViewModel: ObservableObject {
             isRunning = false
         }
     }
+
+    /// 只调试一章正文（阅读页「调试正文」）。
+    func runContent(source: BookSource, target: SourceDebugContentTarget) {
+        task?.cancel()
+        isRunning = true
+        report = nil
+        task = Task { [debugger] in
+            let value = await debugger.runContent(
+                source: source, book: target.book, chapter: target.chapter, nextChapterURL: target.nextChapterURL)
+            guard !Task.isCancelled else { return }
+            report = value
+            isRunning = false
+        }
+    }
+}
+
+/// 阅读页「调试正文」要调试的书和章节。
+struct SourceDebugContentTarget: Sendable {
+    let book: Book
+    let chapter: BookChapter
+    var nextChapterURL: String?
 }
 
 struct SourceDebugView: View {
     let source: BookSource
+    /// 有值时只调试这一章正文，不走搜索 → 详情 → 目录。
+    let contentTarget: SourceDebugContentTarget?
     @StateObject private var model = SourceDebugViewModel()
+
+    init(source: BookSource, contentTarget: SourceDebugContentTarget? = nil) {
+        self.source = source
+        self.contentTarget = contentTarget
+    }
 
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
                 introCard
-                runCard
+                if let contentTarget { contentRunCard(contentTarget) } else { runCard }
                 if model.isRunning { runningCard }
                 if let report = model.report { reportView(report) }
             }
@@ -46,8 +74,32 @@ struct SourceDebugView: View {
             .padding(.bottom, 30)
         }
         .readingCanvas()
-        .navigationTitle("书源调试")
+        .navigationTitle(contentTarget == nil ? "书源调试" : "调试正文")
         .navigationBarTitleDisplayMode(.inline)
+        .task {
+            guard let contentTarget, model.report == nil, !model.isRunning else { return }
+            model.runContent(source: source, target: contentTarget)
+        }
+    }
+
+    private func contentRunCard(_ target: SourceDebugContentTarget) -> some View {
+        ReadingCard {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("本章").font(AppFontStyle.caption.bold().themed).foregroundStyle(.secondary)
+                Text(target.chapter.title).font(AppFontStyle.subheadline.weight(.semibold).themed)
+                Text(target.chapter.url)
+                    .font(AppFontStyle.system(.caption, design: .monospaced).themed)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+                    .textSelection(.enabled)
+                Button { model.runContent(source: source, target: target) } label: {
+                    Label(model.isRunning ? "正在调试…" : "重新调试本章正文", systemImage: "play.fill")
+                        .font(AppFontStyle.headline.themed).frame(maxWidth: .infinity)
+                }
+                .readingProminentButtonStyle()
+                .disabled(model.isRunning)
+            }
+        }
     }
 
     private var introCard: some View {
@@ -59,7 +111,7 @@ struct SourceDebugView: View {
                     .background(ReadingTheme.coral.opacity(0.11), in: RoundedRectangle(cornerRadius: 14))
                 VStack(alignment: .leading, spacing: 3) {
                     Text(source.bookSourceName).font(AppFontStyle.headline.themed)
-                    Text("依次验证搜索 → 详情 → 目录 → 第一章正文")
+                    Text(contentTarget == nil ? "依次验证搜索 → 详情 → 目录 → 第一章正文" : "用当前章节地址验证正文规则")
                         .font(AppFontStyle.caption.themed).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
