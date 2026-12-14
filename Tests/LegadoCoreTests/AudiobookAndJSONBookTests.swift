@@ -206,7 +206,7 @@ struct AudiobookAndJSONBookTests {
 
     @Test func configurationJSONIsNotABook() {
         let samples = [
-            #"[{"bookSourceUrl": "https://a.test", "bookSourceName": "书源", "ruleContent": {"content": "#content"}}]"#,
+            ##"[{"bookSourceUrl": "https://a.test", "bookSourceName": "书源", "ruleContent": {"content": "#content"}}]"##,
             #"{"bookSourceUrl": "https://a.test", "bookSourceName": "书源"}"#,
             #"[{"sourceUrl": "https://rss.test", "sourceName": "订阅", "ruleArticles": "a"}]"#,
             #"[{"name": "净化", "pattern": "广告", "replacement": "", "isRegex": false}]"#,
