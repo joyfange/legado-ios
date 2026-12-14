@@ -437,6 +437,8 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     }
 
     func speak(_ text: String, continuesAcrossChapters: Bool = false, segmentIndexOffset: Int = 0) {
+        // 收起播放页后还在放的本地有声书：先暂停（两个声音不能同时放）。
+        LocalAudiobookPlayer.shared.pauseForOtherAudio()
         resetPlayback()
         errorMessage = nil
         let holdsPaused = pendingPause && isWaitingForChapter

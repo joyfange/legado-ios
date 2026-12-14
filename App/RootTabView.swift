@@ -53,6 +53,10 @@ struct RootTabView: View {
         .overlay { BookshelfFolderOverlay() }
         // 关掉阅读页后还在朗读：底栏上方的全局播放条（暂停、下一段、停止，轻点回到书里）。
         .overlay { ReadAloudMiniPlayer() }
+        // 收起播放页后还在放的本地有声书：迷你播放条（播放 / 暂停、快进、停止，轻点回到播放页）。
+        .overlay { LocalAudiobookMiniPlayer() }
+        // 「自动接续阅读」：上次离开 App 时正在读的书，启动后直接打开。
+        .background(ReaderAutoResumeHost())
         .background(CoverRegistrySync())
         .preferredColorScheme(themeMode == "2" ? .dark : (themeMode == "1" || themeMode == "3" ? .light : nil))
         .transaction { transaction in
@@ -3196,11 +3200,13 @@ private struct AllBookmarksView: View {
     private var sections: [BookmarkSection] {
         var output: [BookmarkSection] = []
         for bookmark in activity.bookmarks {
-            let id = bookmark.bookName + "\u{0}" + bookmark.bookAuthor
-            if output.last?.id == id {
-                output[output.count - 1].bookmarks.append(bookmark)
+            // 同名同作者的不同格式（PDF 和有声书等）分开列。
+            let id = bookmark.bookName + "\u{0}" + bookmark.bookAuthor + "\u{0}" + (bookmark.bookFormat ?? "")
+            if let index = output.firstIndex(where: { $0.id == id }) {
+                output[index].bookmarks.append(bookmark)
             } else {
-                output.append(.init(id: id, bookName: bookmark.bookName, author: bookmark.bookAuthor, bookmarks: [bookmark]))
+                output.append(.init(id: id, bookName: bookmark.bookName, author: bookmark.bookAuthor,
+                                    format: bookmark.bookFormat, bookmarks: [bookmark]))
             }
         }
         return output
@@ -3217,7 +3223,7 @@ private struct AllBookmarksView: View {
                 .readingRowBackground()
             } else {
                 ForEach(sections) { section in
-                    Section("\(section.bookName)(\(section.author))") {
+                    Section(section.title) {
                         ForEach(section.bookmarks) { bookmark in
                             bookmarkLink(bookmark)
                                 .contextMenu {
@@ -3257,7 +3263,8 @@ private struct AllBookmarksView: View {
     }
 
     private func matchingBook(_ bookmark: Bookmark) -> Book? {
-        library.books.first { $0.name == bookmark.bookName && $0.author == bookmark.bookAuthor }
+        library.books.first { bookmark.belongs(to: $0) && (bookmark.bookFormat == nil || $0.localFormat != nil) }
+            ?? library.books.first { bookmark.belongs(to: $0) }
     }
 
     @ViewBuilder private func bookmarkLink(_ bookmark: Bookmark) -> some View {
@@ -3320,7 +3327,20 @@ private struct BookmarkSection: Identifiable {
     let id: String
     let bookName: String
     let author: String
+    let format: String?
     var bookmarks: [Bookmark]
+
+    var title: String {
+        let base = "\(bookName)(\(author))"
+        switch format {
+        case "pdf": return base + " · PDF"
+        case "comic": return base + " · 漫画"
+        case "audio": return base + " · 有声书"
+        case "txt": return base + " · TXT"
+        case "epub": return base + " · EPUB"
+        default: return base
+        }
+    }
 }
 
 private struct BookmarkExportDocument: FileDocument {
@@ -3386,7 +3406,9 @@ private struct BookmarkReaderDestination: View {
         Group {
             if let preparedBook, !chapters.isEmpty {
                 if LocalAudiobook.isAudiobook(preparedBook) {
-                    LocalAudiobookPlayerView(book: preparedBook, initialChapter: preparedBook.durChapterIndex)
+                    // 书签记的是章节和章内毫秒数：跳到准确位置（以前只从章首开始）。
+                    LocalAudiobookPlayerView(book: preparedBook, initialChapter: preparedBook.durChapterIndex,
+                                             initialPositionMs: max(bookmark.chapterPosition, 0))
                 } else if LocalFixedPageBook.isFixedPage(preparedBook) {
                     FixedPageReaderView(book: preparedBook, initialPage: preparedBook.durChapterIndex)
                 } else if book.origin == "local" {
@@ -3457,7 +3479,12 @@ private struct BookmarkReaderDestination: View {
     }
 
     private func targetIndex(in chapters: [BookChapter]) -> Int? {
-        bookmark.resolvedChapterIndex(in: chapters) ?? chapters.firstIndex(where: { !$0.isVolume })
+        // 有声书按章、漫画 / PDF 按页记书签：章节序号就是位置（章名可能重复，比如都叫「音轨」），先按序号找。
+        if LocalAudiobook.isAudiobook(book) || LocalFixedPageBook.isFixedPage(book),
+           let index = chapters.firstIndex(where: { $0.index == bookmark.chapterIndex }) {
+            return index
+        }
+        return bookmark.resolvedChapterIndex(in: chapters) ?? chapters.firstIndex(where: { !$0.isVolume })
     }
 
     private static func chapterCoordinator() -> BookUpdateCoordinator {
@@ -4519,6 +4546,88 @@ final class BookshelfFolderStore: ObservableObject {
         if let data = try? JSONEncoder().encode(folders) {
             UserDefaults.standard.set(data, forKey: Self.storageKey)
         }
+    }
+}
+
+/// 自动接续阅读（Yuedu「自动接续阅读」）：离开 App 时正在读的书，下次打开 App 直接回到那本书。所有格式共用。
+/// 阅读页（文字、漫画 / PDF、有声书播放页）出现时记下书，用户自己关掉阅读页时（App 在前台）清掉；
+/// App 退到后台或被系统结束时不清，下次启动就打开它。
+enum ReaderAutoResume {
+    static let enabledKey = "readerAutoResume"
+    static let bookKey = "readerAutoResume.bookURL"
+
+    static var isEnabled: Bool { UserDefaults.standard.bool(forKey: enabledKey) }
+
+    @MainActor static func readerOpened(_ book: Book) {
+        guard !book.bookUrl.isEmpty else { return }
+        UserDefaults.standard.set(book.bookUrl, forKey: bookKey)
+    }
+
+    @MainActor static func readerClosed(_ book: Book) {
+        guard UIApplication.shared.applicationState == .active,
+              UserDefaults.standard.string(forKey: bookKey) == book.bookUrl else { return }
+        UserDefaults.standard.removeObject(forKey: bookKey)
+    }
+
+    /// 启动时要打开的书（开关打开、记着一本书时）。
+    static var pendingBookURL: String? {
+        guard isEnabled, let value = UserDefaults.standard.string(forKey: bookKey), !value.isEmpty else { return nil }
+        return value
+    }
+}
+
+private struct ReaderAutoResumeRequest: Identifiable {
+    let id = UUID()
+    let book: Book
+    let source: BookSource?
+}
+
+/// 启动后按「自动接续阅读」打开上次的书（每次启动只试一次；书已不在书架、书源不可用时不打开）。
+private struct ReaderAutoResumeHost: View {
+    @EnvironmentObject private var library: BookLibraryModel
+    @EnvironmentObject private var sourceLibrary: SourceLibraryModel
+    @EnvironmentObject private var replaceRules: ReplaceRuleLibraryModel
+    @EnvironmentObject private var activity: ReadingActivityModel
+    @State private var request: ReaderAutoResumeRequest?
+    @MainActor private static var attempted = false
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .task { await resumeIfNeeded() }
+            .fullScreenCover(item: $request) { request in
+                ReadingNavigationStack {
+                    BookshelfReadView(book: library.books.first(where: { $0.bookUrl == request.book.bookUrl }) ?? request.book,
+                                      source: request.source)
+                }
+                .environmentObject(library)
+                .environmentObject(sourceLibrary)
+                .environmentObject(replaceRules)
+                .environmentObject(activity)
+            }
+    }
+
+    private func resumeIfNeeded() async {
+        guard !Self.attempted else { return }
+        Self.attempted = true
+        // 界面测试、演示启动不自动打开书。
+        guard !ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("-ui") }),
+              let bookURL = ReaderAutoResume.pendingBookURL else { return }
+        await library.ensureLoaded()
+        guard let book = library.books.first(where: { $0.bookUrl == bookURL }) else {
+            UserDefaults.standard.removeObject(forKey: ReaderAutoResume.bookKey)
+            return
+        }
+        var source: BookSource?
+        if book.origin != "local" {
+            if sourceLibrary.sources.isEmpty { await sourceLibrary.load() }
+            source = sourceLibrary.sources.first { $0.bookSourceUrl == book.origin }
+            guard source != nil else { return }
+        }
+        // 等启动时的其它弹窗（导入确认等）先出来。
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        guard sourceLibrary.pendingImport == nil else { return }
+        request = ReaderAutoResumeRequest(book: book, source: source)
     }
 }
 

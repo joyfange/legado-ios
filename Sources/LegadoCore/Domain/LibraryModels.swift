@@ -299,6 +299,8 @@ public struct BookChapter: Codable, Hashable, Identifiable, Sendable {
 
 public struct Bookmark: Codable, Hashable, Identifiable, Sendable {
     public var epubLocation: String?
+    /// 本地书的格式（`Book.localFormat`）：区分同名同作者的不同格式。书源书、旧书签为 nil。
+    public var bookFormat: String?
     public var time: Int64
     public var bookName: String
     public var bookAuthor: String
@@ -323,7 +325,7 @@ public struct Bookmark: Codable, Hashable, Identifiable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case time, bookName, bookAuthor, chapterIndex, chapterPos, chapterPosition
-        case chapterName, bookText, content, epubLocation
+        case chapterName, bookText, content, epubLocation, bookFormat
     }
 
     public func resolvedChapterIndex(in chapters: [BookChapter]) -> Int? {
@@ -337,6 +339,7 @@ public struct Bookmark: Codable, Hashable, Identifiable, Sendable {
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         epubLocation = try values.decodeIfPresent(String.self, forKey: .epubLocation)
+        bookFormat = try values.decodeIfPresent(String.self, forKey: .bookFormat)
         time = try values.decodeIfPresent(Int64.self, forKey: .time) ?? Int64(Date().timeIntervalSince1970 * 1_000)
         bookName = try values.decodeIfPresent(String.self, forKey: .bookName) ?? ""
         bookAuthor = try values.decodeIfPresent(String.self, forKey: .bookAuthor) ?? ""
@@ -352,6 +355,7 @@ public struct Bookmark: Codable, Hashable, Identifiable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var values = encoder.container(keyedBy: CodingKeys.self)
         try values.encodeIfPresent(epubLocation, forKey: .epubLocation)
+        try values.encodeIfPresent(bookFormat, forKey: .bookFormat)
         try values.encode(time, forKey: .time)
         try values.encode(bookName, forKey: .bookName)
         try values.encode(bookAuthor, forKey: .bookAuthor)

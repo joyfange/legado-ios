@@ -485,9 +485,9 @@ struct LegadoDatabaseTests {
         #expect(try RSSStartPageResolver().resolve(source) == nil)
     }
 
-    /// 书名 + 作者只在同类书（书源书 / 本地书）之间唯一：同名同作者的本地书和书源书可以同时在书架上，
-    /// 旧库（第 7 版，整张表 name + author 唯一）打开时迁移过来。
-    @Test func sameNameAndAuthorMayExistOnceOnlineAndOnceLocalAfterMigration() async throws {
+    /// 书名 + 作者只在书源书之间唯一：同名同作者的本地书和书源书可以同时在书架上，
+    /// 本地书之间（同名同作者的 PDF 和有声书等不同文件）也可以并存。旧库（第 7 版整张表唯一、第 8 版按类唯一）打开时迁移过来。
+    @Test func sameNameAndAuthorMayRepeatAmongLocalBooksAfterMigration() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -497,6 +497,7 @@ struct LegadoDatabaseTests {
         var handle: OpaquePointer?
         #expect(sqlite3_open(url.path, &handle) == SQLITE_OK)
         let downgrade = """
+            DROP INDEX IF EXISTS books_name_author_online;
             DROP INDEX IF EXISTS books_name_author_kind;
             CREATE UNIQUE INDEX books_name_author ON books(name, author);
             INSERT INTO books(book_url, name, author, position, payload) VALUES('https://source.test/1', '阴间商人', '道门老九', 0, X'7B7D');
@@ -512,9 +513,14 @@ struct LegadoDatabaseTests {
         try await books.save([online, local])
         #expect(try await books.load().map(\.bookUrl) == [online.bookUrl, local.bookUrl])
 
-        // 同类之间仍然唯一：两条同名同作者的本地记录写不进去。
-        let duplicate = Book(bookUrl: "file:///tmp/LocalBooks/copy.epub", name: "阴间商人", author: "道门老九")
-        await #expect(throws: (any Error).self) { try await books.save([online, local, duplicate]) }
-        #expect(try await books.load().count == 2)
+        // 本地书之间：同名同作者的另一个文件（比如同一本书的有声书）可以并存。
+        let audio = Book(bookUrl: "file:///tmp/LocalBooks/copy.m4b", name: "阴间商人", author: "道门老九")
+        try await books.save([online, local, audio])
+        #expect(try await books.load().count == 3)
+
+        // 书源书之间仍然唯一：两条同名同作者的书源记录写不进去。
+        let duplicate = Book(bookUrl: "https://other.test/1", name: "阴间商人", author: "道门老九", origin: "https://other.test")
+        await #expect(throws: (any Error).self) { try await books.save([online, local, audio, duplicate]) }
+        #expect(try await books.load().count == 3)
     }
 }

@@ -255,6 +255,8 @@ private struct ReaderThemeSettingsTab: View {
     @AppStorage("pageAnim") private var storedPageAnimation = 0
     @AppStorage("readerFullScreenTurn") private var fullScreenTurn = false
     @AppStorage("readerSwipeUpExit") private var swipeUpExit = false
+    @AppStorage("readerPullDownBookmark") private var pullDownBookmark = false
+    @AppStorage("readerAutoResume") private var autoResume = false
     @AppStorage("readerTheme") private var theme = "wechat"
     @AppStorage("readerPreviousDayTheme") private var previousDayTheme = "wechat"
     @AppStorage("readerDarkTheme") private var darkTheme = "night"
@@ -384,6 +386,12 @@ private struct ReaderThemeSettingsTab: View {
             AppearanceGroup("手势", prominent: true) {
                 AppearanceToggleRow(title: "上滑退出阅读", isOn: $swipeUpExit)
                 ReaderSettingsFootnote(text: "按页翻的模式下，在正文上快速向上滑动返回；上下滚动模式里上滑仍是滚动。")
+                AppearanceToggleRow(title: "下拉加入书签", isOn: $pullDownBookmark)
+                ReaderSettingsFootnote(text: "普通排版（TXT 和书源书）按页翻时，在正文上快速向下滑动给这一页加书签。")
+            }
+            AppearanceGroup("启动", prominent: true) {
+                AppearanceToggleRow(title: "自动接续阅读", isOn: $autoResume)
+                ReaderSettingsFootnote(text: "离开 App 时如果正在阅读，下次打开会直接回到那本书（文字、漫画、PDF、有声书通用）。")
             }
             themeSection
             backgroundSection
@@ -2117,6 +2125,8 @@ struct ReaderQuickStylePanel: View {
     @AppStorage("paddingBottom") private var paddingBottom = 6.0
     @AppStorage(ReaderThemeLibrary.deletedKey) private var deletedPresets = ""
     @AppStorage(ReaderThemeLibrary.hiddenKey) private var quickHiddenThemes = ""
+    /// 阅读亮度（0 表示跟随系统）：和「显示 › 屏幕设置 › 亮度」是同一个设置，阅读页监听它调屏幕亮度。
+    @AppStorage("readerBrightness") private var readerBrightness = 0.0
     @State private var showsSpacing = false
 
     private static let pageModes: [(Int, String)] = [(2, "仿真"), (1, "滑动"), (0, "平移"), (4, "无动画"), (3, "上下滚动")]
@@ -2145,6 +2155,7 @@ struct ReaderQuickStylePanel: View {
         _ = (deletedPresets, quickHiddenThemes)
         return VStack(spacing: 12) {
             fontRow
+            brightnessRow
             swatchRow(ReaderThemeLibrary.visibleThemes(dark: false, selected: [theme, previousDayTheme]), dark: false, icon: "sun.max")
             swatchRow(ReaderThemeLibrary.visibleThemes(dark: true, selected: [theme, darkTheme]), dark: true, icon: "moon")
             HStack(spacing: 8) {
@@ -2201,6 +2212,30 @@ struct ReaderQuickStylePanel: View {
                 .background(Capsule().fill(tint.opacity(0.08)))
             }
             .accessibilityLabel("字体")
+        }
+    }
+
+    /// 亮度滑杆（Yuedu 主题面板里的亮度）：拖动就改成自定义亮度，点「系统」回到跟随系统。
+    private var brightnessRow: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "sun.min").font(.system(size: 14)).frame(width: 18)
+            Slider(value: Binding(
+                get: { readerBrightness > 0.05 ? readerBrightness : Double(UIScreen.main.brightness) },
+                set: { readerBrightness = min(max($0, 0.06), 1) }
+            ), in: 0.06...1)
+                .tint(ReadingTheme.accent)
+                .accessibilityLabel("亮度")
+            Image(systemName: "sun.max").font(.system(size: 14))
+            Button { readerBrightness = 0 } label: {
+                Text("系统")
+                    .font(.system(size: 12, weight: .medium))
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
+                    .background(Capsule().fill(readerBrightness <= 0.05 ? ReadingTheme.accent.opacity(0.22) : tint.opacity(0.08)))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("亮度跟随系统")
+            .accessibilityAddTraits(readerBrightness <= 0.05 ? .isSelected : [])
         }
     }
 

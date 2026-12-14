@@ -343,6 +343,33 @@ public struct LocalBookService: Sendable {
         return .init(chapters: chapters)
     }
 
+    /// 本地 TXT 全书搜索（参考 Yuedu 的全书搜索）：整个文件只读一次，按每章的字节范围解码后找关键字（不区分大小写）。
+    /// 没有字节范围的章节（转成 EPUB 但不用原书排版时）逐章读正文。`isCancelled` 返回 true 时停下，返回已找到的。
+    public func searchText(book: Book, chapters: [BookChapter], query: String, limit: Int = 300,
+                           isCancelled: () -> Bool = { false }) throws -> [LocalTextSearchHit] {
+        let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty else { return [] }
+        var hits: [LocalTextSearchHit] = []
+        let ranged = chapters.contains { $0.start != nil }
+        var source: (charset: String, encoding: String.Encoding, bomLength: Int, data: Data)?
+        if ranged { source = try read(book) }
+        for chapter in chapters where !chapter.isVolume {
+            if isCancelled() || hits.count >= limit { break }
+            let content: String
+            if let source, let start = chapter.start {
+                let lower = min(max(Int(start), 0), source.data.count)
+                let upper = min(max(Int(chapter.end ?? Int64(source.data.count)), lower), source.data.count)
+                let slice = source.data.subdata(in: lower..<upper)
+                content = String(data: slice, encoding: source.encoding) ?? Self.lossyDecode(slice, encoding: source.encoding) ?? ""
+            } else {
+                content = (try? loadContent(book: book, chapter: chapter).content) ?? ""
+            }
+            LocalTextBookSearch.appendHits(of: keyword, in: content, chapterIndex: chapter.index, chapterTitle: chapter.title,
+                                           into: &hits, limit: limit)
+        }
+        return hits
+    }
+
     public func loadContent(book: Book, chapter: BookChapter) throws -> ChapterContentReport {
         if let url = URL(string: book.bookUrl), url.isFileURL, url.pathExtension.lowercased() == "epub" {
             try validateFile(url)
@@ -961,4 +988,71 @@ private extension String.Encoding {
     static let big5 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
         CFStringEncoding(CFStringEncodings.big5.rawValue)
     ))
+}
+
+// MARK: - 全书搜索
+
+/// 全书搜索的一处结果：第几章、这一章里的第几处（跳过去时在显示的正文里按同样的序号找）、前后文。
+public struct LocalTextSearchHit: Identifiable, Equatable, Sendable {
+    public let id: Int
+    public let chapterIndex: Int
+    public let chapterTitle: String
+    /// 这一章里的第几处（从 0 开始）。
+    public let occurrence: Int
+    public let snippet: String
+    /// 关键字在 `snippet` 里的范围（UTF-16）。
+    public let match: NSRange
+}
+
+public enum LocalTextBookSearch {
+    /// 在一章的正文里找 `keyword`（不区分大小写），每处一条，最多到 `limit` 条。
+    public static func appendHits(of keyword: String, in content: String, chapterIndex: Int, chapterTitle: String,
+                                  into hits: inout [LocalTextSearchHit], limit: Int) {
+        guard !keyword.isEmpty, !content.isEmpty else { return }
+        let text = content as NSString
+        var searchRange = NSRange(location: 0, length: text.length)
+        var occurrence = 0
+        while hits.count < limit, searchRange.length > 0 {
+            let found = text.range(of: keyword, options: [.caseInsensitive], range: searchRange)
+            guard found.location != NSNotFound, found.length > 0 else { break }
+            let (snippet, match) = makeSnippet(text, match: found)
+            hits.append(LocalTextSearchHit(id: hits.count, chapterIndex: chapterIndex, chapterTitle: chapterTitle,
+                                           occurrence: occurrence, snippet: snippet, match: match))
+            occurrence += 1
+            let next = NSMaxRange(found)
+            searchRange = NSRange(location: next, length: text.length - next)
+        }
+    }
+
+    /// 第 `occurrence` 处 `keyword` 在 `content` 里的位置（UTF-16）；没有那么多处时为 nil。
+    public static func location(of keyword: String, occurrence: Int, in content: String) -> Int? {
+        guard !keyword.isEmpty, occurrence >= 0 else { return nil }
+        let text = content as NSString
+        var searchRange = NSRange(location: 0, length: text.length)
+        var count = 0
+        while searchRange.length > 0 {
+            let found = text.range(of: keyword, options: [.caseInsensitive], range: searchRange)
+            guard found.location != NSNotFound, found.length > 0 else { return nil }
+            if count == occurrence { return found.location }
+            count += 1
+            let next = NSMaxRange(found)
+            searchRange = NSRange(location: next, length: text.length - next)
+        }
+        return nil
+    }
+
+    /// 关键字前 20 个字、后 60 个字，换行换成空格；不把一个字（代理对、组合字符）切成两半。
+    static func makeSnippet(_ text: NSString, match: NSRange) -> (String, NSRange) {
+        var start = max(0, match.location - 20)
+        var end = min(text.length, NSMaxRange(match) + 60)
+        if start > 0 { start = text.rangeOfComposedCharacterSequence(at: start).location }
+        if end < text.length { end = NSMaxRange(text.rangeOfComposedCharacterSequence(at: end - 1)) }
+        let before = text.substring(with: NSRange(location: start, length: match.location - start))
+        let found = text.substring(with: match)
+        let after = text.substring(with: NSRange(location: NSMaxRange(match), length: max(0, end - NSMaxRange(match))))
+        let clean: (String) -> String = { $0.replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " ") }
+        let head = clean(before)
+        let snippet = head + clean(found) + clean(after)
+        return (snippet, NSRange(location: (head as NSString).length, length: (clean(found) as NSString).length))
+    }
 }

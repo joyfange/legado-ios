@@ -81,6 +81,13 @@ struct ReaderView: View {
     /// 原书排版的全书搜索结果（引擎文字里的精确位置）。
     @State private var epubSearchHits: [EPUBNativeReaderController.SearchHit] = []
     @State private var epubSearching = false
+    /// 本地 TXT 的全书搜索（Yuedu 的全书搜索；以前只能搜本章）。
+    @State private var txtSearchWholeBook = true
+    @State private var txtSearchHits: [LocalTextSearchHit] = []
+    @State private var txtSearching = false
+    /// 点了另一章的搜索结果：那一章载入后跳到这一处。
+    @State private var pendingSearchJump: LocalTextSearchHit?
+    @State private var pendingSearchQuery = ""
     @State private var readerPosition = 0
     @State private var readerPageRanges: [NSRange] = []
     @State private var speechPageIndex = 0
@@ -169,6 +176,7 @@ struct ReaderView: View {
     @AppStorage("readerFollowSystemDark") private var followSystemDark = false
     @AppStorage("readerFullScreenTurn") private var fullScreenTurn = false
     @AppStorage("readerSwipeUpExit") private var swipeUpExit = false
+    @AppStorage("readerPullDownBookmark") private var pullDownBookmark = false
     @AppStorage("readerTextCenter") private var centerText = false
     @AppStorage("readerParagraphBlankLines") private var paragraphBlankLines = 0
     @AppStorage("readerTipCustomFont") private var tipCustomFont = false
@@ -407,6 +415,8 @@ struct ReaderView: View {
             LegadoCrashLog.mark("阅读页出现 翻页 \(pageAnimation) 主题 \(theme) 方向 \(screenOrientation) 亮度 \(storedReaderBrightness) 简繁 \(chineseConverterType)")
             ReaderSpeechRate.migrateFollowSystem()
             activity.beginReading(book)
+            // 自动接续阅读：只记书架上的书（预览、演示阅读页不记）。
+            if library.books.contains(where: { $0.bookUrl == book.bookUrl }) { ReaderAutoResume.readerOpened(book) }
             // 正在后台朗读这本书（之前关掉了阅读页）：接过朗读，不重新开始。
             readAloud.readerAppeared(bookUrl: book.bookUrl, model: usesOriginalEPUB ? nil : model,
                                      bridge: usesOriginalEPUB ? epubBridge : nil)
@@ -452,6 +462,7 @@ struct ReaderView: View {
             Text("将《\(book.name)》加入书架？")
         }
         .onDisappear {
+            ReaderAutoResume.readerClosed(book)
             model.cancelPreload()
             isAutoReading = false
             UIApplication.shared.isIdleTimerDisabled = false
@@ -716,6 +727,7 @@ struct ReaderView: View {
     /// 每层都复制整条链的值，主线程栈超过真机约 1MB 的上限而闪退。
     private var readerBodyStage7Content: some View {
         readerBodyStage6
+        .onChange(of: model.content) { _ in applyPendingSearchJump() }
         .onChange(of: storedReaderBrightness) { value in
             // 阅读设置「显示 › 屏幕设置 › 亮度」：0 表示跟随系统。
             if value > 0.05 {
@@ -1176,6 +1188,7 @@ struct ReaderView: View {
             paragraphBlankLines: paragraphBlankLines,
             centerText: centerText,
             onSwipeUp: swipeUpExit ? { leaveReader() } : nil,
+            onSwipeDown: pullDownBookmark ? { pullDownToBookmark() } : nil,
             speechHighlight: speechHighlightRange,
             speechHighlightColor: speechHighlightColor,
             titleStyleRevision: titleStyleRevision
@@ -1732,7 +1745,7 @@ struct ReaderView: View {
                     HStack(spacing: 8) {
                         readerToolbarIcon(.search, symbol: "magnifyingglass")
                             .foregroundStyle(readerChromeTint.opacity(0.7))
-                        Text("搜索本章内容")
+                        Text(book.origin == "local" ? "搜索全书" : "搜索本章内容")
                             .font(.subheadline)
                             .foregroundStyle(readerChromeTint.opacity(0.45))
                             .lineLimit(1)
@@ -2080,8 +2093,9 @@ struct ReaderView: View {
     /// 书籍操作网格里的项（先算出列表再按行排：LazyVGrid 的格子会各自做出现动画，和卡片本身的动画错开，出现「图标先浮出来」的残影）。
     private var bookActionItems: [ReaderBookActionItem] {
         var items: [ReaderBookActionItem] = []
-        // 原书排版（本地 EPUB）：刷新、刷新目录、清缓存、换源、浏览器打开、编辑正文都只对书源书籍有意义，不显示。
-        let networkOnly = !usesOriginalEPUB
+        // 原书排版（本地 EPUB）和本地 TXT：刷新、刷新目录、清缓存、换源、浏览器打开、编辑正文都只对书源书籍有意义，不显示
+        // （以前本地 TXT 显示一排灰掉的按钮）。
+        let networkOnly = !usesOriginalEPUB && book.origin != "local"
         if networkOnly {
             items.append(ReaderBookActionItem("arrow.clockwise", "刷新", enabled: !model.isLoading && model.canEditContent, action: {
                 showsBookActions = false
@@ -2124,7 +2138,7 @@ struct ReaderView: View {
                     showsContentEditor = true
                 }
             }))
-        } else {
+        } else if usesOriginalEPUB {
             // 原书排版：编辑的是引擎显示的这一章文字，改动作为覆盖层保存（不改书的文件，可以恢复原文）。
             items.append(ReaderBookActionItem("square.and.pencil", "编辑正文", action: {
                 afterBookActions { openEPUBContentEditor() }
@@ -3209,34 +3223,39 @@ struct ReaderView: View {
     }
 
 
+    /// 本地 TXT（普通排版的本地书）可以搜全书。
+    private var usesWholeBookTextSearch: Bool {
+        !usesOriginalEPUB && book.origin == "local"
+    }
+
+    /// 全书搜索的任务键：关键字或范围变了重新搜。
+    private var textSearchTaskID: String {
+        guard usesWholeBookTextSearch, txtSearchWholeBook else { return "" }
+        return "book|" + contentSearchQuery
+    }
+
+    private var searchesWholeBook: Bool {
+        usesOriginalEPUB || (usesWholeBookTextSearch && txtSearchWholeBook)
+    }
+
     private var contentSearchSheet: some View {
         ReadingNavigationStack {
-            Group {
-                if usesOriginalEPUB {
-                    epubSearchContent
-                } else if contentSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    ReadingUnavailableView("搜索正文", systemImage: "magnifyingglass", description: Text("输入本章正文关键字"))
-                } else if contentSearchResults.isEmpty {
-                    ReadingUnavailableView.search(text: contentSearchQuery)
-                } else {
-                    List(contentSearchResults) { paragraph in
-                        Button {
-                            readerPosition = paragraph.id
-                            readerJumpPosition = nil
-                            DispatchQueue.main.async { readerJumpPosition = paragraph.id }
-                            showsContentSearch = false
-                        } label: {
-                            Text(paragraph.text)
-                                .foregroundStyle(.primary)
-                                .lineLimit(3)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
+            VStack(spacing: 0) {
+                if usesWholeBookTextSearch {
+                    Picker("搜索范围", selection: $txtSearchWholeBook) {
+                        Text("本章").tag(false)
+                        Text("全书").tag(true)
                     }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
                 }
+                contentSearchResultsView
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .navigationTitle(usesOriginalEPUB ? "全书搜索" : "正文搜索")
+            .navigationTitle(searchesWholeBook ? "全书搜索" : "正文搜索")
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $contentSearchQuery, prompt: usesOriginalEPUB ? "搜索全书" : "搜索本章")
+            .searchable(text: $contentSearchQuery, prompt: searchesWholeBook ? "搜索全书" : "搜索本章")
             .task(id: usesOriginalEPUB ? contentSearchQuery : "") {
                 guard usesOriginalEPUB else { return }
                 let query = contentSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3253,12 +3272,142 @@ struct ReaderView: View {
                 epubSearchHits = hits
                 epubSearching = false
             }
+            .task(id: textSearchTaskID) {
+                await runTextBookSearch()
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { showsContentSearch = false }
                 }
             }
         }
+    }
+
+    @ViewBuilder private var contentSearchResultsView: some View {
+        if usesOriginalEPUB {
+            epubSearchContent
+        } else if usesWholeBookTextSearch && txtSearchWholeBook {
+            textBookSearchContent
+        } else if contentSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            ReadingUnavailableView("搜索正文", systemImage: "magnifyingglass", description: Text("输入本章正文关键字"))
+        } else if contentSearchResults.isEmpty {
+            ReadingUnavailableView.search(text: contentSearchQuery)
+        } else {
+            List(contentSearchResults) { paragraph in
+                Button {
+                    readerPosition = paragraph.id
+                    readerJumpPosition = nil
+                    DispatchQueue.main.async { readerJumpPosition = paragraph.id }
+                    showsContentSearch = false
+                } label: {
+                    Text(paragraph.text)
+                        .foregroundStyle(.primary)
+                        .lineLimit(3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+    }
+
+    /// 本地 TXT 全书搜索的结果：按章列出每一处，点了跳到那一章的那一处。
+    @ViewBuilder private var textBookSearchContent: some View {
+        if contentSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            ReadingUnavailableView("全书搜索", systemImage: "magnifyingglass", description: Text("输入关键字，在整本书里查找"))
+        } else if txtSearchHits.isEmpty {
+            if txtSearching {
+                ProgressView("正在搜索…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ReadingUnavailableView.search(text: contentSearchQuery)
+            }
+        } else {
+            List {
+                Section {
+                    ForEach(txtSearchHits) { hit in
+                        Button {
+                            showsContentSearch = false
+                            jumpToSearchHit(hit, query: contentSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines))
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(hit.chapterTitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                textSearchSnippet(hit).foregroundStyle(.primary).lineLimit(3)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                } footer: {
+                    Text(txtSearching ? "正在搜索…" : "共 \(txtSearchHits.count) 处\(txtSearchHits.count >= 300 ? "（只显示前 300 处）" : "")")
+                }
+            }
+        }
+    }
+
+    private func textSearchSnippet(_ hit: LocalTextSearchHit) -> Text {
+        let snippet = hit.snippet as NSString
+        guard NSMaxRange(hit.match) <= snippet.length else { return Text(hit.snippet) }
+        return Text(snippet.substring(to: hit.match.location))
+            + Text(snippet.substring(with: hit.match)).bold().foregroundColor(ReadingTheme.accent)
+            + Text(snippet.substring(from: NSMaxRange(hit.match)))
+    }
+
+    private func runTextBookSearch() async {
+        let query = contentSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard usesWholeBookTextSearch, txtSearchWholeBook, !query.isEmpty else {
+            txtSearchHits = []
+            txtSearching = false
+            return
+        }
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        guard !Task.isCancelled else { return }
+        txtSearching = true
+        let target = book
+        let chapters = model.chapters
+        let search = Task.detached(priority: .userInitiated) { () -> [LocalTextSearchHit] in
+            (try? LocalBookService.live().searchText(book: target, chapters: chapters, query: query,
+                                                     isCancelled: { Task.isCancelled })) ?? []
+        }
+        let hits = await withTaskCancellationHandler {
+            await search.value
+        } onCancel: {
+            search.cancel()
+        }
+        guard !Task.isCancelled else { return }
+        txtSearchHits = hits
+        txtSearching = false
+    }
+
+    /// 跳到全书搜索的一处：同一章直接跳；别的章先载入，载入后（`applyPendingSearchJump`）再跳。
+    private func jumpToSearchHit(_ hit: LocalTextSearchHit, query: String) {
+        guard let index = model.chapters.firstIndex(where: { $0.index == hit.chapterIndex }) else { return }
+        pendingSearchQuery = query
+        if index == model.currentIndex, !model.isLoading, !model.content.isEmpty {
+            applySearchJump(hit)
+            return
+        }
+        stopSpeechIfNeeded()
+        saveProgress(immediate: true)
+        pendingSearchJump = hit
+        readerJumpPosition = nil
+        model.select(index: index)
+        readerPosition = 0
+    }
+
+    private func applyPendingSearchJump() {
+        guard let hit = pendingSearchJump, !model.content.isEmpty,
+              model.chapters.indices.contains(model.currentIndex),
+              model.chapters[model.currentIndex].index == hit.chapterIndex else { return }
+        pendingSearchJump = nil
+        applySearchJump(hit)
+    }
+
+    /// 在显示的正文里找到同一处（按章内序号；替换规则改了正文时退到第一处），跳到它所在的段落。
+    private func applySearchJump(_ hit: LocalTextSearchHit) {
+        let content = model.content
+        guard let location = LocalTextBookSearch.location(of: pendingSearchQuery, occurrence: hit.occurrence, in: content)
+                ?? LocalTextBookSearch.location(of: pendingSearchQuery, occurrence: 0, in: content) else { return }
+        let target = model.paragraphs.last(where: { $0.id <= location })?.id ?? location
+        readerPosition = target
+        readerJumpPosition = nil
+        DispatchQueue.main.async { readerJumpPosition = target }
     }
 
     /// 原书排版：在整本书里搜（引擎按 spine 逐个文件找），点结果直接跳到那个字。
@@ -3400,6 +3549,17 @@ struct ReaderView: View {
                 epubLocation: epubLocation
             )
         }
+    }
+
+    /// 下拉加入书签（Yuedu「下拉加入书签」）：这一页还没有书签时加上，已有时只提示。
+    private func pullDownToBookmark() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if bookmarkSaved {
+            showReaderNotice("这一页已有书签")
+            return
+        }
+        addBookmark()
+        showReaderNotice("已添加书签")
     }
 
     private func jump(to bookmark: Bookmark) {

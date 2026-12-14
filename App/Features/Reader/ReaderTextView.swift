@@ -254,6 +254,8 @@ struct ReaderTextView: UIViewRepresentable {
     var centerText: Bool = false
     /// 翻页模式下上滑退出阅读；为 nil 时不响应。
     var onSwipeUp: (() -> Void)? = nil
+    /// 翻页模式下下拉加入书签；为 nil 时不响应。
+    var onSwipeDown: (() -> Void)? = nil
     /// 朗读高亮：正在朗读的段落（本章正文里的 UTF-16 范围）和高亮色；nil 不高亮。
     var speechHighlight: NSRange? = nil
     var speechHighlightColor: UIColor? = nil
@@ -780,6 +782,7 @@ struct ReaderTextView: UIViewRepresentable {
         private var pageRangeRetryCount = 0
         private weak var nextSwipe: UISwipeGestureRecognizer?
         private weak var upSwipe: UISwipeGestureRecognizer?
+        private weak var downSwipe: UISwipeGestureRecognizer?
         private weak var previousSwipe: UISwipeGestureRecognizer?
         private weak var readerTap: UITapGestureRecognizer?
         private weak var loadingFooter: UIView?
@@ -814,6 +817,11 @@ struct ReaderTextView: UIViewRepresentable {
             up.isEnabled = false
             view.addGestureRecognizer(up)
             upSwipe = up
+            let down = UISwipeGestureRecognizer(target: self, action: #selector(swipedDown(_:)))
+            down.direction = .down
+            down.isEnabled = false
+            view.addGestureRecognizer(down)
+            downSwipe = down
             let press = UILongPressGestureRecognizer(target: self, action: #selector(longPressed(_:)))
             press.minimumPressDuration = 0.45
             view.addGestureRecognizer(press)
@@ -940,6 +948,7 @@ struct ReaderTextView: UIViewRepresentable {
             nextSwipe?.isEnabled = !isScrollMode && !isSelectingText
             previousSwipe?.isEnabled = !isScrollMode && !isSelectingText
             upSwipe?.isEnabled = !isScrollMode && !isSelectingText && parent.onSwipeUp != nil
+            downSwipe?.isEnabled = !isScrollMode && !isSelectingText && parent.onSwipeDown != nil
             view.panGestureRecognizer.isEnabled = isScrollMode
             view.alwaysBounceVertical = isScrollMode
             view.isPagingEnabled = !isScrollMode
@@ -1546,6 +1555,14 @@ struct ReaderTextView: UIViewRepresentable {
             let effective = parent.isEInkMode ? 4 : parent.pageAnimation
             guard effective != 3 else { return }
             exit()
+        }
+
+        /// 「下拉加入书签」：同样只在按页翻的模式里生效。
+        @objc private func swipedDown(_ gesture: UISwipeGestureRecognizer) {
+            guard !isSelectingText, let add = parent.onSwipeDown else { return }
+            let effective = parent.isEInkMode ? 4 : parent.pageAnimation
+            guard effective != 3 else { return }
+            add()
         }
 
         @objc private func swiped(_ gesture: UISwipeGestureRecognizer) {

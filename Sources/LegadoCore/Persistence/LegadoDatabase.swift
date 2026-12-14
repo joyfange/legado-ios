@@ -17,7 +17,7 @@ public enum LegadoDatabaseError: Error, LocalizedError, Sendable {
 }
 
 public actor LegadoDatabase {
-    public static let schemaVersion: Int32 = 8
+    public static let schemaVersion: Int32 = 9
 
     // SQLite is opened with FULLMUTEX and every operational access remains
     // actor-isolated. `nonisolated(unsafe)` only permits closing the handle
@@ -1074,6 +1074,25 @@ public actor LegadoDatabase {
                     CREATE UNIQUE INDEX IF NOT EXISTS books_name_author_kind
                         ON books(name, author, substr(book_url, 1, 5) = 'file:');
                     PRAGMA user_version = 8;
+                    """)
+                try execute(database, "COMMIT")
+            } catch {
+                try? execute(database, "ROLLBACK")
+                throw error
+            }
+        }
+        if version < 9 {
+            // 本地书之间不再要求书名 + 作者唯一：同名同作者的 PDF 和有声书（以及其它不同格式、不同文件）
+            // 以前会互相顶掉书架记录。本地书只按文件（book_url）唯一，同一文件重复导入由书架接回原记录；
+            // 书源书之间仍按书名 + 作者唯一。
+            try execute(database, "BEGIN IMMEDIATE")
+            do {
+                try execute(database, """
+                    DROP INDEX IF EXISTS books_name_author;
+                    DROP INDEX IF EXISTS books_name_author_kind;
+                    CREATE UNIQUE INDEX IF NOT EXISTS books_name_author_online
+                        ON books(name, author) WHERE substr(book_url, 1, 5) <> 'file:';
+                    PRAGMA user_version = 9;
                     """)
                 try execute(database, "COMMIT")
             } catch {

@@ -133,6 +133,14 @@ public enum LocalMangaArchive {
         return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "application/epub+zip"
     }
 
+    /// 旧版本把 CBZ / ZIP 漫画导入时转成的 EPUB（每页一张图，带 `OPS/style/comic.css`）。
+    /// 重新导入原来的漫画文件时，书架上这条旧记录接到新文件上，进度保留。
+    public static func isLegacyComicEPUB(_ url: URL) -> Bool {
+        guard url.isFileURL, url.pathExtension.lowercased() == "epub",
+              let archive = try? Archive(url: url, accessMode: .read) else { return false }
+        return archive["OPS/style/comic.css"] != nil
+    }
+
     /// 打开压缩包，读出全部漫画页。没有图片时抛出 `noImagesFound`。
     static func open(_ url: URL) throws -> LocalMangaArchiveIndex {
         let archive: Archive

@@ -230,6 +230,8 @@ enum FixedPageGlobalSettings {
     private static let autoScrollButtonKey = "fixedPage.autoScrollButton"
     private static let autoScrollButtonPositionKey = "fixedPage.autoScrollButtonPosition"
     private static let tapBothSidesKey = "fixedPage.tapBothSidesNextPage"
+    static let customTapZonesKey = "fixedPage.customTapZones"
+    static let tapZoneActionsKey = "fixedPage.tapZoneActions"
 
     /// 双击放大。默认开启；关闭后点一下立即翻页或呼出菜单（不用等第二下），双指缩放照常。
     static var doubleTapToZoom: Bool {
@@ -258,6 +260,12 @@ enum FixedPageGlobalSettings {
     static var autoScrollButtonPosition: FixedPageAutoScrollButtonPosition {
         get { FixedPageAutoScrollButtonPosition(rawValue: UserDefaults.standard.string(forKey: autoScrollButtonPositionKey) ?? "") ?? .right }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: autoScrollButtonPositionKey) }
+    }
+
+    /// 自定义点击区域打开时九个格子的动作（`FixedPageTapZones`）；没打开时为 nil（用默认九宫格或「点两侧都翻下一页」）。
+    static func customTapZoneActions(isRTL: Bool) -> [Int]? {
+        guard UserDefaults.standard.bool(forKey: customTapZonesKey) else { return nil }
+        return FixedPageTapZones.actions(from: UserDefaults.standard.string(forKey: tapZoneActionsKey), isRTL: isRTL)
     }
 
     /// 点左右两侧都翻到下一页（中间呼出菜单）。默认关闭：按方向分左右翻页。

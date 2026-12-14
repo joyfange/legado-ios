@@ -413,19 +413,43 @@ final class FixedPageWebtoonViewController: UIViewController, FixedPageModeReade
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
         let point = gesture.location(in: view)
         let third = view.bounds.height / 3
-        let distance = view.bounds.height * 0.85
-        // 菜单开着时，翻页的点按只收起菜单。
-        if point.y < third || point.y > 2 * third, container?.readerHideControlsForPageTurn() == true { return }
-        // 放大后上下翻时保持左右位置。
-        let x = collectionView.contentOffset.x
-        if point.y < third {
-            let target = max(-collectionView.adjustedContentInset.top, collectionView.contentOffset.y - distance)
-            collectionView.setContentOffset(CGPoint(x: x, y: target), animated: true)
+        let action: FixedPageTapAction
+        if let custom = FixedPageGlobalSettings.customTapZoneActions(isRTL: false),
+           let zone = FixedPageTapZones.zoneIndex(x: Double(point.x), y: Double(point.y),
+                                                  width: Double(view.bounds.width), height: Double(view.bounds.height)) {
+            // 自定义点击区域：「上一页 / 下一页」在条漫里是往上 / 往下滚一屏。
+            action = FixedPageTapAction(code: custom[zone])
+        } else if point.y < third {
+            action = .previousPage
         } else if point.y > 2 * third {
+            action = .nextPage
+        } else {
+            action = .toggleMenu
+        }
+        // 菜单开着时，翻页的点按只收起菜单。
+        if action.turnsPage, container?.readerHideControlsForPageTurn() == true { return }
+        switch action {
+        case .none: break
+        case .toggleMenu: container?.readerToggleControls()
+        case .previousPage: scrollByScreen(forward: false)
+        case .nextPage: scrollByScreen(forward: true)
+        case .previousChapter: container?.readerRequestsPreviousChapter()
+        case .nextChapter: container?.readerRequestsNextChapter()
+        case .bookmark: container?.readerToggleBookmark()
+        case .tableOfContents: container?.readerShowTableOfContents()
+        }
+    }
+
+    /// 往下（或往上）滚一屏的 85%，放大后保持左右位置。
+    private func scrollByScreen(forward: Bool) {
+        let distance = view.bounds.height * 0.85
+        let x = collectionView.contentOffset.x
+        if forward {
             let maxY = max(0, collectionView.contentSize.height - collectionView.bounds.height)
             collectionView.setContentOffset(CGPoint(x: x, y: min(maxY, collectionView.contentOffset.y + distance)), animated: true)
         } else {
-            container?.readerToggleControls()
+            let target = max(-collectionView.adjustedContentInset.top, collectionView.contentOffset.y - distance)
+            collectionView.setContentOffset(CGPoint(x: x, y: target), animated: true)
         }
     }
 }

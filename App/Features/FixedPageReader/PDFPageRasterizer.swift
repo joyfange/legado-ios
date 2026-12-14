@@ -143,8 +143,14 @@ actor PDFPageRasterizer {
 
         // getDrawingTransform 只会缩小：给它不大于页面的矩形，其余的放大在这里做。
         let upscale = max(1, pageSize.width / displayWidth)
-        let pixelWidth = Int((size.width * scale).rounded())
-        let pixelHeight = Int((size.height * scale).rounded())
+        // 很细长的页（长条图、收据）放大后高度没有上限：按总像素和高度限一次，超了就每点少画几个像素
+        // （图片的点尺寸不变，显示位置不变，只是没那么清楚），不会一页就要几百 MB。
+        let pixelScale = CGFloat(LocalFixedPageBook.cappedRasterScale(pointWidth: Double(size.width),
+                                                                 pointHeight: Double(size.height),
+                                                                 scale: Double(scale)))
+        guard pixelScale > 0 else { return nil }
+        let pixelWidth = Int((size.width * pixelScale).rounded())
+        let pixelHeight = Int((size.height * pixelScale).rounded())
         guard pixelWidth > 0, pixelHeight > 0,
               let context = CGContext(data: nil, width: pixelWidth, height: pixelHeight, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: CGColorSpaceCreateDeviceRGB(),
@@ -154,7 +160,7 @@ actor PDFPageRasterizer {
         context.fill(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
         context.interpolationQuality = .high
         // Core Graphics 的原点在左下角，和 PDF 一样，不用翻转。
-        context.scaleBy(x: scale, y: scale)
+        context.scaleBy(x: pixelScale, y: pixelScale)
         if let contentRect {
             context.translateBy(x: -contentRect.minX * pageSize.width,
                                 y: -(pageSize.height - contentRect.maxY * pageSize.height))
@@ -164,6 +170,6 @@ actor PDFPageRasterizer {
         context.concatenate(pageRef.getDrawingTransform(.cropBox, rect: rect, rotate: 0, preserveAspectRatio: true))
         context.drawPDFPage(pageRef)
         guard let image = context.makeImage() else { return nil }
-        return UIImage(cgImage: image, scale: scale, orientation: .up)
+        return UIImage(cgImage: image, scale: pixelScale, orientation: .up)
     }
 }

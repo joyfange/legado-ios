@@ -436,3 +436,117 @@ public enum LocalAudiobookSniffer {
         return bitrate != 0x00 && bitrate != 0x0F && sampleRate != 0x03 ? "mp3" : nil
     }
 }
+
+// MARK: - 播放模式、跳过片头片尾、书签（参考 Yuedu-reader 的有声书播放页）
+
+/// 一章放完后怎么接（Yuedu / legado 的四种播放模式）。
+public enum LocalAudiobookPlayMode: Int, CaseIterable, Sendable {
+    /// 按顺序放到最后一章停下。
+    case listEndStop = 0
+    /// 单章循环。
+    case singleLoop = 1
+    /// 随机换一章。
+    case random = 2
+    /// 列表循环：最后一章放完从第一章重新开始。
+    case listLoop = 3
+
+    public var title: String {
+        switch self {
+        case .listEndStop: "顺序播放"
+        case .singleLoop: "单章循环"
+        case .random: "随机播放"
+        case .listLoop: "列表循环"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .listEndStop: "arrow.right.to.line"
+        case .singleLoop: "repeat.1"
+        case .random: "shuffle"
+        case .listLoop: "repeat"
+        }
+    }
+}
+
+extension LocalAudiobook {
+    /// 第 `index` 章放完后接着放哪一章；nil 表示停下。`random` 给出 0..<n 里的一个数（测试时可以换掉）。
+    public static func chapterAfterFinishing(_ index: Int, count: Int, mode: LocalAudiobookPlayMode,
+                                             random: (Int) -> Int = { Int.random(in: 0..<$0) }) -> Int? {
+        guard count > 0 else { return nil }
+        let current = min(max(index, 0), count - 1)
+        switch mode {
+        case .listEndStop:
+            return current + 1 < count ? current + 1 : nil
+        case .singleLoop:
+            return current
+        case .listLoop:
+            return current + 1 < count ? current + 1 : 0
+        case .random:
+            guard count > 1 else { return current }
+            // 不重复刚放完的那一章。
+            let pick = min(max(random(count - 1), 0), count - 2)
+            return pick >= current ? pick + 1 : pick
+        }
+    }
+
+    /// 片头、片尾最多跳过几秒。
+    public static let maxCreditsSeconds = 600
+
+    public static func clampedCredits(_ seconds: Int) -> Int {
+        min(max(seconds, 0), maxCreditsSeconds)
+    }
+
+    /// 一章从第几秒开始放（跳过片头）：章太短（片头 + 片尾不比这一章短）时不跳；时长未知时照跳。
+    public static func openingSkip(opening: Int, closing: Int, duration: Double) -> Double {
+        let opening = clampedCredits(opening)
+        guard opening > 0 else { return 0 }
+        if duration > 0, Double(opening + clampedCredits(closing)) >= duration { return 0 }
+        return Double(opening)
+    }
+
+    /// 放到片尾了（剩下的不到 `closing` 秒）：当这一章已经放完。章太短时不算。
+    public static func reachedClosingCredits(elapsed: Double, duration: Double, opening: Int, closing: Int) -> Bool {
+        let closing = clampedCredits(closing)
+        guard closing > 0, duration > 0, Double(clampedCredits(opening) + closing) < duration else { return false }
+        return elapsed >= duration - Double(closing)
+    }
+
+    /// 每本书自己的片头、片尾秒数存在 UserDefaults 里的键（按书库文件名，和固定页阅读设置一样）。
+    public static func creditsKey(forBookURL bookURL: String) -> String {
+        let name = URL(string: bookURL)?.lastPathComponent ?? bookURL
+        return "localAudiobook.credits." + (name.isEmpty ? bookURL : name)
+    }
+
+    public static func credits(forBookURL bookURL: String, defaults: UserDefaults = .standard) -> (opening: Int, closing: Int) {
+        let parts = (defaults.string(forKey: creditsKey(forBookURL: bookURL)) ?? "").split(separator: ",").compactMap { Int($0) }
+        let opening = parts.first.map { clampedCredits($0) } ?? 0
+        let closing = parts.count > 1 ? clampedCredits(parts[1]) : 0
+        return (opening, closing)
+    }
+
+    public static func setCredits(opening: Int, closing: Int, forBookURL bookURL: String, defaults: UserDefaults = .standard) {
+        let opening = clampedCredits(opening)
+        let closing = clampedCredits(closing)
+        let key = creditsKey(forBookURL: bookURL)
+        if opening == 0, closing == 0 {
+            defaults.removeObject(forKey: key)
+        } else {
+            defaults.set("\(opening),\(closing)", forKey: key)
+        }
+    }
+
+    /// 书签列表里显示的位置：「章名 · 12:34」。
+    public static func bookmarkText(chapterTitle: String, positionMs: Int) -> String {
+        let time = formatTime(Double(max(positionMs, 0)) / 1_000)
+        let title = chapterTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty ? time : "\(title) · \(time)"
+    }
+
+    /// 从书签打开：第几章、章内第几毫秒（章号超出目录时落到最后一章开头）。
+    public static func bookmarkTarget(chapterIndex: Int, positionMs: Int, chapterCount: Int) -> (chapter: Int, positionMs: Int) {
+        guard chapterCount > 0 else { return (0, 0) }
+        if chapterIndex >= chapterCount { return (chapterCount - 1, 0) }
+        return (max(chapterIndex, 0), chapterIndex < 0 ? 0 : max(positionMs, 0))
+    }
+}

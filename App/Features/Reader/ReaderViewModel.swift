@@ -104,7 +104,7 @@ final class ReaderViewModel: ObservableObject {
 
     func bookmarks(at position: Int, in bookmarks: [Bookmark], pageRange: NSRange? = nil) -> [Bookmark] {
         bookmarks.filter { bookmark in
-            guard bookmark.bookName == book.name, bookmark.bookAuthor == book.author,
+            guard bookmark.belongs(to: book),
                   bookmark.resolvedChapterIndex(in: chapters) == currentIndex else { return false }
             if bookmark.chapterPosition == max(position, 0) { return true }
             if let pageRange, pageRange.length > 0 {

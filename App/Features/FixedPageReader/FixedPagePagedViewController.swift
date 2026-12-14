@@ -236,6 +236,12 @@ final class FixedPagePagedViewController: UIViewController, FixedPageModeReader,
     /// 「两侧都翻下一页」打开时左右两侧都是下一页，中间菜单。
     static func tapAction(at point: CGPoint, in size: CGSize, isRTL: Bool, bothSidesNext: Bool) -> FixedPageTapAction {
         guard size.width > 0, size.height > 0 else { return .none }
+        // 自定义点击区域（Yuedu「翻页区块编辑」）：按设置里九个格子的动作。
+        if let custom = FixedPageGlobalSettings.customTapZoneActions(isRTL: isRTL) {
+            guard let zone = FixedPageTapZones.zoneIndex(x: Double(point.x), y: Double(point.y),
+                                                         width: Double(size.width), height: Double(size.height)) else { return .none }
+            return FixedPageTapAction(code: custom[zone])
+        }
         if bothSidesNext {
             let xFraction = point.x / size.width
             return (0.3...0.7).contains(xFraction) ? .toggleMenu : .nextPage
@@ -261,6 +267,10 @@ final class FixedPagePagedViewController: UIViewController, FixedPageModeReader,
         case .toggleMenu: container?.readerToggleControls()
         case .previousPage: goBack()
         case .nextPage: advance()
+        case .previousChapter: container?.readerRequestsPreviousChapter()
+        case .nextChapter: container?.readerRequestsNextChapter()
+        case .bookmark: container?.readerToggleBookmark()
+        case .tableOfContents: container?.readerShowTableOfContents()
         }
     }
 
@@ -327,9 +337,30 @@ enum FixedPageTapAction: Equatable {
     case toggleMenu
     case previousPage
     case nextPage
+    case previousChapter
+    case nextChapter
+    case bookmark
+    case tableOfContents
+
+    /// 自定义点击区域里存的动作编号（`FixedPageTapZones`）。
+    init(code: Int) {
+        switch code {
+        case FixedPageTapZones.menu: self = .toggleMenu
+        case FixedPageTapZones.nextPage: self = .nextPage
+        case FixedPageTapZones.previousPage: self = .previousPage
+        case FixedPageTapZones.nextChapter: self = .nextChapter
+        case FixedPageTapZones.previousChapter: self = .previousChapter
+        case FixedPageTapZones.bookmark: self = .bookmark
+        case FixedPageTapZones.tableOfContents: self = .tableOfContents
+        default: self = .none
+        }
+    }
 
     var turnsPage: Bool {
-        self == .previousPage || self == .nextPage
+        switch self {
+        case .previousPage, .nextPage, .previousChapter, .nextChapter: return true
+        case .none, .toggleMenu, .bookmark, .tableOfContents: return false
+        }
     }
 }
 
@@ -628,7 +659,10 @@ final class FixedPagePageViewController: UIViewController {
         }
         let renderScale = self.renderScale
         guard renderScale > 0 else { return }
-        let maxPointWidth = FixedPageImageLoader.maxRasterPixelWidth / renderScale
+        // 宽度最多 2000 像素；细长页再按总像素、高度限（和 `PDFPageRasterizer` 里的上限一致），超过的放大不再重画。
+        let aspectRatio = Double(baseImage.map { $0.size.width > 0 ? $0.size.height / $0.size.width : 0 } ?? 0)
+        let maxPointWidth = CGFloat(LocalFixedPageBook.maxRasterPointWidth(aspectRatio: aspectRatio, scale: Double(renderScale),
+                                                                           maxPixelWidth: Double(FixedPageImageLoader.maxRasterPixelWidth)))
         let desiredWidth = min(targetWidth * zoomScale, maxPointWidth)
         guard desiredWidth > targetWidth * renderedWidthMultiple * 1.2 else { return }
         refineTask?.cancel()

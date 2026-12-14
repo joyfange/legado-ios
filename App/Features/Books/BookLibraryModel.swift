@@ -747,27 +747,72 @@ final class BookLibraryModel: ObservableObject {
     func addLocalFile(at url: URL, originalName: String? = nil) async throws -> LocalFileAddOutcome {
         guard !books.contains(where: { $0.bookUrl == url.absoluteString }) else { return .alreadyOnShelf(existing: url.absoluteString) }
         var report = try await Task.detached { [localService] in try localService.openFile(at: url) }.value
+        let storedStem = url.deletingPathExtension().lastPathComponent
         if let originalName, !originalName.isEmpty, url.pathExtension.lowercased() == "txt",
-           report.book.name == url.deletingPathExtension().lastPathComponent {
+           report.book.name == storedStem {
             report.book.name = originalName
+        } else if let originalName, !originalName.isEmpty, originalName != storedStem {
+            // PDF、漫画、有声书的书名也取自文件名：书库里重名的副本叫「书名 (2).pdf」，书名就成了「书名 (2)」，
+            // 重新导入同一本书的新版本时认不出来，书架上多出一本。和 TXT 一样用导入时的原文件名（同样把下划线换成空格）。
+            let clean: (String) -> String = {
+                $0.replacingOccurrences(of: "_", with: " ").trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n-,"))
+            }
+            if report.book.name == storedStem {
+                report.book.name = originalName
+            } else if report.book.name == clean(storedStem), !clean(originalName).isEmpty {
+                report.book.name = clean(originalName)
+            }
         }
         guard !books.contains(where: { $0.bookUrl == url.absoluteString }) else { return .alreadyOnShelf(existing: url.absoluteString) }
-        // 书名 + 作者在本地书之间唯一（数据库索引 books_name_author_kind）：书架上已有同名同作者的本地书时不能再插一条，
-        // 否则写库失败（以前的「UNIQUE constraint failed: books.name, books.author」）。按情况接回原来那条记录。
+        // 书架上同名同作者的本地书：不同格式（PDF 和有声书、EPUB 和 TXT……）或不同文件可以并存；
+        // 同一个文件（内容完全一样，或同格式、同原文件名的新版本）重新导入时接回原来那条记录，进度、分组、书签都保留。
+        // 原文件丢了（应用更新后沙盒路径变了）的同格式记录也接到新文件上。
+        // 旧版本按 EPUB 导入的漫画重新导入原来的 CBZ / ZIP 时同样接回（进度保留）。
         // 同名同作者的书源书不受影响：本地版和网络版可以同时在书架上。
-        if let index = books.firstIndex(where: { book in
+        let newFormat = LocalBookIdentity.format(ofFileURL: url)
+        let newStem = originalName.flatMap { $0.isEmpty ? nil : $0 } ?? url.deletingPathExtension().lastPathComponent
+        let candidates = books.compactMap { book -> String? in
             guard book.origin == "local", book.name == report.book.name, book.author == report.book.author,
-                  let old = URL(string: book.bookUrl), old.isFileURL else { return false }
-            return true
-        }) {
-            let existing = books[index].bookUrl
-            if let old = URL(string: existing), FileManager.default.fileExists(atPath: old.path) {
+                  URL(string: book.bookUrl)?.isFileURL == true else { return nil }
+            return book.bookUrl
+        }
+        var matchedURL: String?
+        var matchedRank = Int.max
+        for candidate in candidates {
+            guard let old = URL(string: candidate) else { continue }
+            let exists = FileManager.default.fileExists(atPath: old.path)
+            var oldFormat = LocalBookIdentity.format(ofFileURL: old)
+            if oldFormat == "epub", newFormat == "comic" {
+                // 旧版本转成 EPUB 的漫画：文件还在时看里面是不是漫画；文件丢了没法看，当它是。
+                var legacy = true
+                if exists {
+                    legacy = await Task.detached(priority: .utility) { LocalMangaArchive.isLegacyComicEPUB(old) }.value
+                }
+                if legacy { oldFormat = "comic" }
+            }
+            guard oldFormat == newFormat else { continue }
+            let sameName = LocalBookIdentity.sameOriginalFile(old.deletingPathExtension().lastPathComponent, newStem)
+            if exists {
                 let identical = await Task.detached(priority: .utility) {
                     FileManager.default.contentsEqual(atPath: old.path, andPath: url.path)
                 }.value
                 // 同一个文件又导入了一次：书架不变，交给调用方删掉多出来的副本。
-                if identical { return .alreadyOnShelf(existing: existing) }
+                if identical { return .alreadyOnShelf(existing: candidate) }
             }
+            // 同名的新版本优先，其次文件已丢失的同名记录，再次文件已丢失的同格式记录；文件还在的不同名文件并存。
+            let rank: Int
+            if sameName {
+                rank = exists ? 0 : 1
+            } else {
+                rank = exists ? Int.max : 2
+            }
+            if rank < matchedRank {
+                matchedURL = candidate
+                matchedRank = rank
+            }
+        }
+        if let matchedURL, let index = books.firstIndex(where: { $0.bookUrl == matchedURL }) {
+            let existing = books[index].bookUrl
             // 原文件丢了（应用更新后沙盒路径变了），或重新导入了这本书的新版本：
             // 改成指向新文件，阅读进度、分组、书签都不丢，也不会多出一本同名书。
             var updated = books

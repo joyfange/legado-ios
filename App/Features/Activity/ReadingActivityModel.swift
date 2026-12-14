@@ -84,7 +84,7 @@ final class ReadingActivityModel: ObservableObject {
     }
 
     func bookmarks(for book: Book) -> [Bookmark] {
-        bookmarks.filter { $0.bookName == book.name && $0.bookAuthor == book.author }
+        bookmarks.filter { $0.belongs(to: book) }
             .sorted {
                 if $0.chapterIndex == $1.chapterIndex { return $0.chapterPosition < $1.chapterPosition }
                 return $0.chapterIndex < $1.chapterIndex
@@ -100,6 +100,7 @@ final class ReadingActivityModel: ObservableObject {
         bookmark.chapterName = chapter.title
         bookmark.bookText = excerpt(content, around: position)
         bookmark.epubLocation = epubLocation
+        bookmark.bookFormat = book.localFormat
         var updated = bookmarks
         updated.append(bookmark)
         await persistBookmarks(updated)

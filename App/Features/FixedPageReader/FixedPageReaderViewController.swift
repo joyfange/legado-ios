@@ -387,6 +387,10 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
         state.showChapterList = true
     }
 
+    func readerToggleBookmark() {
+        state.onToggleBookmark?()
+    }
+
     // MARK: Prefetching
 
     private func prefetchPages(after page: Int) {

@@ -52,6 +52,8 @@ protocol FixedPageReaderContainer: AnyObject {
     func readerHideControlsForPageTurn() -> Bool
     func readerToggleControls()
     func readerShowTableOfContents()
+    /// 自定义点击区域里的「添加 / 取消书签」。
+    func readerToggleBookmark()
 }
 
 // MARK: - Zoom pieces shared by both layouts

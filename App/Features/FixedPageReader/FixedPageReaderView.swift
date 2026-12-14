@@ -54,6 +54,8 @@ final class FixedPageReaderState: ObservableObject {
     var onStopAutoScroll: (() -> Void)?
     /// 翻到了另一页（记阅读时长用）。
     var onPageChanged: (() -> Void)?
+    /// 自定义点击区域里的「添加 / 取消书签」（阅读页提供）。
+    var onToggleBookmark: (() -> Void)?
     /// 这一页记进书架、书签的标题（「章名 · 第 n 页」）。
     var pageTitle: ((Int) -> String)?
 
@@ -128,8 +130,10 @@ struct FixedPageReaderView: View {
         .onAppear {
             LegadoCrashLog.mark("固定页阅读器打开《\(book.name)》")
             activity.beginReading(book)
+            ReaderAutoResume.readerOpened(book)
             UIApplication.shared.isIdleTimerDisabled = keepScreenOn
             beginScreenSettings()
+            state.onToggleBookmark = { toggleBookmark() }
             state.onPageChanged = {
                 guard UserDefaults.standard.object(forKey: "enableReadRecord") as? Bool ?? true else { return }
                 let current = book
@@ -139,6 +143,8 @@ struct FixedPageReaderView: View {
         }
         .onDisappear {
             activity.cancelReading(book)
+            ReaderAutoResume.readerClosed(book)
+            state.onToggleBookmark = nil
             UIApplication.shared.isIdleTimerDisabled = false
             state.onStopAutoScroll?()
             // 朗读跟着这本书：关掉阅读页就停（不做文字阅读页那种后台接着读）。
@@ -871,6 +877,9 @@ struct FixedPageReaderSettingsView: View {
     @AppStorage("fixedPage.autoScrollButton") private var autoScrollButton = false
     @AppStorage("fixedPage.autoScrollButtonPosition") private var autoScrollButtonPosition = FixedPageAutoScrollButtonPosition.right.rawValue
     @AppStorage("fixedPage.tapBothSidesNextPage") private var tapBothSidesNextPage = false
+    @AppStorage("fixedPage.customTapZones") private var customTapZones = false
+    @AppStorage("fixedPage.tapZoneActions") private var tapZoneActions = ""
+    @AppStorage("readerAutoResume") private var autoResume = false
     // 墨卷：和文字阅读页「显示 › 屏幕设置」共用。
     @AppStorage("readerBrightness") private var brightness = 0.0
     @AppStorage("readerKeepScreenOn") private var keepScreenOn = false
@@ -941,15 +950,21 @@ struct FixedPageReaderSettingsView: View {
                 } footer: {
                     Text("关闭后，点一下会立即翻页或呼出菜单；双指缩放照常可用。所有书共用这个设置。")
                 }
-                if configuration.layout == .paged {
+                if configuration.layout == .paged && !customTapZones {
                     Section {
                         Toggle("点两侧都翻下一页", isOn: $tapBothSidesNextPage)
                     } footer: {
                         Text("关闭时按阅读方向点一侧翻上一页、另一侧翻下一页；打开后点左右两侧都翻到下一页，点中间呼出菜单。")
                     }
                 }
+                tapZoneSection
                 if configuration.layout == .continuousVerticalScroll {
                     autoScrollSection
+                }
+                Section {
+                    Toggle("自动接续阅读", isOn: $autoResume)
+                } footer: {
+                    Text("离开 App 时如果正在阅读，下次打开会直接回到那本书。和文字阅读页共用这个设置。")
                 }
             }
             .navigationTitle("阅读设置")
@@ -1020,6 +1035,36 @@ struct FixedPageReaderSettingsView: View {
             if #available(iOS 16.0, *) {
                 Toggle("原文字选取与识别", isOn: binding(\.isLiveTextEnabled))
             }
+        }
+    }
+
+    private var isRTL: Bool { configuration.progression == .rightToLeft }
+
+    /// 自定义点击区域（Yuedu「翻页区块编辑」）：九宫格每格选一个动作，中间固定是菜单。所有漫画、PDF 共用。
+    private var tapZoneSection: some View {
+        Section {
+            Toggle("自定义点击区域", isOn: Binding(get: { customTapZones }, set: { isOn in
+                // 第一次打开时从现在的布局开始改。
+                if isOn, tapZoneActions.isEmpty {
+                    tapZoneActions = FixedPageTapZones.encode(FixedPageTapZones.defaultActions(isRTL: isRTL))
+                }
+                customTapZones = isOn
+            }))
+            if customTapZones {
+                FixedPageTapZoneGrid(actions: Binding(
+                    get: { FixedPageTapZones.actions(from: tapZoneActions, isRTL: isRTL) },
+                    set: { tapZoneActions = FixedPageTapZones.encode($0) }
+                ))
+                Button("恢复默认布局") {
+                    tapZoneActions = FixedPageTapZones.encode(FixedPageTapZones.defaultActions(isRTL: isRTL))
+                }
+            }
+        } header: {
+            Text("点击区域")
+        } footer: {
+            Text(customTapZones
+                 ? "按屏幕上的位置设定，翻页模式和条漫模式通用（条漫里上一页 / 下一页是往上 / 往下滚一屏）。所有漫画和 PDF 共用。"
+                 : "打开后可以给屏幕九个区域分别设定翻页、换章、书签、目录等动作。")
         }
     }
 
@@ -1191,5 +1236,71 @@ private struct FixedPageDimmedWhileScrollingButtonStyle: ButtonStyle {
             .environment(\.colorScheme, .dark)
             .opacity(isDimmed && !configuration.isPressed ? 0.35 : 1)
             .animation(.easeOut(duration: 0.2), value: isDimmed)
+    }
+}
+
+/// 九宫格点击区域编辑（中间固定是菜单）。
+private struct FixedPageTapZoneGrid: View {
+    @Binding var actions: [Int]
+
+    var body: some View {
+        VStack(spacing: 6) {
+            ForEach(0..<3, id: \.self) { row in
+                HStack(spacing: 6) {
+                    ForEach(0..<3, id: \.self) { column in
+                        cell(row * 3 + column)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func cell(_ index: Int) -> some View {
+        VStack(spacing: 4) {
+            Text(FixedPageTapZones.zoneNames[index])
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            if index == 4 {
+                Text("菜单")
+                    .font(.caption.weight(.medium))
+                    .foregroundColor(ReadingTheme.accent)
+                    .frame(maxWidth: .infinity, minHeight: 28)
+            } else {
+                Menu {
+                    ForEach(FixedPageTapZones.choices, id: \.0) { choice in
+                        Button {
+                            var updated = actions
+                            if updated.indices.contains(index) { updated[index] = choice.0 }
+                            actions = updated
+                        } label: {
+                            if actions.indices.contains(index), actions[index] == choice.0 {
+                                Label(choice.1, systemImage: "checkmark")
+                            } else {
+                                Text(choice.1)
+                            }
+                        }
+                    }
+                } label: {
+                    Text(title(for: index))
+                        .font(.caption.weight(.medium))
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.8)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, minHeight: 28)
+                }
+                .menuStyle(.borderlessButton)
+                .accessibilityLabel("\(FixedPageTapZones.zoneNames[index])：\(title(for: index))")
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 64)
+        .padding(4)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.secondary.opacity(0.12)))
+    }
+
+    private func title(for index: Int) -> String {
+        guard actions.indices.contains(index) else { return "无动作" }
+        let code = actions[index]
+        return FixedPageTapZones.choices.first { $0.0 == code }?.1 ?? "无动作"
     }
 }
