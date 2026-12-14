@@ -63,9 +63,7 @@ struct ReaderImprovementsTests {
         let pdf = Book(bookUrl: "file:///tmp/LocalBooks/书.pdf", name: "书", author: "作者")
         let audio = Book(bookUrl: "file:///tmp/LocalBooks/书.m4b", name: "书", author: "作者")
         let online = Book(bookUrl: "https://source.test/1", name: "书", author: "作者", origin: "https://source.test")
-        var bookmark = Bookmark()
-        bookmark.bookName = "书"
-        bookmark.bookAuthor = "作者"
+        var bookmark = Bookmark(time: 1, bookName: "书", bookAuthor: "作者")
         // 旧书签没有格式：照旧按书名作者。
         #expect(bookmark.belongs(to: pdf) && bookmark.belongs(to: audio) && bookmark.belongs(to: online))
         bookmark.bookFormat = "pdf"
@@ -77,8 +75,7 @@ struct ReaderImprovementsTests {
     }
 
     @Test func bookmarkFormatSurvivesCoding() throws {
-        var bookmark = Bookmark()
-        bookmark.bookName = "书"
+        var bookmark = Bookmark(time: 2, bookName: "书")
         bookmark.bookFormat = "audio"
         let decoded = try JSONDecoder().decode(Bookmark.self, from: JSONEncoder().encode(bookmark))
         #expect(decoded.bookFormat == "audio")
