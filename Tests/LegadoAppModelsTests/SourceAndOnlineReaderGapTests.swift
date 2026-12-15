@@ -24,9 +24,11 @@ struct SourceAndOnlineReaderGapTests {
         #expect(decoded.first?.bookSourceGroup == "甲")
         #expect(decoded.first?.variableComment == "填写 token")
         let text = String(decoding: data, as: UTF8.self)
-        #expect(text.hasPrefix("["))
+        let isArray = text.hasPrefix("[")
+        #expect(isArray)
         // 网址里的斜杠不转义，方便别的阅读应用和人读。
-        #expect(text.contains("https://s1.example.test"))
+        let keepsSlashes = text.contains("https://s1.example.test")
+        #expect(keepsSlashes)
         // 导入器认得导出的文件。
         let inspected = try BookSourceImporter().inspect(data)
         #expect(inspected.sources.count + inspected.rejected.count == 2)
@@ -34,11 +36,13 @@ struct SourceAndOnlineReaderGapTests {
 
     @Test func exportTextUsesObjectForSingleSourceAndArrayForSeveral() throws {
         let single = try SourceLibraryModel.exportText([makeSource(1)])
-        #expect(single.hasPrefix("{"))
+        let isObject = single.hasPrefix("{")
+        #expect(isObject)
         let one = try JSONDecoder().decode(BookSource.self, from: Data(single.utf8))
         #expect(one.bookSourceName == "源1")
         let many = try SourceLibraryModel.exportText([makeSource(1), makeSource(2)])
-        #expect(many.hasPrefix("["))
+        let manyIsArray = many.hasPrefix("[")
+        #expect(manyIsArray)
     }
 
     @Test func exportFileNameDropsUnsafeCharacters() {
@@ -81,9 +85,11 @@ struct SourceAndOnlineReaderGapTests {
         let model = SourceLibraryModel.demo(sources: [makeSource(1), disabled])
         await model.load()
         await model.setAllEnabled(true)
-        #expect(model.sources.allSatisfy(\.enabled))
+        let allOn = model.sources.allSatisfy { $0.enabled }
+        #expect(allOn)
         await model.setAllEnabled(false)
-        #expect(model.sources.allSatisfy { !$0.enabled })
+        let allOff = model.sources.allSatisfy { !$0.enabled }
+        #expect(allOff)
     }
 
     @Test func batchDeleteRemovesOnlySelectedSources() async {
