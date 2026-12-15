@@ -17,7 +17,7 @@ public enum LegadoDatabaseError: Error, LocalizedError, Sendable {
 }
 
 public actor LegadoDatabase {
-    public static let schemaVersion: Int32 = 9
+    public static let schemaVersion: Int32 = 10
 
     // SQLite is opened with FULLMUTEX and every operational access remains
     // actor-isolated. `nonisolated(unsafe)` only permits closing the handle
@@ -187,6 +187,44 @@ public actor LegadoDatabase {
 
     public func loadBookmarks() throws -> [Bookmark] {
         try load("SELECT payload FROM bookmarks ORDER BY time", as: Bookmark.self)
+    }
+
+    /// 一本书的全部标注（按创建时间）。
+    public func loadAnnotations(bookURL: String) throws -> [BookAnnotation] {
+        try load("SELECT payload FROM annotations WHERE book_url = ? ORDER BY created, id", as: BookAnnotation.self, bindings: [bookURL])
+    }
+
+    /// 新增或更新一条标注（按 id）。
+    public func saveAnnotation(_ annotation: BookAnnotation) throws {
+        let statement = try prepare("INSERT OR REPLACE INTO annotations(id, book_url, created, payload) VALUES(?, ?, ?, ?)")
+        defer { sqlite3_finalize(statement) }
+        try bind(annotation.id, to: statement, at: 1)
+        try bind(annotation.bookUrl, to: statement, at: 2)
+        sqlite3_bind_int64(statement, 3, annotation.createdAt)
+        try bind(try encoder.encode(annotation), to: statement, at: 4)
+        try stepDone(statement)
+    }
+
+    public func deleteAnnotations(ids: [String]) throws {
+        guard !ids.isEmpty else { return }
+        try transaction {
+            let statement = try prepare("DELETE FROM annotations WHERE id = ?")
+            defer { sqlite3_finalize(statement) }
+            for id in ids {
+                sqlite3_reset(statement)
+                sqlite3_clear_bindings(statement)
+                try bind(id, to: statement, at: 1)
+                try stepDone(statement)
+            }
+        }
+    }
+
+    /// 书从书架删掉时一起删它的标注。
+    public func deleteAnnotations(bookURL: String) throws {
+        let statement = try prepare("DELETE FROM annotations WHERE book_url = ?")
+        defer { sqlite3_finalize(statement) }
+        try bind(bookURL, to: statement, at: 1)
+        try stepDone(statement)
     }
 
     public func loadBookGroups() throws -> [BookGroup] {
@@ -1093,6 +1131,26 @@ public actor LegadoDatabase {
                     CREATE UNIQUE INDEX IF NOT EXISTS books_name_author_online
                         ON books(name, author) WHERE substr(book_url, 1, 5) <> 'file:';
                     PRAGMA user_version = 9;
+                    """)
+                try execute(database, "COMMIT")
+            } catch {
+                try? execute(database, "ROLLBACK")
+                throw error
+            }
+        }
+        if version < 10 {
+            // 正文标注（高亮 / 底线 / 笔记）：一条一行，按书查。
+            try execute(database, "BEGIN IMMEDIATE")
+            do {
+                try execute(database, """
+                    CREATE TABLE IF NOT EXISTS annotations(
+                        id TEXT PRIMARY KEY NOT NULL,
+                        book_url TEXT NOT NULL,
+                        created INTEGER NOT NULL,
+                        payload BLOB NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS annotations_book_url ON annotations(book_url);
+                    PRAGMA user_version = 10;
                     """)
                 try execute(database, "COMMIT")
             } catch {

@@ -1,5 +1,7 @@
+import Combine
 import CoreText
 import UIKit
+import WebKit
 
 /// 自研 EPUB 阅读器（第 3、4 层的界面部分）：
 /// - 当前章同步排版后立即显示（不出加载圈），前后章在后台排版；
@@ -75,6 +77,8 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     private var clockTask: Task<Void, Never>?
     /// 各 spine 的正则高亮（按文字算，换排版不变；规则、主题明暗或文字变了清空）。
     private var decorationCache: [Int: [EPUBDecorationSpan]] = [:]
+    /// 各 spine 的标注在当前文字里找到的位置（标注变了、文字变了清空）。
+    private var annotationRangeCache: [Int: [(annotation: BookAnnotation, range: NSRange)]] = [:]
     /// TOC 里不是卷名的章节（页眉页脚「第 x 章 / 共 y 章」）。
     private lazy var readableChapters: [BookChapter] = chapters.filter { !$0.isVolume }
 
@@ -107,6 +111,7 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
         do {
             let publication = try EPUBPublication(url: url)
             self.publication = publication
+            EPUBAnnotationStore.shared.load(bookUrl: book.bookUrl)
             if let startPosition, publication.spine.indices.contains(startPosition.spine) {
                 anchor = EPUBReadingPosition(spine: startPosition.spine, offset: startPosition.offset)
                 anchorBase = startPosition.base
@@ -147,6 +152,8 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
         view.addGestureRecognizer(swipeUpGesture)
         longPressGesture.delegate = self
         view.addGestureRecognizer(longPressGesture)
+        NotificationCenter.default.addObserver(self, selector: #selector(annotationsDidChange(_:)),
+                                               name: EPUBAnnotationStore.didChange, object: nil)
         view.accessibilityIdentifier = "reader.epub"
         clockTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -170,6 +177,11 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         guard publication != nil, view.bounds.width > 40, view.bounds.height > 80 else { return }
+        if isFixedLayoutBook {
+            // 固定版式：不排版，一页一个 spine 文件整页显示。
+            if fixedCurrent == nil { showFixed(spine: anchor.spine, direction: 0) }
+            return
+        }
         let newGeometry = makeGeometry()
         if newGeometry != geometry || installedMode != style.pageAnimation {
             geometry = newGeometry
@@ -185,8 +197,13 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
         guard isViewLoaded, publication != nil else { return }
         view.backgroundColor = newStyle.backgroundColor
         swipeUpGesture.isEnabled = newStyle.swipeUpExit && newStyle.pageAnimation != 3
+        if isFixedLayoutBook {
+            for page in fixedPages.values { page.backgroundColor = newStyle.backgroundColor }
+            return
+        }
         if old.highlightKey != newStyle.highlightKey || old.textTransform != newStyle.textTransform {
             decorationCache.removeAll()
+            annotationRangeCache.removeAll()
         }
         if old.typesettingKey != newStyle.typesettingKey || old.chromeKey != newStyle.chromeKey || old.pageAnimation != newStyle.pageAnimation {
             geometry = makeGeometry()
@@ -246,12 +263,13 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
 
     /// 排版设置或页面大小变了：清掉旧排版，同步排当前章，回到锚点所在的页。
     private func relayout(force: Bool) {
-        guard let geometry else { return }
+        guard !isFixedLayoutBook, let geometry else { return }
         endSelection()
         let newTypesetting = makeTypesetting(geometry)
         if newTypesetting != typesetting {
             if newTypesetting.textTransform != typesetting?.textTransform {
                 decorationCache.removeAll()
+                annotationRangeCache.removeAll()
                 // 文字变了（替换规则、编辑正文）：先记下锚点在原文里的位置，重新排版后换算回来，停在同一个字。
                 if anchorBase == nil, let old = layouts[anchor.spine] { anchorBase = old.content.offsetMap.backward(anchor.offset) }
             }
@@ -522,6 +540,10 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     }
 
     private func report() {
+        if isFixedLayoutBook {
+            reportFixed()
+            return
+        }
         guard let layout = layouts[current.spine] else { return }
         let chapter = bookChapter(spine: current.spine, offset: anchor.offset, layout: layout)
         onLocation(stamped(anchor), chapter, current.page + 1, layout.pages.count, layout.fraction(ofPage: current.page))
@@ -572,12 +594,14 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     // MARK: - 对外操作（阅读页的进度条、目录、自动翻页）
 
     var chapterProgression: Double {
+        if isFixedLayoutBook { return 0 }
         guard let layout = layouts[current.spine] else { return 0 }
         if current.page == layout.pages.count - 1 && layout.pages.count > 1 { return 1 }
         return layout.fraction(ofPage: current.page)
     }
 
     var currentBookChapter: BookChapter? {
+        if isFixedLayoutBook { return bookChapter(spine: current.spine, offset: 0, anchors: [:]) }
         guard let layout = layouts[current.spine] else { return nil }
         return bookChapter(spine: current.spine, offset: anchor.offset, layout: layout)
     }
@@ -590,6 +614,13 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     }
 
     func go(toChapter index: Int) {
+        if isFixedLayoutBook {
+            if let publication, let path = chapters.first(where: { $0.index == index })?.resourceUrl,
+               let spine = publication.spineIndex(forPath: path) {
+                showFixed(spine: spine, direction: 0)
+            }
+            return
+        }
         guard let publication, let chapter = chapters.first(where: { $0.index == index }),
               let path = chapter.resourceUrl, let spine = publication.spineIndex(forPath: path),
               let layout = layout(for: spine) else { return }
@@ -598,6 +629,10 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     }
 
     func jump(to target: EPUBReadingPosition) {
+        if isFixedLayoutBook {
+            showFixed(spine: target.spine, direction: 0)
+            return
+        }
         let position = resolved(target)
         guard let layout = layout(for: position.spine) else { return }
         anchorBase = nil
@@ -614,6 +649,10 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
 
     func turn(_ direction: Int) {
         guard publication != nil else { return }
+        if isFixedLayoutBook {
+            turnFixed(direction)
+            return
+        }
         if style.pageAnimation == 3 {
             scrollByScreen(direction)
             return
@@ -663,7 +702,8 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     private func beginSlide(target: PageRef, direction: Int) {
         guard let currentPageView else { return }
         let incoming = makePageView(target)
-        let width = pageContainer.bounds.width
+        // 从右往左翻页：整套动画左右镜像（下一页从左边进来）。
+        let width = pageContainer.bounds.width * slideSign
         if style.pageAnimation == 1 {
             incoming.frame.origin.x = direction > 0 ? width : -width
             pageContainer.addSubview(incoming)
@@ -683,21 +723,25 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     private func updateSlide(translation: CGFloat) {
         guard let interactive, let currentPageView else { return }
         let width = pageContainer.bounds.width
-        let t = interactive.direction > 0 ? min(translation, 0) : max(translation, 0)
+        let sign = slideSign
+        // translation 已经按「从左往右翻」的方向换算过（见 handlePan），位置再按方向镜像。
+        let logical = translation
+        let t = interactive.direction > 0 ? min(logical, 0) : max(logical, 0)
         if style.pageAnimation == 1 {
-            currentPageView.frame.origin.x = t
-            interactive.incoming.frame.origin.x = t + (interactive.direction > 0 ? width : -width)
+            currentPageView.frame.origin.x = t * sign
+            interactive.incoming.frame.origin.x = (t + (interactive.direction > 0 ? width : -width)) * sign
         } else if interactive.direction > 0 {
-            currentPageView.frame.origin.x = t
+            currentPageView.frame.origin.x = t * sign
         } else {
-            interactive.incoming.frame.origin.x = -width + t
+            interactive.incoming.frame.origin.x = (-width + t) * sign
         }
     }
 
     private func finishSlide(commit: Bool, velocity: CGFloat, duration: TimeInterval = 0.25) {
         guard let interactive, let currentPageView else { return }
         isAnimating = true
-        let width = pageContainer.bounds.width
+        let width = pageContainer.bounds.width * slideSign
+        let edge: CGFloat = 12 * slideSign
         let direction = interactive.direction
         let incoming = interactive.incoming
         let mode = style.pageAnimation
@@ -706,9 +750,9 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
                 currentPageView.frame.origin.x = commit ? (direction > 0 ? -width : width) : 0
                 incoming.frame.origin.x = commit ? 0 : (direction > 0 ? width : -width)
             } else if direction > 0 {
-                currentPageView.frame.origin.x = commit ? -width - 12 : 0
+                currentPageView.frame.origin.x = commit ? -width - edge : 0
             } else {
-                incoming.frame.origin.x = commit ? 0 : -width - 12
+                incoming.frame.origin.x = commit ? 0 : -width - edge
             }
         }
         let target = interactive.target
@@ -744,9 +788,21 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
 
     private var panIgnored = false
 
+    /// 翻页动画的左右方向：从右往左翻页时镜像。
+    private var slideSign: CGFloat { style.rightToLeft ? -1 : 1 }
+
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
-        let translation = gesture.translation(in: pageContainer).x
-        let velocity = gesture.velocity(in: pageContainer).x
+        // 从右往左翻页：向右拖是下一页。下面都按「从左往右」的方向算。
+        let translation = gesture.translation(in: pageContainer).x * slideSign
+        let velocity = gesture.velocity(in: pageContainer).x * slideSign
+        if isFixedLayoutBook {
+            // 固定版式：松手时按拖动方向翻一页（不跟手）。
+            if gesture.state == .began, isMenuShown() { onMenu(false) }
+            if gesture.state == .ended, !isMenuShown(), abs(translation) > 24 || abs(velocity) > 300 {
+                turn(translation < 0 ? 1 : -1)
+            }
+            return
+        }
         switch gesture.state {
         case .began:
             panIgnored = false
@@ -785,7 +841,7 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         // 选字期间：触摸交给选字层（点空白结束选字、拖选择柄），不翻页、不弹阅读菜单、不再长按。
         if selectionOverlay != nil { return false }
-        if gestureRecognizer === longPressGesture { return onLongPressText != nil && !isMenuShown() }
+        if gestureRecognizer === longPressGesture { return onLongPressText != nil && !isMenuShown() && !isFixedLayoutBook }
         if gestureRecognizer === panGesture {
             let velocity = panGesture.velocity(in: view)
             return abs(velocity.x) > abs(velocity.y)
@@ -818,10 +874,17 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
         let row = min(max(Int(point.y / max(bounds.height / 3, 1)), 0), 2)
         let actions = clickActions()
         let index = row * 3 + column
-        let action = index == 4 ? 0 : (actions.indices.contains(index) ? actions[index] : 0)
+        var action = index == 4 ? 0 : (actions.indices.contains(index) ? actions[index] : 0)
+        // 从右往左翻页：点击区域的「下一页」「上一页」对调（左边是下一页）。
+        if style.rightToLeft, style.pageAnimation != 3, action == 1 || action == 2 { action = action == 1 ? 2 : 1 }
         let hit = hitTest(at: point)
         if let link = hit.link {
             open(link)
+            return
+        }
+        if let annotated = annotationHit(at: point) {
+            // 轻点高亮 / 底线：选中这条标注，弹出菜单（换颜色、笔记、删除标注）。
+            beginSelection(in: annotated.pageView, range: annotated.range)
             return
         }
         if let image = hit.image, action == 0 || image.fullPage == false && column == 1 {
@@ -891,6 +954,26 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
             guard let self else { return }
             self.present(UIReferenceLibraryViewController(term: word), animated: true)
         }
+        overlay.existingAnnotation = { [weak self, weak pageView] range in
+            guard let self, let spine = pageView?.layout?.spineIndex else { return nil }
+            let items = self.annotations(overlapping: range, spine: spine)
+            return (items.first(where: { $0.range == range }) ?? items.first)?.annotation
+        }
+        overlay.onAnnotate = { [weak self, weak pageView] range, style, color in
+            guard let self, let pageView else { return }
+            self.endSelection()
+            self.annotate(range: range, in: pageView, style: style, color: color)
+        }
+        overlay.onNote = { [weak self, weak pageView] range in
+            guard let self, let pageView else { return }
+            self.endSelection()
+            self.editNote(range: range, in: pageView)
+        }
+        overlay.onRemoveAnnotation = { [weak self, weak pageView] range in
+            guard let self, let pageView else { return }
+            self.endSelection()
+            self.removeAnnotations(range: range, in: pageView)
+        }
         overlay.onShare = { [weak self] word, rect in
             guard let self else { return }
             let activity = UIActivityViewController(activityItems: [word], applicationActivities: nil)
@@ -937,6 +1020,250 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
         }
         if style.pageAnimation == 2 { return (pageController?.viewControllers?.first as? EPUBPageHostController)?.pageView }
         return currentPageView
+    }
+
+    // MARK: - 固定版式（rendition:layout = pre-paginated）
+
+    /// 整本书按固定版式显示（见 EPUBPublication.isFixedLayout）。流式书不受影响。
+    private var isFixedLayoutBook: Bool { publication?.isFixedLayout == true }
+    private var fixedPages: [Int: EPUBFixedPageView] = [:]
+    private var fixedCurrent: EPUBFixedPageView?
+    private var fixedConfiguration: WKWebViewConfiguration?
+
+    private func fixedPage(_ spine: Int) -> EPUBFixedPageView? {
+        guard let publication, publication.spine.indices.contains(spine) else { return nil }
+        if let page = fixedPages[spine] { return page }
+        let configuration = fixedConfiguration ?? EPUBFixedPageView.configuration(publication: publication)
+        fixedConfiguration = configuration
+        let page = EPUBFixedPageView(publication: publication, spine: spine, configuration: configuration,
+                                     frame: pageContainer.bounds, background: style.backgroundColor)
+        page.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        page.isHidden = true
+        pageContainer.addSubview(page)
+        fixedPages[spine] = page
+        return page
+    }
+
+    /// 显示一页（direction：1 下一页、-1 上一页、0 直接换）。前后各一页提前加载。
+    private func showFixed(spine requested: Int, direction: Int) {
+        guard let publication, !publication.spine.isEmpty else { return }
+        let spine = min(max(requested, 0), publication.spine.count - 1)
+        guard let incoming = fixedPage(spine) else { return }
+        let outgoing = fixedCurrent
+        current = PageRef(spine: spine, page: 0)
+        anchor = EPUBReadingPosition(spine: spine, offset: 0)
+        anchorBase = nil
+        fixedCurrent = incoming
+        incoming.isHidden = false
+        pageContainer.bringSubviewToFront(incoming)
+        if let outgoing, outgoing !== incoming, direction != 0, style.pageAnimation != 4 {
+            let shift = pageContainer.bounds.width * slideSign * CGFloat(direction)
+            incoming.transform = CGAffineTransform(translationX: shift, y: 0)
+            isAnimating = true
+            let animations: @MainActor @Sendable () -> Void = {
+                incoming.transform = .identity
+                outgoing.transform = CGAffineTransform(translationX: -shift, y: 0)
+            }
+            Task { @MainActor in
+                await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                    UIView.animate(withDuration: 0.25, delay: 0, options: [.curveEaseOut], animations: animations) { _ in done.resume() }
+                }
+                outgoing.transform = .identity
+                if self.fixedCurrent !== outgoing { outgoing.isHidden = true }
+                self.isAnimating = false
+                self.trimFixedPages()
+            }
+        } else {
+            if let outgoing, outgoing !== incoming { outgoing.isHidden = true }
+            trimFixedPages()
+        }
+        report()
+        for neighbor in [spine + 1, spine - 1] { _ = fixedPage(neighbor) }
+    }
+
+    private func turnFixed(_ direction: Int) {
+        guard !isAnimating, let publication else { return }
+        let target = current.spine + direction
+        guard publication.spine.indices.contains(target) else { return }
+        showFixed(spine: target, direction: direction)
+    }
+
+    /// 只留当前页和前后各一页（每页是一个网页视图）。
+    private func trimFixedPages() {
+        for (spine, page) in fixedPages where abs(spine - current.spine) > 1 {
+            page.removeFromSuperview()
+            fixedPages[spine] = nil
+        }
+    }
+
+    private func reportFixed() {
+        guard publication != nil else { return }
+        let chapter = bookChapter(spine: current.spine, offset: 0, anchors: [:])
+        onLocation(anchor, chapter, 1, 1, 0)
+    }
+
+    // MARK: - 标注
+
+    @objc private func annotationsDidChange(_ notification: Notification) {
+        guard (notification.object as? String) == book.bookUrl else { return }
+        annotationRangeCache.removeAll()
+        refreshVisiblePages()
+    }
+
+    /// 本 spine 的标注和它们在当前显示文字里的位置：先按原文偏移换算出大概位置，再按原句和上下文找准。
+    private func resolvedAnnotations(for spine: Int) -> [(annotation: BookAnnotation, range: NSRange)] {
+        if let cached = annotationRangeCache[spine] { return cached }
+        guard let publication, publication.spine.indices.contains(spine), let layout = layouts[spine] else { return [] }
+        let store = EPUBAnnotationStore.shared
+        guard store.bookUrl == book.bookUrl else { return [] }
+        let items = store.annotations(path: publication.spine[spine].path, spine: spine)
+        var result: [(annotation: BookAnnotation, range: NSRange)] = []
+        if !items.isEmpty {
+            let text = layout.content.text
+            let map = layout.content.offsetMap
+            for annotation in items {
+                let hint = annotation.baseStart.map { map.forward($0) } ?? annotation.start
+                if let range = BookAnnotationAnchor.locate(annotation, in: text, hint: hint) {
+                    result.append((annotation, range))
+                }
+            }
+        }
+        if annotationRangeCache.count > 12 { annotationRangeCache.removeAll() }
+        annotationRangeCache[spine] = result
+        return result
+    }
+
+    private static func span(for annotation: BookAnnotation, range: NSRange) -> EPUBDecorationSpan {
+        let color = annotation.color.uiColor
+        var span = EPUBDecorationSpan(range: range, color: nil)
+        switch annotation.style {
+        case .highlight:
+            span.fill = color.withAlphaComponent(0.3)
+            if annotation.trimmedNote != nil {
+                // 有笔记的高亮：底下再加一道虚线，看得出这里写过笔记。
+                span.underline = color
+                span.dashed = true
+            }
+        case .underline:
+            span.underline = color
+            span.underlineWidth = 1.6
+            span.dashed = false
+        }
+        return span
+    }
+
+    /// 和这段文字有重叠的标注（菜单里「删除标注」「编辑笔记」针对的那一条）。
+    private func annotations(overlapping range: NSRange, spine: Int) -> [(annotation: BookAnnotation, range: NSRange)] {
+        resolvedAnnotations(for: spine).filter { item in
+            NSIntersectionRange(item.range, range).length > 0
+                || (range.length == 0 && NSLocationInRange(range.location, item.range))
+        }
+    }
+
+    /// 轻点到标注上：选中整条标注并弹出菜单（改颜色、笔记、删除）。
+    private func annotationHit(at point: CGPoint) -> (pageView: EPUBPageView, range: NSRange)? {
+        guard let pageView = visiblePageView(at: point), pageView.supportsSelection, let layout = pageView.layout,
+              let index = pageView.characterIndex(at: view.convert(point, to: pageView)) else { return nil }
+        let items = resolvedAnnotations(for: layout.spineIndex)
+        guard let hit = items.last(where: { NSLocationInRange(index, $0.range) }) else { return nil }
+        return (pageView, hit.range)
+    }
+
+    private func makeAnnotation(range: NSRange, layout: EPUBChapterLayout, style: BookAnnotation.Style,
+                                color: BookAnnotation.Color, note: String?) -> BookAnnotation? {
+        guard let publication, publication.spine.indices.contains(layout.spineIndex) else { return nil }
+        let text = layout.content.text
+        let ns = text as NSString
+        guard range.length > 0, NSMaxRange(range) <= ns.length else { return nil }
+        let quote = ns.substring(with: range)
+        let context = BookAnnotationAnchor.context(of: range, in: text)
+        let chapter = bookChapter(spine: layout.spineIndex, offset: range.location, layout: layout)
+        let map = layout.content.offsetMap
+        return BookAnnotation(
+            bookUrl: book.bookUrl, bookName: book.name, bookAuthor: book.author,
+            chapterHref: publication.spine[layout.spineIndex].path, spineIndex: layout.spineIndex,
+            chapterIndex: chapter?.index ?? 0, chapterName: chapter?.title ?? layout.content.title,
+            start: range.location, length: range.length,
+            baseStart: map.backward(range.location), baseEnd: map.backward(NSMaxRange(range)),
+            text: quote, prefix: context.prefix, suffix: context.suffix,
+            style: style, color: color, note: note
+        )
+    }
+
+    /// 选中文字「高亮」「底线」：选区正好是一条已有标注时改它的样式 / 颜色；否则新建一条，
+    /// 被新标注整个盖住的旧标注合并进来（它们的笔记接在新标注的笔记里，不丢）。
+    private func annotate(range: NSRange, in pageView: EPUBPageView, style: BookAnnotation.Style, color: BookAnnotation.Color?) {
+        guard let layout = pageView.layout else { return }
+        let store = EPUBAnnotationStore.shared
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        let overlapping = annotations(overlapping: range, spine: layout.spineIndex)
+        if let same = overlapping.first(where: { $0.range == range }) {
+            var updated = same.annotation
+            updated.style = style
+            if let color { updated.color = color }
+            updated.updatedAt = now
+            store.save(updated)
+        } else {
+            let covered = overlapping.filter { NSEqualRanges(NSIntersectionRange($0.range, range), $0.range) }.map(\.annotation)
+            let notes = covered.compactMap(\.trimmedNote)
+            let lastColor = covered.last?.color ?? EPUBAnnotationStore.lastColor
+            guard let created = makeAnnotation(range: range, layout: layout, style: style, color: color ?? lastColor,
+                                               note: notes.isEmpty ? nil : notes.joined(separator: "\n")) else { return }
+            store.delete(ids: covered.map(\.id))
+            store.save(created)
+        }
+        if let color { EPUBAnnotationStore.lastColor = color }
+    }
+
+    /// 「笔记」：给选中的文字写笔记（已有标注时编辑它的笔记，没有时新建一条带笔记的高亮）。
+    private func editNote(range: NSRange, in pageView: EPUBPageView) {
+        guard let layout = pageView.layout else { return }
+        let spine = layout.spineIndex
+        let existing = annotations(overlapping: range, spine: spine).first(where: { $0.range == range })
+            ?? annotations(overlapping: range, spine: spine).first
+        let quote = ((layout.content.text as NSString).substring(with: NSIntersectionRange(range, NSRange(location: 0, length: layout.content.length))))
+            .replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let alert = UIAlertController(title: existing?.annotation.trimmedNote == nil ? "写笔记" : "编辑笔记",
+                                      message: String(quote.prefix(80)), preferredStyle: .alert)
+        alert.addTextField { field in
+            field.placeholder = "笔记内容"
+            field.text = existing?.annotation.note
+            field.clearButtonMode = .whileEditing
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self, weak alert] _ in
+            guard let self else { return }
+            let raw = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let note = raw.isEmpty ? nil : raw
+            let store = EPUBAnnotationStore.shared
+            if var updated = existing?.annotation {
+                updated.note = note
+                updated.updatedAt = Int64(Date().timeIntervalSince1970 * 1_000)
+                store.save(updated)
+            } else if let note,
+                      let created = self.makeAnnotation(range: range, layout: layout, style: .highlight,
+                                                        color: EPUBAnnotationStore.lastColor, note: note) {
+                store.save(created)
+            }
+        })
+        present(alert, animated: true)
+    }
+
+    private func removeAnnotations(range: NSRange, in pageView: EPUBPageView) {
+        guard let layout = pageView.layout else { return }
+        let ids = annotations(overlapping: range, spine: layout.spineIndex).map(\.annotation.id)
+        EPUBAnnotationStore.shared.delete(ids: ids)
+    }
+
+    /// 书签列表「重点」里点一条标注：跳到它所在的页。
+    func jump(to annotation: BookAnnotation) {
+        guard let publication else { return }
+        let spine = publication.spineIndex(forPath: annotation.chapterHref)
+            ?? (publication.spine.indices.contains(annotation.spineIndex) ? annotation.spineIndex : nil)
+        guard let spine, let layout = layout(for: spine) else { return }
+        let hint = annotation.baseStart.map { layout.content.offsetMap.forward($0) } ?? annotation.start
+        let offset = BookAnnotationAnchor.locate(annotation, in: layout.content.text, hint: hint)?.location ?? hint
+        jump(to: EPUBReadingPosition(spine: spine, offset: min(max(offset, 0), max(layout.content.length - 1, 0))))
     }
 
     // MARK: - 页眉页脚编辑、编辑正文
@@ -1048,13 +1375,16 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
 
     /// 本 spine 的正则高亮（第一次画到这一章时按文字算一次）。
     private func decorations(for spine: Int) -> [EPUBDecorationSpan] {
-        guard let decorationProvider, spine >= 0 else { return [] }
-        if let cached = decorationCache[spine] { return cached }
-        guard let layout = layouts[spine] else { return [] }
+        guard spine >= 0 else { return [] }
+        // 标注（高亮底色、底线）先画，正则高亮的文字颜色、下划线画在上面。
+        let notes = resolvedAnnotations(for: spine).map { Self.span(for: $0.annotation, range: $0.range) }
+        guard let decorationProvider else { return notes }
+        if let cached = decorationCache[spine] { return notes + cached }
+        guard let layout = layouts[spine] else { return notes }
         let spans = decorationProvider(layout.content.text)
         if decorationCache.count > 12 { decorationCache.removeAll() }
         decorationCache[spine] = spans
-        return spans
+        return notes + spans
     }
 
     func setSpeechHighlight(spine: Int, range: NSRange?) {
@@ -1172,6 +1502,7 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
 
     /// 这个位置在不在当前显示的这一页上。
     func isOnCurrentPage(spine: Int, offset: Int) -> Bool {
+        if isFixedLayoutBook { return spine == current.spine }
         guard spine == current.spine, let layout = layouts[spine] else { return false }
         return layout.pageIndex(forOffset: offset) == current.page
     }
@@ -1264,6 +1595,7 @@ final class EPUBNativeReaderController: UIViewController, UIPageViewControllerDa
 
     /// 这个位置是否在当前显示的这一页上（书签按钮的状态）。
     func isOnCurrentPage(_ saved: EPUBReadingPosition) -> Bool {
+        if isFixedLayoutBook { return saved.spine == current.spine }
         let position = resolved(saved)
         guard position.spine == current.spine, let layout = layouts[current.spine], layout.pages.indices.contains(current.page) else { return false }
         return NSLocationInRange(position.offset, layout.pages[current.page].range)
@@ -1532,6 +1864,12 @@ final class EPUBTextSelectionOverlay: UIView {
     var onReplace: ((String, String) -> Void)?
     var onLookup: ((String) -> Void)?
     var onShare: ((String, CGRect) -> Void)?
+    /// 和选区重叠的标注（有就显示「删除标注」「编辑笔记」）。
+    var existingAnnotation: ((NSRange) -> BookAnnotation?)?
+    /// 高亮 / 底线：样式和颜色（nil 表示沿用原来的颜色 / 上次的颜色）。
+    var onAnnotate: ((NSRange, BookAnnotation.Style, BookAnnotation.Color?) -> Void)?
+    var onNote: ((NSRange) -> Void)?
+    var onRemoveAnnotation: ((NSRange) -> Void)?
 
     private let highlight = CAShapeLayer()
     private let startHandle = Handle(isStart: true)
@@ -1686,7 +2024,15 @@ final class EPUBTextSelectionOverlay: UIView {
         } else {
             _ = becomeFirstResponder()
             let menu = UIMenuController.shared
-            menu.menuItems = [
+            var items = [
+                UIMenuItem(title: "高亮", action: #selector(epubHighlight(_:))),
+                UIMenuItem(title: "底线", action: #selector(epubUnderline(_:))),
+                UIMenuItem(title: "笔记", action: #selector(epubNote(_:))),
+            ]
+            if existingAnnotation?(range) != nil {
+                items.append(UIMenuItem(title: "删除标注", action: #selector(epubRemoveAnnotation(_:))))
+            }
+            menu.menuItems = items + [
                 UIMenuItem(title: "拷贝", action: #selector(epubCopy(_:))),
                 UIMenuItem(title: "替换", action: #selector(epubReplace(_:))),
                 UIMenuItem(title: "查询", action: #selector(epubLookup(_:))),
@@ -1706,7 +2052,28 @@ final class EPUBTextSelectionOverlay: UIView {
 
     /// 菜单里的几项（iOS 16 起的编辑菜单用）。
     func menuActions() -> [UIMenuElement] {
-        [
+        let existing = existingAnnotation?(range)
+        let colors: [UIMenuElement] = BookAnnotation.Color.allCases.map { color in
+            UIAction(title: color.title, image: color.swatch,
+                     state: existing?.style == .highlight && existing?.color == color ? .on : .off) { [weak self] _ in
+                self?.annotate(.highlight, color: color)
+            }
+        }
+        var annotationItems: [UIMenuElement] = [
+            UIMenu(title: "高亮", image: UIImage(systemName: "highlighter"), children: colors),
+            UIAction(title: "底线", image: UIImage(systemName: "underline")) { [weak self] _ in
+                self?.annotate(.underline, color: existing?.color)
+            },
+            UIAction(title: existing?.trimmedNote == nil ? "笔记" : "编辑笔记", image: UIImage(systemName: "note.text")) { [weak self] _ in
+                self?.epubNote(nil)
+            },
+        ]
+        if existing != nil {
+            annotationItems.append(UIAction(title: "删除标注", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
+                self?.epubRemoveAnnotation(nil)
+            })
+        }
+        return annotationItems + [
             UIAction(title: "拷贝", image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in self?.epubCopy(nil) },
             UIAction(title: "替换", image: UIImage(systemName: "arrow.left.arrow.right")) { [weak self] _ in self?.epubReplace(nil) },
             UIAction(title: "查询", image: UIImage(systemName: "character.book.closed")) { [weak self] _ in self?.epubLookup(nil) },
@@ -1717,7 +2084,37 @@ final class EPUBTextSelectionOverlay: UIView {
     override var canBecomeFirstResponder: Bool { true }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        [#selector(epubCopy(_:)), #selector(epubReplace(_:)), #selector(epubLookup(_:)), #selector(epubShare(_:))].contains(action)
+        if action == #selector(epubRemoveAnnotation(_:)) { return existingAnnotation?(range) != nil }
+        let actions = [
+            #selector(epubCopy(_:)), #selector(epubReplace(_:)), #selector(epubLookup(_:)), #selector(epubShare(_:)),
+            #selector(epubHighlight(_:)), #selector(epubUnderline(_:)), #selector(epubNote(_:)),
+        ]
+        return actions.contains(action)
+    }
+
+    private func annotate(_ style: BookAnnotation.Style, color: BookAnnotation.Color?) {
+        let selected = range
+        guard selected.length > 0 else { onDismiss?(); return }
+        onAnnotate?(selected, style, color)
+    }
+
+    /// iOS 15 的菜单：「高亮」用上次的颜色（已有高亮时沿用它的颜色）。
+    @objc func epubHighlight(_ sender: Any?) {
+        annotate(.highlight, color: existingAnnotation?(range)?.color ?? EPUBAnnotationStore.lastColor)
+    }
+
+    @objc func epubUnderline(_ sender: Any?) {
+        annotate(.underline, color: existingAnnotation?(range)?.color)
+    }
+
+    @objc func epubNote(_ sender: Any?) {
+        let selected = range
+        guard selected.length > 0 else { onDismiss?(); return }
+        onNote?(selected)
+    }
+
+    @objc func epubRemoveAnnotation(_ sender: Any?) {
+        onRemoveAnnotation?(range)
     }
 
     @objc func epubCopy(_ sender: Any?) {
@@ -1807,5 +2204,235 @@ final class EPUBEditMenuDriver: NSObject, @preconcurrency UIEditMenuInteractionD
     func editMenuInteraction(_ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration,
                              suggestedActions: [UIMenuElement]) -> UIMenu? {
         UIMenu(children: owner?.menuActions() ?? [])
+    }
+}
+
+// MARK: - 标注（高亮 / 底线 / 笔记）
+
+/// 当前打开的书的标注：阅读器画标注、书签列表「重点」分栏都读这里；改动先改内存再按顺序写进数据库。
+@MainActor
+final class EPUBAnnotationStore: ObservableObject {
+    static let shared = EPUBAnnotationStore()
+    /// 标注有变（载入完、增删改）：object 是书的 bookUrl。
+    static let didChange = Notification.Name("legado.epub.annotations.didChange")
+
+    @Published private(set) var bookUrl: String?
+    @Published private(set) var annotations: [BookAnnotation] = []
+    private var database: LegadoDatabase?
+    private var databaseOpened = false
+    private var loadGeneration = 0
+    private var writeTask: Task<Void, Never>?
+
+    private func openDatabase() -> LegadoDatabase? {
+        if !databaseOpened {
+            databaseOpened = true
+            database = try? LegadoDatabase(url: LegadoDatabase.defaultURL())
+        }
+        return database
+    }
+
+    /// 打开一本书时载入它的标注（同一本书已载入时不重复读）。
+    func load(bookUrl: String) {
+        guard bookUrl != self.bookUrl else { return }
+        self.bookUrl = bookUrl
+        annotations = []
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        guard let database = openDatabase() else { return }
+        let pending = writeTask
+        Task { @MainActor [weak self] in
+            await pending?.value
+            let loaded = (try? await database.loadAnnotations(bookURL: bookUrl)) ?? []
+            guard let self, self.loadGeneration == generation else { return }
+            self.annotations = BookAnnotation.sorted(loaded)
+            NotificationCenter.default.post(name: Self.didChange, object: bookUrl)
+        }
+    }
+
+    /// 本书某个章节文件里的标注。
+    func annotations(path: String, spine: Int) -> [BookAnnotation] {
+        annotations.filter { $0.chapterHref.isEmpty ? $0.spineIndex == spine : $0.chapterHref == path }
+    }
+
+    func save(_ annotation: BookAnnotation) {
+        guard annotation.bookUrl == bookUrl else { return }
+        var updated = annotations.filter { $0.id != annotation.id }
+        updated.append(annotation)
+        annotations = BookAnnotation.sorted(updated)
+        NotificationCenter.default.post(name: Self.didChange, object: annotation.bookUrl)
+        write { try await $0.saveAnnotation(annotation) }
+    }
+
+    func delete(ids: [String]) {
+        guard !ids.isEmpty, let bookUrl else { return }
+        let removed = Set(ids)
+        annotations.removeAll { removed.contains($0.id) }
+        NotificationCenter.default.post(name: Self.didChange, object: bookUrl)
+        write { try await $0.deleteAnnotations(ids: ids) }
+    }
+
+    /// 写数据库：一次一条，按改动的先后顺序。
+    private func write(_ operation: @escaping @Sendable (LegadoDatabase) async throws -> Void) {
+        guard let database = openDatabase() else { return }
+        let previous = writeTask
+        writeTask = Task {
+            await previous?.value
+            try? await operation(database)
+        }
+    }
+
+    /// 选中文字「高亮」上一次用的颜色（iOS 15 的菜单只有一个「高亮」，用这个颜色）。
+    static var lastColor: BookAnnotation.Color {
+        get { BookAnnotation.Color(rawValue: UserDefaults.standard.string(forKey: "legado.annotation.color") ?? "") ?? .yellow }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "legado.annotation.color") }
+    }
+}
+
+extension BookAnnotation.Color {
+    var uiColor: UIColor {
+        let rgb = self.rgb
+        return UIColor(red: CGFloat(rgb.red), green: CGFloat(rgb.green), blue: CGFloat(rgb.blue), alpha: 1)
+    }
+
+    /// 菜单里的色块。
+    var swatch: UIImage? {
+        UIImage(systemName: "circle.fill")?.withTintColor(uiColor, renderingMode: .alwaysOriginal)
+    }
+}
+
+// MARK: - 固定版式页面
+
+/// 固定版式 EPUB 的一页：WKWebView 按这一页自己的大小（viewport）排版，再整页缩放到屏幕里居中显示，不重新排版。
+/// 书里的资源经 `legado-epub://book/<路径>` 从压缩包里直接读（不解压到磁盘）。页面不接触摸，翻页、菜单由阅读器处理。
+@MainActor
+final class EPUBFixedPageView: UIView {
+    static let scheme = "legado-epub"
+
+    let spine: Int
+    private let webView: WKWebView
+    /// 页面大小（CSS 像素）；书里没写时按视图大小。
+    private let pageSize: CGSize?
+    private let documentPath: String?
+    private var loadedFit: CGSize = .zero
+
+    static func configuration(publication: EPUBPublication) -> WKWebViewConfiguration {
+        let configuration = WKWebViewConfiguration()
+        configuration.setURLSchemeHandler(EPUBFixedSchemeHandler(publication: publication), forURLScheme: scheme)
+        configuration.suppressesIncrementalRendering = true
+        configuration.mediaTypesRequiringUserActionForPlayback = .all
+        return configuration
+    }
+
+    /// 书里一个文件的地址（路径逐段转义）。
+    static func url(for path: String, fit: CGSize? = nil) -> URL? {
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = "book"
+        components.path = "/" + path
+        if let fit {
+            components.queryItems = [URLQueryItem(name: "fit", value: "\(Int(fit.width.rounded()))x\(Int(fit.height.rounded()))")]
+        }
+        return components.url
+    }
+
+    init(publication: EPUBPublication, spine: Int, configuration: WKWebViewConfiguration, frame: CGRect, background: UIColor) {
+        self.spine = spine
+        pageSize = publication.fixedPageSize(spine: spine)
+        documentPath = publication.spine.indices.contains(spine) ? publication.spine[spine].path : nil
+        webView = WKWebView(frame: .zero, configuration: configuration)
+        super.init(frame: frame)
+        backgroundColor = background
+        isUserInteractionEnabled = false
+        clipsToBounds = true
+        webView.isOpaque = false
+        webView.backgroundColor = .white
+        webView.scrollView.isScrollEnabled = false
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.bounces = false
+        webView.isUserInteractionEnabled = false
+        addSubview(webView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    /// 页面缩放到视图里的大小（保持比例，整页可见）。
+    static func fittedSize(page: CGSize, in bounds: CGSize) -> CGSize {
+        guard page.width > 0, page.height > 0, bounds.width > 0, bounds.height > 0 else { return bounds }
+        let scale = min(bounds.width / page.width, bounds.height / page.height)
+        return CGSize(width: floor(page.width * scale), height: floor(page.height * scale))
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.width > 1, bounds.height > 1 else { return }
+        let fit = Self.fittedSize(page: pageSize ?? bounds.size, in: bounds.size)
+        webView.frame = CGRect(x: floor((bounds.width - fit.width) / 2), y: floor((bounds.height - fit.height) / 2),
+                               width: fit.width, height: fit.height)
+        // 大小变了（转屏）：按新大小重新载入，页面按新的缩放排。
+        guard fit != loadedFit, let documentPath else { return }
+        loadedFit = fit
+        if let url = Self.url(for: documentPath, fit: fit) { webView.load(URLRequest(url: url)) }
+    }
+}
+
+/// 从 EPUB 压缩包里读页面和资源给 WKWebView。页面文件（带 fit 参数的请求）换上按屏幕缩放的 viewport。
+@MainActor
+final class EPUBFixedSchemeHandler: NSObject, @preconcurrency WKURLSchemeHandler {
+    private let publication: EPUBPublication
+
+    init(publication: EPUBPublication) {
+        self.publication = publication
+    }
+
+    func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
+        guard let url = urlSchemeTask.request.url, let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            urlSchemeTask.didFailWithError(URLError(.badURL))
+            return
+        }
+        var path = components.path
+        if path.hasPrefix("/") { path.removeFirst() }
+        guard var data = try? publication.data(at: path) else {
+            urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
+            return
+        }
+        let mimeType = Self.mimeType(path: path, manifest: publication.manifestItem(path: path)?.mediaType)
+        if let fit = components.queryItems?.first(where: { $0.name == "fit" })?.value,
+           let html = try? publication.text(at: path) {
+            let parts = fit.split(separator: "x").compactMap { Double($0) }
+            if parts.count == 2 {
+                let page = EPUBRenditionParser.pageSize(html: html) ?? publication.metadata.viewport
+                    ?? CGSize(width: parts[0], height: parts[1])
+                data = Data(EPUBRenditionParser.fittingViewport(html: html, page: page,
+                                                               fit: CGSize(width: parts[0], height: parts[1])).utf8)
+            }
+        }
+        let response = URLResponse(url: url, mimeType: mimeType, expectedContentLength: data.count,
+                                   textEncodingName: mimeType.contains("html") || mimeType.hasPrefix("text/") ? "utf-8" : nil)
+        urlSchemeTask.didReceive(response)
+        urlSchemeTask.didReceive(data)
+        urlSchemeTask.didFinish()
+    }
+
+    func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {}
+
+    private static func mimeType(path: String, manifest: String?) -> String {
+        if let manifest, !manifest.isEmpty { return manifest }
+        switch (path as NSString).pathExtension.lowercased() {
+        case "xhtml", "xht": return "application/xhtml+xml"
+        case "html", "htm": return "text/html"
+        case "css": return "text/css"
+        case "js": return "text/javascript"
+        case "svg": return "image/svg+xml"
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "otf": return "font/otf"
+        case "ttf": return "font/ttf"
+        case "woff": return "font/woff"
+        case "woff2": return "font/woff2"
+        default: return "application/octet-stream"
+        }
     }
 }

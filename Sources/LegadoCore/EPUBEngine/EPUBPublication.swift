@@ -25,6 +25,8 @@ public struct EPUBSpineItem: Sendable, Equatable {
     public let linear: Bool
     /// 压缩前的字节数，用来不排版整本书就估算全书进度。
     public let byteSize: Int
+    /// 这一页是固定版式（OPF 全书 rendition:layout = pre-paginated，或 itemref 上单独声明）。
+    public var prePaginated = false
 }
 
 public struct EPUBTOCEntry: Sendable, Equatable {
@@ -42,6 +44,183 @@ public struct EPUBPublicationMetadata: Sendable, Equatable {
     public var summary = ""
     /// spine 上声明 page-progression-direction="rtl"（多见于日文竖排书）。
     public var rightToLeft = false
+    /// 全书固定版式：`<meta property="rendition:layout">pre-paginated</meta>`，
+    /// 或旧式的 `<meta name="fixed-layout" content="true"/>`、iBooks display-options 的 fixed-layout。
+    public var fixedLayout = false
+    /// OPF 声明的页面大小（`rendition:viewport`，或 `<meta name="original-resolution" content="1072x1448"/>`）。
+    public var viewport: CGSize?
+    /// Kindle 式的 `<meta name="primary-writing-mode" content="vertical-rl"/>`。
+    public var primaryWritingMode = ""
+}
+
+/// OPF 里固定版式、排版方向相关的声明（纯解析，单独拿出来便于测试）。
+public enum EPUBRenditionParser {
+    /// 全书的 rendition:layout（EPUB3 meta property，或旧式 meta name）：pre-paginated 返回 true。
+    static func globalFixedLayout(metas: [(property: String?, name: String?, content: String?, text: String)]) -> Bool {
+        for meta in metas {
+            let property = (meta.property ?? "").lowercased()
+            let name = (meta.name ?? "").lowercased()
+            let value = (meta.content ?? meta.text).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if property == "rendition:layout" { return value == "pre-paginated" }
+            // Kindle 的旧写法：<meta name="fixed-layout" content="true"/>。
+            if name == "fixed-layout", value == "true" { return true }
+        }
+        return false
+    }
+
+    /// itemref 的 properties 覆盖全书设置：rendition:layout-pre-paginated / rendition:layout-reflowable。
+    public static func isPrePaginated(global: Bool, itemProperties: [String]) -> Bool {
+        let lowered = itemProperties.map { $0.lowercased() }
+        if lowered.contains("rendition:layout-pre-paginated") { return true }
+        if lowered.contains("rendition:layout-reflowable") { return false }
+        return global
+    }
+
+    /// 「width=1072, height=1448」「1072x1448」这类写法里的宽高。
+    public static func viewportSize(_ value: String) -> CGSize? {
+        let lowered = value.lowercased()
+        func number(after key: String) -> Double? {
+            guard let range = lowered.range(of: key) else { return nil }
+            var tail = lowered[range.upperBound...].drop { $0 == " " || $0 == "=" || $0 == ":" }
+            tail = tail.prefix { $0.isNumber || $0 == "." }
+            return Double(tail)
+        }
+        if let width = number(after: "width"), let height = number(after: "height"), width > 0, height > 0 {
+            return CGSize(width: width, height: height)
+        }
+        let parts = lowered.split(whereSeparator: { $0 == "x" || $0 == "*" || $0 == "," })
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        if parts.count == 2, let width = Double(parts[0]), let height = Double(parts[1]), width > 0, height > 0 {
+            return CGSize(width: width, height: height)
+        }
+        return nil
+    }
+
+    nonisolated(unsafe) private static let viewportMeta = try? NSRegularExpression(
+        pattern: #"<meta\b[^>]*\bname\s*=\s*["']viewport["'][^>]*>"#, options: [.caseInsensitive]
+    )
+    nonisolated(unsafe) private static let contentAttribute = try? NSRegularExpression(
+        pattern: #"\bcontent\s*=\s*["']([^"']*)["']"#, options: [.caseInsensitive]
+    )
+    nonisolated(unsafe) private static let svgViewBox = try? NSRegularExpression(
+        pattern: #"<svg\b[^>]*\bviewBox\s*=\s*["']\s*-?[\d.]+[\s,]+-?[\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)\s*["']"#,
+        options: [.caseInsensitive]
+    )
+
+    /// 固定版式页面的大小：viewport meta，没有时用 SVG 的 viewBox。
+    public static func pageSize(html: String) -> CGSize? {
+        let ns = html as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        if let viewportMeta = Self.viewportMeta, let contentAttribute = Self.contentAttribute,
+           let tag = viewportMeta.firstMatch(in: html, range: full) {
+            let text = ns.substring(with: tag.range)
+            let textNS = text as NSString
+            if let content = contentAttribute.firstMatch(in: text, range: NSRange(location: 0, length: textNS.length)),
+               let size = viewportSize(textNS.substring(with: content.range(at: 1))) {
+                return size
+            }
+        }
+        if let svgViewBox = Self.svgViewBox, let match = svgViewBox.firstMatch(in: html, range: full),
+           let width = Double(ns.substring(with: match.range(at: 1))),
+           let height = Double(ns.substring(with: match.range(at: 2))), width > 0, height > 0 {
+            return CGSize(width: width, height: height)
+        }
+        return nil
+    }
+
+    nonisolated(unsafe) private static let headTag = try? NSRegularExpression(pattern: #"<head\b[^>]*>"#, options: [.caseInsensitive])
+    nonisolated(unsafe) private static let htmlTag = try? NSRegularExpression(pattern: #"<html\b[^>]*>"#, options: [.caseInsensitive])
+
+    /// 固定版式页面按屏幕缩放：去掉书里的 viewport，换成「页面宽高 + 固定缩放比例」的 viewport，
+    /// 网页按原来的大小排版、整页缩小（或放大）到 `fit` 大小，不重新排版。
+    public static func fittingViewport(html: String, page: CGSize, fit: CGSize) -> String {
+        guard page.width > 0, page.height > 0, fit.width > 0, fit.height > 0 else { return html }
+        let scale = min(fit.width / page.width, fit.height / page.height)
+        let number: (Double) -> String = { String(format: "%.4f", $0) }
+        let meta = "<meta name=\"viewport\" content=\"width=\(Int(page.width.rounded())), height=\(Int(page.height.rounded())), "
+            + "initial-scale=\(number(Double(scale))), minimum-scale=\(number(Double(scale))), "
+            + "maximum-scale=\(number(Double(scale))), user-scalable=no\"/>"
+        var result = html
+        if let viewportMeta = Self.viewportMeta {
+            result = viewportMeta.stringByReplacingMatches(in: result, range: NSRange(location: 0, length: (result as NSString).length),
+                                                          withTemplate: "")
+        }
+        let ns = result as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        if let headTag = Self.headTag, let head = headTag.firstMatch(in: result, range: full) {
+            return ns.replacingCharacters(in: NSRange(location: NSMaxRange(head.range), length: 0), with: meta)
+        }
+        if let htmlTag = Self.htmlTag, let root = htmlTag.firstMatch(in: result, range: full) {
+            return ns.replacingCharacters(in: NSRange(location: NSMaxRange(root.range), length: 0), with: "<head>\(meta)</head>")
+        }
+        return meta + result
+    }
+
+    nonisolated(unsafe) private static let writingModeRule = try? NSRegularExpression(
+        pattern: #"([^{}]*)\{([^{}]*(?:-epub-|-webkit-)?writing-mode\s*:\s*(?:vertical-rl|tb-rl)[^{}]*)\}"#,
+        options: [.caseInsensitive]
+    )
+    nonisolated(unsafe) private static let rootTag = try? NSRegularExpression(
+        pattern: #"<(?:html|body)\b[^>]*>"#, options: [.caseInsensitive]
+    )
+    nonisolated(unsafe) private static let classAttribute = try? NSRegularExpression(
+        pattern: #"\bclass\s*=\s*["']([^"']*)["']"#, options: [.caseInsensitive]
+    )
+    nonisolated(unsafe) private static let verticalDeclaration = try? NSRegularExpression(
+        pattern: #"writing-mode\s*:\s*(?:vertical-rl|tb-rl)"#, options: [.caseInsensitive]
+    )
+
+    /// 书是否声明整体竖排：OPF primary-writing-mode 为 vertical-rl；或样式表里 html / body / :root
+    /// （或正文 html、body 标签上用到的 class）的规则写了 writing-mode: vertical-rl（含 -epub- / -webkit- 前缀）；
+    /// 或正文 html、body 标签的 style 属性里直接写了。只在某些段落、某个 class 上竖排（书里没用到根上）不算。
+    public static func declaresVerticalWriting(primaryWritingMode: String, styleSheets: [String], documents: [String]) -> Bool {
+        if primaryWritingMode.lowercased().hasPrefix("vertical") { return true }
+        guard let writingModeRule = Self.writingModeRule, let rootTag = Self.rootTag, let classAttribute = Self.classAttribute,
+              let verticalDeclaration = Self.verticalDeclaration else { return false }
+        var rootClasses: Set<String> = []
+        for document in documents {
+            let ns = document as NSString
+            for match in rootTag.matches(in: document, range: NSRange(location: 0, length: ns.length)) {
+                let tag = ns.substring(with: match.range)
+                let tagRange = NSRange(location: 0, length: (tag as NSString).length)
+                if tag.lowercased().contains("style"),
+                   verticalDeclaration.firstMatch(in: tag, range: tagRange) != nil { return true }
+                if let classMatch = classAttribute.firstMatch(in: tag, range: tagRange) {
+                    let names = (tag as NSString).substring(with: classMatch.range(at: 1)).split(whereSeparator: \.isWhitespace)
+                    rootClasses.formUnion(names.map { $0.lowercased() })
+                }
+            }
+        }
+        for sheet in styleSheets {
+            let ns = sheet as NSString
+            for match in writingModeRule.matches(in: sheet, range: NSRange(location: 0, length: ns.length)) {
+                let selectors = ns.substring(with: match.range(at: 1)).lowercased()
+                for selector in selectors.split(separator: ",") {
+                    let last = selector.split(whereSeparator: { $0.isWhitespace || $0 == ">" || $0 == "+" || $0 == "~" }).last.map(String.init) ?? ""
+                    let simple = last.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if simple == "html" || simple == "body" || simple == ":root" { return true }
+                    let pieces = simple.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+                    let tagName = pieces.first ?? ""
+                    let classes = Array(pieces.dropFirst())
+                    if !classes.isEmpty, ["", "html", "body"].contains(tagName), classes.allSatisfy({ rootClasses.contains($0) }) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+}
+
+/// 书里声明的排版方向（首次打开时作阅读设置的默认值）。
+public struct EPUBDeclaredDirection: Sendable, Equatable {
+    public var vertical: Bool
+    public var rightToLeft: Bool
+
+    public init(vertical: Bool, rightToLeft: Bool) {
+        self.vertical = vertical
+        self.rightToLeft = rightToLeft
+    }
 }
 
 public final class EPUBPublication: @unchecked Sendable {
@@ -104,6 +283,26 @@ public final class EPUBPublication: @unchecked Sendable {
         meta.identifier = first("identifier")
         meta.summary = first("description")
         meta.rightToLeft = spineNode.attributes["page-progression-direction"]?.lowercased() == "rtl"
+        let metaNodes = metadataNode?.descendants("meta") ?? []
+        let metas = metaNodes.map { node in
+            (property: node.attributes["property"], name: node.attributes["name"], content: node.attributes["content"], text: node.text)
+        }
+        meta.fixedLayout = EPUBRenditionParser.globalFixedLayout(metas: metas)
+        if !meta.fixedLayout, entries["META-INF/com.apple.ibooks.display-options.xml"] != nil,
+           let data = try? Self.read("META-INF/com.apple.ibooks.display-options.xml", archive: archive, entries: entries),
+           let options = try? EPUBEngineXML.parse(data) {
+            meta.fixedLayout = options.descendants("option").contains {
+                $0.attributes["name"] == "fixed-layout" && $0.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
+            }
+        }
+        for item in metas {
+            let key = (item.property ?? item.name ?? "").lowercased()
+            let value = (item.content ?? item.text).trimmingCharacters(in: .whitespacesAndNewlines)
+            if key == "rendition:viewport" || key == "original-resolution", meta.viewport == nil {
+                meta.viewport = EPUBRenditionParser.viewportSize(value)
+            }
+            if key == "primary-writing-mode" { meta.primaryWritingMode = value }
+        }
         metadata = meta
 
         // manifest
@@ -127,11 +326,14 @@ public final class EPUBPublication: @unchecked Sendable {
             let isDocument = item.mediaType.contains("html") || item.path.lowercased().hasSuffix(".xhtml")
                 || item.path.lowercased().hasSuffix(".html") || item.path.lowercased().hasSuffix(".htm")
             guard isDocument, let entry = entries[item.path] else { continue }
-            spineItems.append(EPUBSpineItem(
+            var spineItem = EPUBSpineItem(
                 index: spineItems.count, idref: idref, path: item.path,
                 linear: node.attributes["linear"]?.lowercased() != "no",
                 byteSize: max(Int(entry.uncompressedSize), 1)
-            ))
+            )
+            let itemProperties = (node.attributes["properties"] ?? "").split(whereSeparator: \.isWhitespace).map(String.init)
+            spineItem.prePaginated = EPUBRenditionParser.isPrePaginated(global: meta.fixedLayout, itemProperties: itemProperties)
+            spineItems.append(spineItem)
         }
         guard !spineItems.isEmpty else { throw EPUBError.invalidPackage }
         spine = spineItems
@@ -176,6 +378,42 @@ public final class EPUBPublication: @unchecked Sendable {
     }
 
     public func contains(_ path: String) -> Bool { entries[path] != nil }
+
+    /// 整本书按固定版式显示：全书声明 pre-paginated，或每个 spine 页都单独声明了 pre-paginated。
+    /// 流式书里只有封面等个别页是固定版式时仍按流式排版（封面本来就整页显示图片）。
+    public var isFixedLayout: Bool {
+        metadata.fixedLayout || (!spine.isEmpty && spine.allSatisfy(\.prePaginated))
+    }
+
+    /// 一个固定版式页面的大小：XHTML 的 `<meta name="viewport" content="width=…, height=…">`，
+    /// 没有时用 SVG 的 viewBox / 宽高，再没有用 OPF 的 rendition:viewport；都没有返回 nil（按屏幕大小显示）。
+    public func fixedPageSize(spine index: Int) -> CGSize? {
+        guard spine.indices.contains(index), let html = try? text(at: spine[index].path) else { return metadata.viewport }
+        return EPUBRenditionParser.pageSize(html: html) ?? metadata.viewport
+    }
+
+    /// 书里声明的排版方向：spine 的 page-progression-direction、OPF primary-writing-mode、
+    /// 样式表或正文根元素上的 writing-mode: vertical-rl（竖排的书翻页方向也是从右往左）。
+    public func declaredDirection() -> EPUBDeclaredDirection {
+        var sheets: [String] = []
+        var total = 0
+        for item in manifest where item.mediaType == "text/css" || item.path.lowercased().hasSuffix(".css") {
+            guard total < 4 * 1_024 * 1_024, let sheet = try? text(at: item.path) else { continue }
+            total += sheet.utf8.count
+            sheets.append(sheet)
+            if sheets.count >= 40 { break }
+        }
+        // 正文里的 html / body 标签（只看开头几页、每页开头一段，class 和 style 属性都在那里）。
+        var documents: [String] = []
+        for item in spine.prefix(6) {
+            guard let html = try? text(at: item.path) else { continue }
+            documents.append(String(html.prefix(8_000)))
+        }
+        let vertical = EPUBRenditionParser.declaresVerticalWriting(
+            primaryWritingMode: metadata.primaryWritingMode, styleSheets: sheets, documents: documents
+        )
+        return EPUBDeclaredDirection(vertical: vertical, rightToLeft: metadata.rightToLeft || vertical)
+    }
 
     public func spineIndex(forPath path: String) -> Int? {
         spine.firstIndex { $0.path == path }

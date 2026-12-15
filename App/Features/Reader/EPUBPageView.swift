@@ -65,6 +65,10 @@ struct EPUBDecorationSpan {
     var gradient: (angle: CGFloat, colors: [UIColor])?
     /// 朗读高亮：连书里自带颜色的字也改成这个颜色（正则高亮只给使用主题颜色的字上色）。
     var overridesColor = false
+    /// 标注的高亮底色（选中文字「高亮」）：在文字下面画一块半透明色块。
+    var fill: UIColor?
+    /// 下划线粗细（标注的「底线」粗一些）。
+    var underlineWidth: CGFloat = 0.8
 }
 
 /// 一整页（背景 + 页眉 + 正文 + 页脚）画在同一个视图里，翻页时整页一起动，页眉页脚不会单独闪。
@@ -901,6 +905,14 @@ final class EPUBPageView: UIView {
     /// 正则高亮的底色 / 背景图（UIKit 坐标，在文字之前画）。
     private func drawDecorationBackgrounds(_ spans: [EPUBDecorationSpan], lines: [EPUBLaidLine], origin: CGPoint, context: CGContext) {
         for span in spans {
+            if let fill = span.fill {
+                context.setFillColor(fill.cgColor)
+                for item in lines {
+                    let part = NSIntersectionRange(item.range, span.range)
+                    guard part.length > 0, let box = Self.box(of: part, in: item) else { continue }
+                    context.fill(box.offsetBy(dx: origin.x, dy: origin.y))
+                }
+            }
             guard let drawing = span.drawing, drawing.drawsBackground else { continue }
             for item in lines {
                 let part = NSIntersectionRange(item.range, span.range)
@@ -921,17 +933,17 @@ final class EPUBPageView: UIView {
 
     /// 文字底线（设置里的「文字底线」）和正则高亮的下划线 / 删除线（CoreText 坐标）。
     private func drawLineDecorations(_ spans: [EPUBDecorationSpan], lines: [EPUBLaidLine], height: CGFloat, themeColor: UIColor, context: CGContext) {
-        func stroke(from x0: CGFloat, to x1: CGFloat, y: CGFloat, color: UIColor, dashed: Bool) {
+        func stroke(from x0: CGFloat, to x1: CGFloat, y: CGFloat, color: UIColor, dashed: Bool, width: CGFloat = 0.8) {
             guard x1 - x0 > 0.5 else { return }
             context.setFillColor(color.cgColor)
             if dashed {
                 var x = x0
                 while x < x1 {
-                    context.fill(CGRect(x: x, y: y, width: min(3, x1 - x), height: 0.8))
+                    context.fill(CGRect(x: x, y: y, width: min(3, x1 - x), height: width))
                     x += 5
                 }
             } else {
-                context.fill(CGRect(x: x0, y: y, width: x1 - x0, height: 0.8))
+                context.fill(CGRect(x: x0, y: y, width: x1 - x0, height: width))
             }
         }
         if appearance.underlineMode != 0 {
@@ -952,7 +964,8 @@ final class EPUBPageView: UIView {
                         Self.strokeDecoration(from: box.minX, to: box.maxX, y: baselineY - max(item.descent * 0.6, 2), color: color.cgColor,
                                               style: 4, downward: true, context: context)
                     } else {
-                        stroke(from: box.minX, to: box.maxX, y: baselineY - max(item.descent * 0.55, 1.5), color: color, dashed: span.dashed)
+                        stroke(from: box.minX, to: box.maxX, y: baselineY - max(item.descent * 0.55, 1.5) - (span.underlineWidth - 0.8),
+                               color: color, dashed: span.dashed, width: span.underlineWidth)
                     }
                 }
                 if let color = span.strike {
@@ -986,6 +999,10 @@ final class EPUBPageView: UIView {
             }
         }
         for span in spans {
+            if let fill = span.fill {
+                context.setFillColor(fill.cgColor)
+                for box in Self.verticalBoxes(of: span.range, in: frame) { context.fill(uikit(box)) }
+            }
             guard let drawing = span.drawing, drawing.drawsBackground else { continue }
             for box in Self.verticalBoxes(of: span.range, in: frame) { drawing.drawBackground(in: uikit(box), context: context) }
         }

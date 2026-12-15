@@ -146,6 +146,8 @@ struct EPUBPaneStyle: Equatable {
     var headingStyle: EPUBHeadingStyle?
     /// 正则高亮规则里的字体 / 字号 / 字重（分页前生效）。
     var fontTransform: EPUBAttributeTransformer?
+    /// 从右往左翻页（日文竖排书）：左边轻点 / 向右滑是下一页。
+    var rightToLeft = false
 
     /// 改了要重新分页的设置。
     var typesettingKey: String {
@@ -160,6 +162,38 @@ struct EPUBPaneStyle: Equatable {
     /// 只改颜色、页眉页脚内容、底线、高亮：重画就行，不用重新分页。
     var appearanceKey: String {
         "\(backgroundColor.description)|\(textColor.description)|\(underlineMode)|\(highlightKey)"
+    }
+}
+
+/// 每本 EPUB 自己的排版方向：书里声明了竖排（writing-mode: vertical-rl）或从右往左翻页
+/// （spine page-progression-direction="rtl"）时，第一次打开就按书的声明；用户在这本书里改过竖排 / 翻页方向，
+/// 就一直按用户改的。没有声明的书跟着阅读设置里的全局开关。
+enum EPUBBookDirection {
+    struct Record: Codable, Equatable {
+        /// nil：这本书没有声明，用全局设置。
+        var vertical: Bool?
+        var rightToLeft: Bool?
+    }
+
+    private static let key = "epubBookDirections"
+
+    static func record(bookUrl: String) -> Record? {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let all = try? JSONDecoder().decode([String: Record].self, from: data) else { return nil }
+        return all[bookUrl]
+    }
+
+    static func save(_ record: Record, bookUrl: String) {
+        var all: [String: Record] = [:]
+        if let data = UserDefaults.standard.data(forKey: key),
+           let decoded = try? JSONDecoder().decode([String: Record].self, from: data) { all = decoded }
+        all[bookUrl] = record
+        if let data = try? JSONEncoder().encode(all) { UserDefaults.standard.set(data, forKey: key) }
+    }
+
+    /// 书里声明的方向变成这本书的初始记录（没声明的项留 nil，跟全局设置）。
+    static func initialRecord(_ declared: EPUBDeclaredDirection?) -> Record {
+        Record(vertical: declared?.vertical == true ? true : nil, rightToLeft: declared?.rightToLeft == true ? true : nil)
     }
 }
 

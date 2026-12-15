@@ -506,3 +506,181 @@ extension Book {
     /// 音频、漫画、短剧书源的书才能按对应模式打开。
     public var typeFlags: Int { Self.typeFlags(fromSourceType: type) }
 }
+
+/// 正文里的一处标注（选中文字后的「高亮 / 底线 / 笔记」，书签列表「重点」分栏）。
+/// 位置按书（`bookUrl`）+ 章节文件（`chapterHref`，找不到时用 `spineIndex`）+ 文字范围记：
+/// `start` / `length` 是标注时显示文字（替换净化之后）里的偏移，`baseStart` / `baseEnd` 是书的原文里的偏移，
+/// 再加上选中的原句 `text` 和前后各一小段文字，规则或排版变了也能按原句找回原处（见 `BookAnnotationAnchor`）。
+public struct BookAnnotation: Codable, Hashable, Identifiable, Sendable {
+    public enum Style: String, Codable, Sendable, CaseIterable {
+        case highlight
+        case underline
+    }
+
+    /// 标注颜色（和 Yuedu 一样五种）。
+    public enum Color: String, Codable, Sendable, CaseIterable {
+        case yellow, green, blue, pink, orange
+
+        public var title: String {
+            switch self {
+            case .yellow: "黄色"
+            case .green: "绿色"
+            case .blue: "蓝色"
+            case .pink: "粉色"
+            case .orange: "橙色"
+            }
+        }
+
+        /// RGB（0...1），界面按它取色。
+        public var rgb: (red: Double, green: Double, blue: Double) {
+            switch self {
+            case .yellow: (red: 1.0, green: 0.8, blue: 0.0)
+            case .green: (red: 0.2, green: 0.78, blue: 0.35)
+            case .blue: (red: 0.0, green: 0.48, blue: 1.0)
+            case .pink: (red: 1.0, green: 0.18, blue: 0.33)
+            case .orange: (red: 1.0, green: 0.58, blue: 0.0)
+            }
+        }
+    }
+
+    public var id: String
+    public var bookUrl: String
+    public var bookName: String
+    public var bookAuthor: String
+    /// 章节文件在书里的路径（EPUB 的 spine 文件）。
+    public var chapterHref: String
+    public var spineIndex: Int
+    /// 书的目录章节序号和标题（列表显示用）。
+    public var chapterIndex: Int
+    public var chapterName: String
+    public var start: Int
+    public var length: Int
+    public var baseStart: Int?
+    public var baseEnd: Int?
+    public var text: String
+    public var prefix: String
+    public var suffix: String
+    public var style: Style
+    public var color: Color
+    public var note: String?
+    public var createdAt: Int64
+    public var updatedAt: Int64
+
+    public init(id: String = UUID().uuidString, bookUrl: String, bookName: String = "", bookAuthor: String = "",
+                chapterHref: String, spineIndex: Int, chapterIndex: Int = 0, chapterName: String = "",
+                start: Int, length: Int, baseStart: Int? = nil, baseEnd: Int? = nil,
+                text: String, prefix: String = "", suffix: String = "",
+                style: Style = .highlight, color: Color = .yellow, note: String? = nil,
+                createdAt: Int64 = Int64(Date().timeIntervalSince1970 * 1_000), updatedAt: Int64? = nil) {
+        self.id = id
+        self.bookUrl = bookUrl
+        self.bookName = bookName
+        self.bookAuthor = bookAuthor
+        self.chapterHref = chapterHref
+        self.spineIndex = spineIndex
+        self.chapterIndex = chapterIndex
+        self.chapterName = chapterName
+        self.start = start
+        self.length = length
+        self.baseStart = baseStart
+        self.baseEnd = baseEnd
+        self.text = text
+        self.prefix = prefix
+        self.suffix = suffix
+        self.style = style
+        self.color = color
+        self.note = note
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt ?? createdAt
+    }
+
+    public var range: NSRange { NSRange(location: start, length: length) }
+
+    /// 有内容的笔记（空白笔记当作没有）。
+    public var trimmedNote: String? {
+        guard let note = note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty else { return nil }
+        return note
+    }
+
+    /// 按章节文件、再按位置排（列表、绘制顺序）。
+    public static func sorted(_ values: [BookAnnotation]) -> [BookAnnotation] {
+        values.sorted {
+            if $0.spineIndex != $1.spineIndex { return $0.spineIndex < $1.spineIndex }
+            if $0.start != $1.start { return $0.start < $1.start }
+            return $0.createdAt < $1.createdAt
+        }
+    }
+}
+
+/// 标注重新定位：章节文字变了（换了替换规则、编辑过正文、书换了版本）时按原句找回位置。
+public enum BookAnnotationAnchor {
+    /// 记下标注时，原句前后各取多少个字作上下文。
+    public static let contextLength = 24
+
+    /// 一段文字范围前后的上下文（UTF-16 偏移）。
+    public static func context(of range: NSRange, in text: String) -> (prefix: String, suffix: String) {
+        let ns = text as NSString
+        guard range.location >= 0, NSMaxRange(range) <= ns.length else { return ("", "") }
+        // 上下文只按 UTF-16 逐个比较，截断处不必是完整的字。
+        let prefixStart = max(range.location - contextLength, 0)
+        let prefixRange = NSRange(location: prefixStart, length: range.location - prefixStart)
+        let suffixEnd = min(NSMaxRange(range) + contextLength, ns.length)
+        let suffixRange = NSRange(location: NSMaxRange(range), length: suffixEnd - NSMaxRange(range))
+        return (ns.substring(with: prefixRange), ns.substring(with: suffixRange))
+    }
+
+    /// 标注在 `text` 里的位置：`hint` 处正好是原句就用它；否则找原句出现的每一处，
+    /// 按上下文吻合的字数、再按离 `hint` 的远近挑最像的一处。原句已经找不到时返回 nil（不画，列表里仍保留）。
+    public static func locate(_ annotation: BookAnnotation, in text: String, hint: Int? = nil) -> NSRange? {
+        locate(quote: annotation.text, prefix: annotation.prefix, suffix: annotation.suffix,
+               hint: hint ?? annotation.start, in: text)
+    }
+
+    public static func locate(quote: String, prefix: String, suffix: String, hint: Int, in text: String) -> NSRange? {
+        let ns = text as NSString
+        let quoteLength = (quote as NSString).length
+        guard quoteLength > 0, quoteLength <= ns.length else { return nil }
+        let clampedHint = min(max(hint, 0), ns.length - quoteLength)
+        let exact = NSRange(location: clampedHint, length: quoteLength)
+        if hint >= 0, hint == clampedHint, ns.substring(with: exact) == quote { return exact }
+        var candidates: [NSRange] = []
+        var searchRange = NSRange(location: 0, length: ns.length)
+        while searchRange.length > 0 {
+            let found = ns.range(of: quote, options: [.literal], range: searchRange)
+            guard found.location != NSNotFound else { break }
+            candidates.append(found)
+            if candidates.count >= 500 { break }
+            let next = found.location + 1
+            searchRange = NSRange(location: next, length: ns.length - next)
+        }
+        guard !candidates.isEmpty else { return nil }
+        if candidates.count == 1 { return candidates[0] }
+        let prefixUnits = Array(prefix.utf16)
+        let suffixUnits = Array(suffix.utf16)
+        func score(_ range: NSRange) -> Int {
+            var before = 0
+            while before < min(prefixUnits.count, contextLength), range.location - 1 - before >= 0,
+                  ns.character(at: range.location - 1 - before) == prefixUnits[prefixUnits.count - 1 - before] {
+                before += 1
+            }
+            var after = 0
+            let end = NSMaxRange(range)
+            while after < min(suffixUnits.count, contextLength), end + after < ns.length,
+                  ns.character(at: end + after) == suffixUnits[after] {
+                after += 1
+            }
+            return before + after
+        }
+        var best = candidates[0]
+        var bestScore = score(best)
+        for candidate in candidates.dropFirst() {
+            let value = score(candidate)
+            if value > bestScore
+                || (value == bestScore && abs(candidate.location - hint) < abs(best.location - hint)) {
+                best = candidate
+                bestScore = value
+            }
+        }
+        return best
+    }
+}

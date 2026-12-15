@@ -25,11 +25,18 @@ struct ReaderView: View {
     @ObservedObject private var readAloud = ReadAloudSession.shared
     @State private var showsTableOfContents = false
     @State private var showsBookmarks = false
+    /// 书签列表的分栏：0 书签、1 重点（原书排版 EPUB 的高亮 / 底线 / 笔记）。
+    @State private var bookmarkTab = 0
+    @ObservedObject private var annotationStore = EPUBAnnotationStore.shared
     @State private var illustrationChapter: BookChapter?
     /// 正文里轻点的 EPUB 图片：全屏查看。
     @State private var previewImage: ReaderPreviewImage?
     /// 本地 EPUB 用自研 CoreText 引擎显示：是否保留书里的样式（对齐、缩进、颜色、边距），是否竖排。
     @AppStorage("epubVerticalText") private var epubVerticalText = false
+    /// EPUB 从右往左翻页（全局开关；书里声明了方向的书按这本书自己的记录，见 EPUBBookDirection）。
+    @AppStorage("epubRightToLeft") private var epubRightToLeft = false
+    /// 这本书自己的排版方向（书里声明了竖排 / 从右往左时第一次打开记下；用户在这本书里改过就按用户的）。
+    @State private var epubBookDirection: EPUBBookDirection.Record?
     @AppStorage("epubPublisherStyles") private var epubPublisherStyles = true
     /// 「章节标题样式」也用在 EPUB 的标题上（默认按原书）。
     @AppStorage("epubTitleStyle") private var epubTitleStyle = false
@@ -436,6 +443,7 @@ struct ReaderView: View {
             backgroundImage = ReaderBackgroundStore.load()
             darkBackgroundImage = ReaderCustomThemeImage.load(dark: true)
             LegadoCrashLog.mark("背景图已读取")
+            loadEPUBBookDirection()
             ReaderScreenOrientation.apply(screenOrientation)
             LegadoCrashLog.mark("屏幕方向已设置")
             Task { await loadHTTPEngines() }
@@ -1921,7 +1929,7 @@ struct ReaderView: View {
             indentEm: Double(ParagraphIndentControl.characterCount(of: paragraphIndent)),
             textAlignment: centerText ? 2 : (fullJustify ? 1 : 0),
             publisherStyles: epubPublisherStyles,
-            vertical: epubVerticalText,
+            vertical: epubEffectiveVertical,
             paddingLeft: epubSpacing("paddingLeft", paddingLeft, default: (fontSize * 1.5).rounded()),
             paddingRight: epubSpacing("paddingRight", paddingRight, default: (fontSize * 1.5).rounded()),
             paddingTop: paddingTop,
@@ -1942,8 +1950,69 @@ struct ReaderView: View {
             highlightKey: "\(highlightRules.revision)|\(highlightRules.enabled)|\(resolvedStyle.isDark)|\(resolvedStyle.foreground.description)",
             swipeUpExit: swipeUpExit,
             headingStyle: epubHeadingStyle,
-            fontTransform: EPUBHighlightFontTransform.make()
+            fontTransform: EPUBHighlightFontTransform.make(),
+            rightToLeft: epubEffectiveRightToLeft
         )
+    }
+
+    /// 竖排：这本书有自己的记录（书里声明过方向）时按记录，否则按全局开关。
+    private var epubEffectiveVertical: Bool { epubBookDirection?.vertical ?? epubVerticalText }
+    private var epubEffectiveRightToLeft: Bool { epubBookDirection?.rightToLeft ?? epubRightToLeft }
+
+    /// 设置里的「竖排」开关：这本书声明过竖排（有自己的记录）时改这本书的记录（以后都按用户的），否则改全局开关。
+    private var epubVerticalBinding: Binding<Bool> {
+        Binding(
+            get: { epubEffectiveVertical },
+            set: { value in
+                if var record = epubBookDirection, record.vertical != nil {
+                    record.vertical = value
+                    epubBookDirection = record
+                    EPUBBookDirection.save(record, bookUrl: book.bookUrl)
+                } else {
+                    epubVerticalText = value
+                }
+            }
+        )
+    }
+
+    private var epubRightToLeftBinding: Binding<Bool> {
+        Binding(
+            get: { epubEffectiveRightToLeft },
+            set: { value in
+                if var record = epubBookDirection, record.rightToLeft != nil {
+                    record.rightToLeft = value
+                    epubBookDirection = record
+                    EPUBBookDirection.save(record, bookUrl: book.bookUrl)
+                } else {
+                    epubRightToLeft = value
+                }
+            }
+        )
+    }
+
+    /// 第一次打开本地 EPUB：读书里声明的排版方向（竖排 / 从右往左），记成这本书的初始设置。
+    private func loadEPUBBookDirection() {
+        guard isLocalEPUB else { return }
+        let bookUrl = book.bookUrl
+        if let record = EPUBBookDirection.record(bookUrl: bookUrl) {
+            epubBookDirection = record
+            return
+        }
+        guard let url = URL(string: bookUrl), url.isFileURL else { return }
+        Task { @MainActor in
+            let declared = await Task.detached(priority: .userInitiated) { () -> EPUBDeclaredDirection? in
+                guard let publication = try? EPUBPublication(url: url) else { return nil }
+                return publication.declaredDirection()
+            }.value
+            // 读的过程中已经记下了（同一本书别处打开过）：不覆盖。
+            if let existing = EPUBBookDirection.record(bookUrl: bookUrl) {
+                epubBookDirection = existing
+                return
+            }
+            let record = EPUBBookDirection.initialRecord(declared)
+            EPUBBookDirection.save(record, bookUrl: bookUrl)
+            epubBookDirection = record
+        }
     }
 
     /// 「章节标题样式」换算成 EPUB 标题样式（简单样式的位置、字号增量、加粗、颜色、上下间距）；没打开时按原书。
@@ -3049,7 +3118,8 @@ struct ReaderView: View {
         if isLocalEPUB {
             AppearanceGroup("EPUB", prominent: true) {
                 AppearanceToggleRow(title: "保留书里的样式", isOn: $epubPublisherStyles)
-                AppearanceToggleRow(title: "竖排", isOn: $epubVerticalText)
+                AppearanceToggleRow(title: "竖排", isOn: epubVerticalBinding)
+                AppearanceToggleRow(title: "从右往左翻页", isOn: epubRightToLeftBinding)
                 AppearanceToggleRow(title: "标题使用「章节标题样式」", isOn: $epubTitleStyle)
                 ReaderSettingsFootnote(text: "EPUB 使用自研排版引擎：图片、表格、矢量图、章首插图、注音、着重号按原书显示；字号、字重、字体、行距、段距、段落空行、缩进、对齐、边距、主题、页眉页脚、文字底线、简繁转换、替换净化（含 @js 规则、可跨格式匹配）、正则高亮（含字体字号、渐变文字）和翻页方式用阅读设置里的。打开「标题使用章节标题样式」后，书里的章节标题按「章节标题样式」的简单样式（位置、字号增量、加粗、颜色、上下间距）显示。段评气泡来自书源，本地 EPUB 没有。")
             }
@@ -3652,6 +3722,95 @@ struct ReaderView: View {
 
     private var bookmarksSheet: some View {
         ReadingNavigationStack {
+            VStack(spacing: 0) {
+                if usesOriginalEPUB {
+                    Picker("分栏", selection: $bookmarkTab) {
+                        Text("书签").tag(0)
+                        Text("重点").tag(1)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                }
+                if usesOriginalEPUB && bookmarkTab == 1 {
+                    annotationsList
+                } else {
+                    bookmarksList
+                }
+            }
+            .navigationTitle(usesOriginalEPUB && bookmarkTab == 1 ? "重点" : "书签")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { showsBookmarks = false } } }
+        }
+    }
+
+    /// 本书的标注（高亮 / 底线 / 笔记）：点一条跳过去，左滑删除。
+    private var annotationsList: some View {
+        Group {
+            let items = annotationStore.bookUrl == book.bookUrl ? annotationStore.annotations : []
+            if items.isEmpty {
+                ReadingUnavailableView(
+                    "本书还没有重点",
+                    systemImage: "highlighter",
+                    description: Text("长按正文选中文字，在菜单里选「高亮」「底线」或「笔记」。")
+                )
+            } else {
+                List(items) { annotation in
+                    Button {
+                        jump(to: annotation)
+                    } label: {
+                        annotationRow(annotation)
+                    }
+                    .swipeActions {
+                        Button("删除", role: .destructive) { annotationStore.delete(ids: [annotation.id]) }
+                    }
+                }
+            }
+        }
+    }
+
+    private func annotationRow(_ annotation: BookAnnotation) -> some View {
+        let tint = Color(uiColor: annotation.color.uiColor)
+        let quote = annotation.text.replacingOccurrences(of: "\u{FFFC}", with: "")
+            .replacingOccurrences(of: "\u{2028}", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return HStack(alignment: .top, spacing: 10) {
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(tint)
+                .frame(width: 4)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(annotation.chapterName.isEmpty ? "未命名章节" : annotation.chapterName)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Text(quote)
+                    .underline(annotation.style == .underline, color: tint)
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+                    .lineLimit(4)
+                if let note = annotation.trimmedNote {
+                    Label(note, systemImage: "note.text")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func jump(to annotation: BookAnnotation) {
+        stopSpeechIfNeeded()
+        saveProgress(immediate: true)
+        showsBookmarks = false
+        let bridge = epubBridge
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            bridge.reader?.jump(to: annotation)
+        }
+    }
+
+    private var bookmarksList: some View {
             Group {
                 let bookmarks = activity.bookmarks(for: book)
                 if bookmarks.isEmpty {
@@ -3680,10 +3839,6 @@ struct ReaderView: View {
                     }
                 }
             }
-            .navigationTitle("书签")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { showsBookmarks = false } } }
-        }
     }
 
     private var bookmarksOnCurrentPage: [Bookmark] {
