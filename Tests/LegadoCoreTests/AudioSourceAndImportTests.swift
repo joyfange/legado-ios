@@ -156,6 +156,19 @@ struct AudioSourceAndImportTests {
         let missing = OnlineAudioStream.parse("没有地址")
         #expect(missing == nil)
 
+        #expect(OnlineAudioStream.isSubtitleOnlyChapter(title: "Track01.wav.vtt", url: "https://m.test/media/download/Track01%EF%BC%9A.wav.vtt||https://m.test/a.vtt"))
+        #expect(OnlineAudioStream.isSubtitleOnlyChapter(title: "x", url: "https://m.test/01.LRC?sig=1"))
+        #expect(!OnlineAudioStream.isSubtitleOnlyChapter(title: "Track01", url: "https://m.test/stream/Track01.wav||https://m.test/Track01.wav.vtt"))
+        #expect(!OnlineAudioStream.isSubtitleOnlyChapter(title: "第1章", url: "https://m.test/api/chapter/1"))
+        let mixed = [
+            BookChapter(url: "https://m.test/01.mp3||https://m.test/01.vtt", title: "01", bookUrl: "b", index: 0),
+            BookChapter(url: "https://m.test/01.mp3.vtt", title: "01.mp3.vtt", bookUrl: "b", index: 1),
+            BookChapter(url: "https://m.test/02.mp3", title: "02", bookUrl: "b", index: 2),
+        ]
+        #expect(OnlineAudioStream.playableChapters(mixed).map(\.index) == [0, 2])
+        let onlySubtitles = [BookChapter(url: "https://m.test/01.vtt", title: "01.vtt", bookUrl: "b", index: 0)]
+        #expect(OnlineAudioStream.playableChapters(onlySubtitles).count == 1)
+
         let base = try #require(URL(string: "https://a.test/book/1"))
         let kept = LegadoURLBuilder.resolve("https://m.test/1.mp3||https://m.test/1.vtt", against: base)
         #expect(kept == "https://m.test/1.mp3||https://m.test/1.vtt")

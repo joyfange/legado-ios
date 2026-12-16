@@ -127,7 +127,8 @@ final class LocalAudiobookPlayer: ObservableObject {
     /// 打开音频书源的一本书：目录已经由书籍详情 / 书架读好。`chapter` 是目录里的序号。
     func openOnline(book: Book, source: BookSource, chapters bookChapters: [BookChapter], chapter: Int, positionMs: Int) {
         if !isClosed, self.book?.bookUrl != book.bookUrl { close() }
-        let playable = bookChapters.filter { !$0.isVolume }
+        // 去掉卷名和只有字幕文件（.vtt / .lrc 等）的章节：书源把字幕也列进目录时放不了。
+        let playable = OnlineAudioStream.playableChapters(bookChapters)
         if self.book?.bookUrl != book.bookUrl || online == nil {
             artwork = nil
             nowPlayingArtwork = nil

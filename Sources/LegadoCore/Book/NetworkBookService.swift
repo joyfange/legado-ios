@@ -132,6 +132,34 @@ public struct OnlineAudioStream: Equatable, Sendable {
         return .init(url: url, headers: headers, attachmentURL: attachment)
     }
 
+    /// 只是字幕 / 歌词文件的章节（.vtt、.lrc、.srt、.ass、.ssa），播放器放不了。
+    /// 有的音频书源把字幕也列进目录（例如按文件夹遍历音轨时没去掉字幕），播放时跳过这些章节。
+    public static func isSubtitleOnlyChapter(title: String, url: String) -> Bool {
+        let extensions = ["vtt", "lrc", "srt", "ass", "ssa"]
+        func hasSubtitleExtension(_ text: String) -> Bool {
+            let lowered = text.lowercased()
+            return extensions.contains { lowered.hasSuffix("." + $0) }
+        }
+        var address = url
+        if let range = address.range(of: "||") { address = String(address[..<range.lowerBound]) }
+        if let range = address.range(of: #",\s*\{"#, options: .regularExpression) {
+            address = String(address[..<range.lowerBound])
+        }
+        address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if address.lowercased().hasPrefix("http") {
+            let path = makeURL(address)?.path ?? address
+            return hasSubtitleExtension(path.removingPercentEncoding ?? path)
+        }
+        return address.isEmpty && hasSubtitleExtension(title.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// 去掉只有字幕的章节；全部都是字幕时原样返回（交给播放器报错）。
+    public static func playableChapters(_ chapters: [BookChapter]) -> [BookChapter] {
+        let audio = chapters.filter { !$0.isVolume }
+        let playable = audio.filter { !isSubtitleOnlyChapter(title: $0.title, url: $0.url) }
+        return playable.isEmpty ? audio : playable
+    }
+
     static func makeURL(_ text: String) -> URL? {
         guard text.lowercased().hasPrefix("http") else { return nil }
         if let url = URL(string: text), url.host?.isEmpty == false { return url }
