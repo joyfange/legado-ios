@@ -72,8 +72,8 @@ final class LocalAudiobookPlayer: ObservableObject {
         return value > 0 ? Float(value) : 1
     }
 
-    /// 保存进度：哪本书、第几章、这一章的标题、章内毫秒数。
-    var onSaveProgress: ((Book, Int, String, Int) -> Void)?
+    /// 保存进度：哪本书、第几章、这一章的标题、章节地址（在线有声书是目录里的真实地址，本地为 nil）、章内毫秒数。
+    var onSaveProgress: ((Book, Int, String, String?, Int) -> Void)?
 
     private let player = AVPlayer()
     private var fileURL: URL?
@@ -704,8 +704,9 @@ final class LocalAudiobookPlayer: ObservableObject {
         guard force || now.timeIntervalSince(lastSavedAt) >= 5 else { return }
         lastSavedAt = now
         guard let book else { return }
-        let index = onlineChapter(atPlayerIndex: currentIndex)?.index ?? currentIndex
-        onSaveProgress?(book, index, chapters[currentIndex].title, Int((elapsed * 1_000).rounded()))
+        let onlineChapter = onlineChapter(atPlayerIndex: currentIndex)
+        let index = onlineChapter?.index ?? currentIndex
+        onSaveProgress?(book, index, chapters[currentIndex].title, onlineChapter?.url, Int((elapsed * 1_000).rounded()))
     }
 
     // MARK: 系统
@@ -1113,12 +1114,9 @@ struct LocalAudiobookPlayerView: View {
     private func installSaveHandler() {
         let library = self.library
         let activity = self.activity
-        let player = self.player
-        player.onSaveProgress = { target, index, title, milliseconds in
-            // 在线有声书记目录里真实的章节（地址、序号），本地有声书照旧。
-            let onlineChapter = player.isOnline ? player.onlineChapter(atPlayerIndex: player.playerIndex(forBookChapter: index)) : nil
-            let chapter = onlineChapter.map { BookChapter(url: $0.url, title: $0.title, bookUrl: target.bookUrl, index: $0.index) }
-                ?? BookChapter(url: "audio:\(index)", title: title, bookUrl: target.bookUrl, index: index)
+        // 在线有声书传来的 index、url 已经是目录里的真实章节（见 saveProgress），本地有声书是第几个音频。
+        player.onSaveProgress = { target, index, title, chapterURL, milliseconds in
+            let chapter = BookChapter(url: chapterURL ?? "audio:\(index)", title: title, bookUrl: target.bookUrl, index: index)
             Task {
                 await library.updateProgress(for: target, chapter: chapter, position: milliseconds)
                 // 关掉播放页后晚到的保存不能又开出一段计时（checkpointIfReading 只在播放页开着时记）。
