@@ -381,7 +381,7 @@ public struct JavaScriptRuleEvaluator: Sendable {
             }
             if reuse.reserve() {
                 // 准备一个新的可复用上下文：用自己的虚拟机（作用域结束时和上下文一起释放）。
-                let machine = JSVirtualMachine()
+                let machine: JSVirtualMachine = JSVirtualMachine()
                 return try autoreleasepool {
                     try evaluate(script: script, result: result, executionContext: executionContext,
                                  virtualMachine: machine, stringifyResult: false, reuseKey: key, reuse: reuse)
