@@ -432,11 +432,12 @@ public struct NetworkBookService: Sendable {
         context: URLTemplateContext
     ) async -> [String: Result<HTTPResponse, Error>] {
         let baseURL = URL(string: book.bookUrl)
-        return await withTaskGroup(of: (String, Result<HTTPResponse, Error>).self) { group in
+        return await withTaskGroup(of: (String, Result<HTTPResponse, Error>).self,
+                                   returning: [String: Result<HTTPResponse, Error>].self) { group in
             for url in urls {
                 group.addTask {
                     // 子任务会继承 TaskLocal；网络请求不应碰到父任务的解析缓存。
-                    await HTMLDocumentScope.$current.withValue(nil) {
+                    await HTMLDocumentScope.$current.withValue(nil) { () async -> (String, Result<HTTPResponse, Error>) in
                         do {
                             let response = try await request(url, source: source, stage: .toc, baseURL: baseURL, context: context)
                             return (url, .success(response))

@@ -9,7 +9,10 @@ private final class CountingTransport: HTTPTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var counts: [String: Int] = [:]
     private var running = 0
-    private(set) var maximumConcurrent = 0
+    private var maximumConcurrentValue = 0
+    var maximumConcurrent: Int {
+        get { lock.lock(); defer { lock.unlock() }; return maximumConcurrentValue }
+    }
 
     init(pages: [String: String], delayNanoseconds: UInt64 = 0) {
         self.pages = pages
@@ -26,17 +29,23 @@ private final class CountingTransport: HTTPTransport, @unchecked Sendable {
         return counts.values.reduce(0, +)
     }
 
+    private func begin(_ url: String) {
+        lock.lock(); defer { lock.unlock() }
+        counts[url, default: 0] += 1
+        running += 1
+        maximumConcurrentValue = max(maximumConcurrentValue, running)
+    }
+
+    private func end() {
+        lock.lock(); defer { lock.unlock() }
+        running -= 1
+    }
+
     func data(for request: URLRequest) async throws -> HTTPResponse {
         let url = try #require(request.url)
-        lock.lock()
-        counts[url.absoluteString, default: 0] += 1
-        running += 1
-        maximumConcurrent = max(maximumConcurrent, running)
-        lock.unlock()
+        begin(url.absoluteString)
         if delayNanoseconds > 0 { try? await Task.sleep(nanoseconds: delayNanoseconds) }
-        lock.lock()
-        running -= 1
-        lock.unlock()
+        end()
         let body = try #require(pages[url.absoluteString], "缺少 mock 页面：\(url.absoluteString)")
         return .init(data: Data(body.utf8), statusCode: 200, headers: [:], finalURL: url)
     }
@@ -406,7 +415,7 @@ struct JavaScriptReuseTests {
 
     @Test func concurrentEvaluationsStayIsolated() async throws {
         let evaluator = JavaScriptRuleEvaluator()
-        let results = try await withThrowingTaskGroup(of: (Int, String).self) { group in
+        let results = try await withThrowingTaskGroup(of: (Int, String).self, returning: [Int: String].self) { group in
             for index in 0..<16 {
                 group.addTask {
                     let value = try await evaluator.evaluateAsync(
