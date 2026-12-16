@@ -1,5 +1,11 @@
 import SwiftUI
 
+/// 从阅读页打开书籍详情时：「开始阅读」回到阅读页、目录里点章节在阅读页里跳过去，不再叠一层阅读页。
+struct BookDetailReaderActions {
+    let close: @MainActor () -> Void
+    let openChapter: @MainActor (Int) -> Void
+}
+
 struct BookDetailView: View {
     @EnvironmentObject private var library: BookLibraryModel
     @EnvironmentObject private var sourceLibrary: SourceLibraryModel
@@ -16,6 +22,8 @@ struct BookDetailView: View {
     /// 同题材作品放在页面自己的模型里加载：以前挂在一个可能为空的 Group 上，
     /// 区块还没内容时 Group 里没有视图，.task 根本不会执行，于是永远不显示。
     @StateObject private var similar = BookSimilarModel()
+    /// 从阅读页打开的：不显示换源（阅读页自己有），开始阅读 / 点章节都回到那个阅读页。
+    private var readerActions: BookDetailReaderActions?
 
     private static let minimumContentHeight: CGFloat = UIScreen.main.bounds.height + 300
 
@@ -28,8 +36,12 @@ struct BookDetailView: View {
         _model = StateObject(wrappedValue: BookDetailViewModel(searchBook: searchBook, source: source))
     }
 
-    init(book: Book, source: BookSource) {
-        _model = StateObject(wrappedValue: BookDetailViewModel(book: book, source: source))
+    init(book: Book, source: BookSource, readerActions: BookDetailReaderActions? = nil) {
+        self.readerActions = readerActions
+        // 从阅读页打开时目录读不出来也不自动换源：阅读页还在用这个书源，换源只在阅读页里做。
+        _model = StateObject(wrappedValue: BookDetailViewModel(
+            book: book, source: source, allowsAutoSourceFallback: readerActions == nil
+        ))
     }
 
     init(demoBook: Book, source: BookSource, chapters: [BookChapter]) {
@@ -66,7 +78,7 @@ struct BookDetailView: View {
         }
         .sheet(isPresented: $showsSourceSwitch) {
             ReadingNavigationStack {
-                SourceSwitchView(book: model.book, sources: sourceLibrary.sources) { report, source in
+                SourceSwitchView(book: model.book, sources: sourceLibrary.sources, sourceLibrary: sourceLibrary) { report, source in
                     let oldURL = model.book.bookUrl
                     model.applySourceSwitch(report, source: source)
                     Task { await library.replace(oldBookURL: oldURL, with: report.book) }
@@ -74,7 +86,10 @@ struct BookDetailView: View {
             }
         }
         .sheet(isPresented: $showsTableOfContents) {
-            BookTableOfContentsView(book: model.book, chapters: model.chapters, source: model.source)
+            BookTableOfContentsView(
+                book: model.book, chapters: model.chapters, source: model.source,
+                onSelectChapter: tocChapterHandler
+            )
         }
         .sheet(isPresented: $showsShelfPicker) {
             BookShelfPickerSheet(book: model.book, inLibrary: library.contains(model.book)) { groupIDs, reading in
@@ -138,7 +153,7 @@ struct BookDetailView: View {
                 HStack(spacing: 14) {
                     moreMenu
                     if showsCompactBar {
-                        Button { showsReader = true } label: {
+                        Button { startReading() } label: {
                             Text(readButtonTitle)
                                 .font(AppFontStyle.subheadline.weight(.semibold).themed)
                                 .foregroundStyle(ReadingTheme.ink)
@@ -163,13 +178,44 @@ struct BookDetailView: View {
     }
 
     private var readButtonTitle: String {
-        model.book.durChapterIndex > 0 || model.book.durChapterPos > 0 ? "继续阅读" : "开始阅读"
+        if readerActions != nil { return "返回阅读" }
+        return model.book.durChapterIndex > 0 || model.book.durChapterPos > 0 ? "继续阅读" : "开始阅读"
+    }
+
+    private var tocChapterHandler: (@MainActor (Int) -> Void)? {
+        guard let readerActions else { return nil }
+        return { index in
+            showsTableOfContents = false
+            readerActions.openChapter(index)
+        }
+    }
+
+    private func startReading() {
+        if let readerActions {
+            readerActions.close()
+        } else {
+            showsReader = true
+        }
+    }
+
+    /// 目录里的一章：平时推入阅读页；从阅读页打开的详情里改成回到阅读页跳到这一章。
+    @ViewBuilder
+    private func chapterLink<Label: View>(_ index: Int, @ViewBuilder label: () -> Label) -> some View {
+        if let readerActions {
+            Button { readerActions.openChapter(index) } label: { label() }
+        } else {
+            NavigationLink {
+                ReaderView(book: model.book, chapters: model.chapters, initialIndex: index, source: model.source)
+            } label: { label() }
+        }
     }
 
     private var moreMenu: some View {
         Menu {
-            Button("换源", systemImage: "arrow.triangle.2.circlepath") { showsSourceSwitch = true }
-                .disabled(sourceLibrary.sources.filter(\.enabled).count < 2)
+            if readerActions == nil {
+                Button("换源", systemImage: "arrow.triangle.2.circlepath") { showsSourceSwitch = true }
+                    .disabled(sourceLibrary.sources.filter(\.enabled).count < 2)
+            }
             Button("允许更新", systemImage: model.book.canUpdate ? "checkmark" : "circle") {
                 model.toggleCanUpdate()
                 Task { await saveCurrentBook() }
@@ -277,18 +323,20 @@ struct BookDetailView: View {
             infoRow("来源", last: true) {
                 VStack(alignment: .trailing, spacing: 2) {
                     Text(model.source.bookSourceName).lineLimit(1)
-                    Button {
-                        showsSourceSwitch = true
-                    } label: {
-                        HStack(spacing: 2) {
-                            Text("换源")
-                            Image(systemName: "chevron.right").font(AppFontStyle.caption2.weight(.semibold).themed)
+                    if readerActions == nil {
+                        Button {
+                            showsSourceSwitch = true
+                        } label: {
+                            HStack(spacing: 2) {
+                                Text("换源")
+                                Image(systemName: "chevron.right").font(AppFontStyle.caption2.weight(.semibold).themed)
+                            }
+                            .font(AppFontStyle.caption.themed)
+                            .foregroundStyle(ReadingTheme.accent)
                         }
-                        .font(AppFontStyle.caption.themed)
-                        .foregroundStyle(ReadingTheme.accent)
+                        .buttonStyle(.plain)
+                        .disabled(sourceLibrary.sources.filter(\.enabled).count < 2)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(sourceLibrary.sources.filter(\.enabled).count < 2)
                 }
             }
         }
@@ -402,7 +450,7 @@ struct BookDetailView: View {
 
     @ViewBuilder
     private var readingActions: some View {
-        Button { showsReader = true } label: {
+        Button { startReading() } label: {
             Text(readButtonTitle)
                 .font(AppFontStyle.body.weight(.semibold).themed)
                 .frame(maxWidth: .infinity, minHeight: 46)
@@ -491,14 +539,7 @@ struct BookDetailView: View {
             } else {
                 let preview = Array(model.chapters.filter { !$0.isVolume }.prefix(5))
                 ForEach(Array(preview.enumerated()), id: \.element.id) { offset, chapter in
-                    NavigationLink {
-                        ReaderView(
-                            book: model.book,
-                            chapters: model.chapters,
-                            initialIndex: chapter.index,
-                            source: model.source
-                        )
-                    } label: {
+                    chapterLink(chapter.index) {
                         HStack(spacing: 10) {
                             Text(chapter.title)
                                 .font(AppFontStyle.subheadline.themed)
@@ -716,6 +757,8 @@ private struct BookTableOfContentsView: View {
     let book: Book
     let chapters: [BookChapter]
     let source: BookSource
+    /// 从阅读页打开的详情：点章节交给阅读页跳转，不再推入新的阅读页。
+    var onSelectChapter: (@MainActor (Int) -> Void)? = nil
     @State private var searchText = ""
     @State private var descending = false
 
@@ -734,6 +777,19 @@ private struct BookTableOfContentsView: View {
         book.durChapterTitle?.isEmpty == false || book.durChapterIndex > 0
     }
 
+    private func chapterRow(_ chapter: BookChapter) -> some View {
+        HStack(spacing: 12) {
+            Text("\(chapter.index + 1)")
+                .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 42, alignment: .trailing)
+            Text(chapter.title).lineLimit(2)
+            Spacer()
+            if chapter.index == book.durChapterIndex {
+                Image(systemName: "location.fill").foregroundStyle(ReadingTheme.accent)
+            }
+            if chapter.isVip { Image(systemName: "lock.fill").foregroundStyle(.orange) }
+        }
+    }
+
     var body: some View {
         ReadingNavigationStack {
             ScrollViewReader { proxy in
@@ -742,19 +798,13 @@ private struct BookTableOfContentsView: View {
                 if chapter.isVolume {
                     Text(chapter.title).font(AppFontStyle.headline.themed).foregroundStyle(ReadingTheme.accent)
                 } else {
-                    NavigationLink {
-                        ReaderView(book: book, chapters: chapters, initialIndex: chapter.index, source: source)
-                    } label: {
-                        HStack(spacing: 12) {
-                            Text("\(chapter.index + 1)")
-                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 42, alignment: .trailing)
-                            Text(chapter.title).lineLimit(2)
-                            Spacer()
-                            if chapter.index == book.durChapterIndex {
-                                Image(systemName: "location.fill").foregroundStyle(ReadingTheme.accent)
-                            }
-                            if chapter.isVip { Image(systemName: "lock.fill").foregroundStyle(.orange) }
-                        }
+                    if let onSelectChapter {
+                        Button { onSelectChapter(chapter.index) } label: { chapterRow(chapter) }
+                            .foregroundStyle(.primary)
+                    } else {
+                        NavigationLink {
+                            ReaderView(book: book, chapters: chapters, initialIndex: chapter.index, source: source)
+                        } label: { chapterRow(chapter) }
                     }
                 }
                 }

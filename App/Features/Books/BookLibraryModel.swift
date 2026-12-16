@@ -90,6 +90,8 @@ final class BookLibraryModel: ObservableObject {
     private let updateCoordinator: BookUpdateCoordinator
     private let chapterRepository: any BookChapterRepository
     private let groupRepository: any BookGroupRepository
+    /// EPUB 标注所在的数据库：书移出书架 / 删掉文件时一起删它的标注（测试和演示可不传）。
+    private let annotationDatabase: LegadoDatabase?
     private let pendingProgressKey = "pendingBookReadingProgress"
     private let progressDefaults: UserDefaults
     private var pendingProgress: [String: BookProgress]
@@ -109,9 +111,11 @@ final class BookLibraryModel: ObservableObject {
         updateCoordinator: BookUpdateCoordinator = .init(),
         chapterRepository: any BookChapterRepository = FileBookChapterRepository.live(),
         groupRepository: any BookGroupRepository = InMemoryBookGroupRepository(),
-        progressDefaults: UserDefaults = .standard
+        progressDefaults: UserDefaults = .standard,
+        annotationDatabase: LegadoDatabase? = nil
     ) {
         self.repository = repository
+        self.annotationDatabase = annotationDatabase
         self.localDirectory = localDirectory ?? FileManager.default.temporaryDirectory.appendingPathComponent("LegadoLocalBooks")
         localFiles = LocalFileService(directory: self.localDirectory)
         self.updateCoordinator = updateCoordinator
@@ -147,7 +151,8 @@ final class BookLibraryModel: ObservableObject {
             groupRepository: SQLiteBookGroupRepository(
                 database: database,
                 legacyFileURL: base.appendingPathComponent("book-groups.json")
-            )
+            ),
+            annotationDatabase: database
         )
         model.seedsSmartShelves = true
         return model
@@ -605,8 +610,15 @@ final class BookLibraryModel: ObservableObject {
             pendingProgress[url] = nil
             try? await chapterRepository.remove(bookURL: url)
             Self.removeLocalArtifacts(forBookURL: url)
+            await removeAnnotations(bookURL: url)
         }
         persistPendingProgress()
+    }
+
+    /// 书已经不在书架上：删掉它的 EPUB 标注（高亮、底线、笔记）。
+    private func removeAnnotations(bookURL: String) async {
+        guard let annotationDatabase, !books.contains(where: { $0.bookUrl == bookURL }) else { return }
+        try? await annotationDatabase.deleteAnnotations(bookURL: bookURL)
     }
 
     func importLocalFiles(_ urls: [URL]) async {
@@ -878,8 +890,9 @@ final class BookLibraryModel: ObservableObject {
         pendingProgress[url.absoluteString] = nil
         persistPendingProgress()
         try? await chapterRepository.remove(bookURL: url.absoluteString)
-        // 文件管理里删、书架删都走这里：漫画 / PDF 的阅读设置、有声书解压的音频一起清掉。
+        // 文件管理里删、书架删都走这里：漫画 / PDF 的阅读设置、有声书解压的音频、EPUB 标注一起清掉。
         Self.removeLocalArtifacts(forBookURL: url.absoluteString)
+        await removeAnnotations(bookURL: url.absoluteString)
         if let staged { try await localFiles.finishRemoval(staged) }
     }
 

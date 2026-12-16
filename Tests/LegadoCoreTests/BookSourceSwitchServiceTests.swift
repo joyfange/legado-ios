@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import LegadoCore
 
@@ -233,6 +234,182 @@ struct BookSourceSwitchServiceTests {
         #expect(await contentLoader.nextURL == "third")
         #expect(report.book.durChapterPos == 88)
         #expect(report.verifiedContent?.content == "验证后的正文")
+    }
+
+    @Test func authorCheckIgnoresPrefixesAndRequiresCompatibleAuthor() {
+        #expect(SourceSwitchMatching.authorMatches("作者：林舟", bookAuthor: "林舟"))
+        #expect(SourceSwitchMatching.authorMatches("林舟 著", bookAuthor: "林舟"))
+        #expect(!SourceSwitchMatching.authorMatches("另一位", bookAuthor: "林舟"))
+        #expect(!SourceSwitchMatching.authorMatches("", bookAuthor: "林舟"))
+        // 书本身没有作者：不拦。
+        #expect(SourceSwitchMatching.authorMatches("任何人", bookAuthor: ""))
+    }
+
+    @Test func checkAuthorDropsCandidatesWithOtherAuthors() async {
+        let current = Book(bookUrl: "old", name: "长夜里的灯", author: "林舟", origin: "old-source")
+        let exact = SearchBook(bookURL: "new-a", origin: "source-a", originName: "甲源", type: 0, name: "长夜里的灯", author: "作者：林舟")
+        let other = SearchBook(bookURL: "new-b", origin: "source-b", originName: "乙源", type: 0, name: "长夜里的灯", author: "另一位")
+        let report = BookSearchReport(books: [], outcomes: [
+            .init(sourceID: "source-a", books: [exact], diagnostics: [], elapsedMs: 120),
+            .init(sourceID: "source-b", books: [other], diagnostics: [], elapsedMs: 80)
+        ])
+        let service = BookSourceSwitchService(searcher: StubSwitchSearch(report: report))
+        let sources = ["source-a", "source-b"].map {
+            var source = BookSource(bookSourceUrl: $0, bookSourceName: $0)
+            source.searchUrl = "/search"
+            return source
+        }
+        let loose = await service.candidates(for: current, sources: sources)
+        let strict = await service.candidates(for: current, sources: sources, checkAuthor: true)
+        let looseURLs = loose.map(\.book.bookURL)
+        let strictURLs = strict.map(\.book.bookURL)
+        #expect(looseURLs == ["new-a", "new-b"])
+        #expect(strictURLs == ["new-a"])
+        let respond = strict.first?.respondMs
+        #expect(respond == 120)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func searchProgressCountsSearchedSources() async {
+        let candidate = SearchBook(bookURL: "a-book", origin: "a", originName: "A", type: 0, name: "书")
+        let report = BookSearchReport(books: [], outcomes: [
+            .init(sourceID: "a", books: [candidate], diagnostics: []),
+            .init(sourceID: "b", books: [], diagnostics: [])
+        ])
+        let service = BookSourceSwitchService(searcher: StubSwitchSearch(report: report))
+        let sources = ["old", "a", "b"].map {
+            var source = BookSource(bookSourceUrl: $0, bookSourceName: $0)
+            source.searchUrl = "/search"
+            return source
+        }
+        var updates: [BookSourceSearchProgress] = []
+        for await update in await service.candidateProgress(for: Book(bookUrl: "old-book", name: "书", origin: "old"), sources: sources) {
+            updates.append(update)
+        }
+        let searched = updates.map(\.searched)
+        let totals = Set(updates.map(\.total))
+        #expect(searched == [0, 1, 2])
+        #expect(totals == [2])
+        let lastCount = updates.last?.candidates.count
+        #expect(lastCount == 1)
+    }
+
+    @Test func filterMatchesSourceNameOrLatestChapter() {
+        var book = SearchBook(bookURL: "u", origin: "o", originName: "笔趣阁", type: 0, name: "书")
+        book.latestChapterTitle = "第一百章 Finale"
+        let candidate = BookSourceCandidate(book: book, score: 0)
+        #expect(SourceSwitchMatching.matches(candidate, filter: ""))
+        #expect(SourceSwitchMatching.matches(candidate, filter: " 笔趣 "))
+        #expect(SourceSwitchMatching.matches(candidate, filter: "finale"))
+        #expect(!SourceSwitchMatching.matches(candidate, filter: "起点"))
+    }
+
+    @Test func groupScopeAndSearchAllFallback() {
+        var first = BookSource(bookSourceUrl: "a", bookSourceName: "A")
+        first.bookSourceGroup = "精品"
+        first.searchUrl = "/s"
+        var second = BookSource(bookSourceUrl: "b", bookSourceName: "B")
+        second.bookSourceGroup = "备用"
+        second.searchUrl = "/s"
+        var disabled = BookSource(bookSourceUrl: "c", bookSourceName: "C")
+        disabled.bookSourceGroup = "精品"
+        disabled.searchUrl = "/s"
+        disabled.enabled = false
+        let all = [first, second, disabled]
+        let scopedIDs = SourceSwitchMatching.sources(all, inGroup: "精品").map(\.id)
+        let everyID = SourceSwitchMatching.sources(all, inGroup: "").map(\.id)
+        #expect(scopedIDs == ["a", "c"])
+        #expect(everyID == ["a", "b", "c"])
+        #expect(SourceSwitchMatching.searchableCount(all, inGroup: "精品", excludingOrigin: "x") == 1)
+        #expect(SourceSwitchMatching.searchableCount(all, inGroup: "精品", excludingOrigin: "a") == 0)
+        #expect(SourceSwitchMatching.offersSearchAll(group: "精品", finished: true, candidateCount: 0))
+        #expect(!SourceSwitchMatching.offersSearchAll(group: "", finished: true, candidateCount: 0))
+        #expect(!SourceSwitchMatching.offersSearchAll(group: "精品", finished: false, candidateCount: 0))
+        #expect(!SourceSwitchMatching.offersSearchAll(group: "精品", finished: true, candidateCount: 2))
+    }
+
+    @Test func optionsPersistInDefaults() throws {
+        let suite = "switch-options-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let initial = SourceSwitchOptions.load(from: defaults)
+        #expect(initial == SourceSwitchOptions())
+        #expect(SourceSwitchOptions.autoChangeEnabled(defaults))
+        SourceSwitchOptions(checkAuthor: true, loadTOC: true, group: "精品").save(to: defaults)
+        let loaded = SourceSwitchOptions.load(from: defaults)
+        #expect(loaded == SourceSwitchOptions(checkAuthor: true, loadTOC: true, group: "精品"))
+        defaults.set(false, forKey: SourceSwitchOptions.autoChangeKey)
+        #expect(!SourceSwitchOptions.autoChangeEnabled(defaults))
+    }
+
+    @Test func automaticChangeHonoursAuthorCheckAndExcludedSources() async {
+        var current = Book(bookUrl: "old-book", name: "书", author: "林舟", origin: "gone")
+        current.durChapterTitle = "有效目录"
+        let wrongAuthor = SearchBook(bookURL: "valid-book", origin: "valid", originName: "好源", type: 0, name: "书", author: "别人")
+        let search = StubSwitchSearch(report: .init(books: [], outcomes: [
+            .init(sourceID: "valid", books: [wrongAuthor], diagnostics: [])
+        ]))
+        let loader = CandidateAwareSwitchLoader()
+        let service = BookSourceSwitchService(searcher: search, detailLoader: loader, chapterLoader: loader,
+                                              contentLoader: SwitchContentLoader(),
+                                              chapterRepository: InMemoryBookChapterRepository())
+        var source = BookSource(bookSourceUrl: "valid", bookSourceName: "好源")
+        source.searchUrl = "/search"
+
+        let strict = await service.firstAvailableSource(for: current, sources: [source], checkAuthor: true)
+        #expect(strict?.source.id == nil)
+        let excluded = await service.firstAvailableSource(for: current, sources: [source], excludingSourceIDs: ["valid"])
+        #expect(excluded?.source.id == nil)
+        let loose = await service.firstAvailableSource(for: current, sources: [source])
+        #expect(loose?.source.id == "valid")
+        // 按章节名找回阅读位置。
+        let title = loose?.report.book.durChapterTitle
+        #expect(title == "有效目录")
+        #expect(loose?.report.exactChapterMatch == true)
+    }
+
+    @Test func preloadedDirectoryIsUsedWithoutFetchingAgain() async throws {
+        let preloadedChapter = BookChapter(url: "pre", title: "预载目录", bookUrl: "new", index: 0)
+        let preloaded = PreloadedSourceTOC(book: Book(bookUrl: "new", name: "书", origin: "new"), chapters: [preloadedChapter])
+        // 载入器只会返回空目录：用了预载目录才能换源成功。
+        let loader = StubSwitchLoader(chapters: [])
+        let service = BookSourceSwitchService(detailLoader: loader, chapterLoader: loader, contentLoader: SwitchContentLoader(),
+                                              chapterRepository: InMemoryBookChapterRepository())
+        let report = try #require(await service.prepareSwitch(
+            current: Book(bookUrl: "old", name: "书", origin: "old"),
+            candidate: SearchBook(bookURL: "new", origin: "new", originName: "新源", type: 0, name: "书"),
+            source: BookSource(bookSourceUrl: "new", bookSourceName: "新源"),
+            preloaded: preloaded
+        ))
+        let titles = report.chapters.map(\.title)
+        #expect(titles == ["预载目录"])
+        #expect(preloaded.readableCount == 1)
+        #expect(preloaded.latestChapterTitle == "预载目录")
+    }
+
+    @Test func cacheRequestComputesRangeFromCurrentOrFirstChapter() {
+        var volume = BookChapter(url: "v", title: "卷一", bookUrl: "b", index: 0)
+        volume.isVolume = true
+        let chapters = [volume] + (1...200).map { BookChapter(url: "c\($0)", title: "第\($0)章", bookUrl: "b", index: $0) }
+        let fromCurrent = ChapterCacheRequest(start: .currentChapter, count: .chapters(50)).jobs(chapters: chapters, currentIndex: 10)
+        let firstURL = fromCurrent.first?.chapter.url
+        let lastURL = fromCurrent.last?.chapter.url
+        #expect(fromCurrent.count == 50)
+        #expect(firstURL == "c10")
+        #expect(lastURL == "c59")
+        let fromFirst = ChapterCacheRequest(start: .firstChapter, count: .chapters(100)).jobs(chapters: chapters, currentIndex: 150)
+        let firstOfFirst = fromFirst.first?.chapter.url
+        #expect(fromFirst.count == 100)
+        #expect(firstOfFirst == "c1")
+        let remaining = ChapterCacheRequest(start: .currentChapter, count: .allRemaining).jobs(chapters: chapters, currentIndex: 190)
+        #expect(remaining.count == 11)
+        let clamped = ChapterCacheRequest(start: .currentChapter, count: .chapters(50)).startIndex(currentIndex: 999, chapterCount: chapters.count)
+        #expect(clamped == 200)
+        let retry = ChapterCacheRequest.retryJobs(chapters: chapters, failedURLs: ["c3", "c1", "missing"])
+        let retryURLs = retry.map(\.chapter.url)
+        #expect(retryURLs == ["c1", "c3"])
+        let nextOfFirst = retry.first?.nextChapterURL
+        #expect(nextOfFirst == "c2")
+        #expect(ChapterCacheRequest.retryJobs(chapters: chapters, failedURLs: []).isEmpty)
     }
 }
 

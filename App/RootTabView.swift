@@ -1840,8 +1840,10 @@ struct BookshelfReadView: View {
     let book: Book
     let source: BookSource?
     @EnvironmentObject private var library: BookLibraryModel
+    @EnvironmentObject private var sourceLibrary: SourceLibraryModel
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = BookshelfReadViewModel()
+    @AppStorage(SourceSwitchOptions.autoChangeKey) private var autoChangeSource = true
     /// 目录读好就直接创建阅读页，和推入动画一起滑进来（参考应用），不再先显示一页空白背景。
     private var showsReader: Bool { !model.chapters.isEmpty && model.resolvedBook != nil }
 
@@ -1858,7 +1860,7 @@ struct BookshelfReadView: View {
         Group {
             if showsReader, !model.chapters.isEmpty, let resolvedBook = model.resolvedBook {
                 Group {
-                    if let source {
+                    if let source = model.resolvedSource ?? source {
                         ReaderView(
                             book: resolvedBook,
                             chapters: model.chapters,
@@ -1899,6 +1901,29 @@ struct BookshelfReadView: View {
         .onChange(of: model.errorMessage != nil) { if $0 { ReaderOpenSignal.ready = true } }
         // 整页垫一层阅读背景（含状态栏和底部横条区域），任何时候都不会露出白底。
         .background(ReaderOpeningBackdrop().ignoresSafeArea())
+        // 打开时自动换源的横幅：「正在自动换源…」一直显示，结果停留几秒后收起。
+        .overlay(alignment: .top) {
+            if let notice = model.autoSourceNotice {
+                Text(notice)
+                    .font(.footnote.weight(.medium))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(.top, 12)
+                    .padding(.horizontal, 24)
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+                    .accessibilityIdentifier("reader.autoSourceBanner")
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: model.autoSourceNotice)
+        .task(id: model.autoSourceNotice) {
+            guard let notice = model.autoSourceNotice, !notice.hasPrefix("正在") else { return }
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled, model.autoSourceNotice == notice else { return }
+            model.dismissAutoSourceNotice()
+        }
         .task {
             LegadoCrashLog.mark("打开书籍《\(book.name)》 来源 \(source?.bookSourceName ?? "本地")")
             var target = book
@@ -1910,7 +1935,25 @@ struct BookshelfReadView: View {
                     target = found
                 }
             }
-            await model.load(book: target, source: source)
+            var resolvedSource = source
+            var autoChange: BookshelfReadViewModel.AutoSourceChange?
+            if target.origin != "local", !ProcessInfo.processInfo.arguments.contains("-uiDemo") {
+                // 书源库还没读出来时先读完，免得把「还没读到」当成「书源已删除」。
+                if !sourceLibrary.hasLoaded { await sourceLibrary.load() }
+                if resolvedSource == nil {
+                    resolvedSource = sourceLibrary.sources.first { $0.bookSourceUrl == target.origin }
+                }
+                if sourceLibrary.hasLoaded, library.books.contains(where: { $0.bookUrl == target.bookUrl }) {
+                    let library = self.library
+                    autoChange = .init(
+                        sources: sourceLibrary.sources,
+                        enabled: autoChangeSource,
+                        checkAuthor: SourceSwitchOptions.load().checkAuthor,
+                        persist: { oldURL, replacement in await library.replace(oldBookURL: oldURL, with: replacement) }
+                    )
+                }
+            }
+            await model.load(book: target, source: resolvedSource, autoChange: autoChange)
             LegadoCrashLog.mark("目录读取完成 \(model.chapters.count) 章 错误 \(model.errorMessage ?? "无")")
         }
     }

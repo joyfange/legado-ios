@@ -233,6 +233,61 @@ public struct ChapterCacheJob: Sendable, Equatable {
     }
 }
 
+/// 缓存一章的结果。
+public enum ChapterCacheOutcome: Sendable, Equatable {
+    case alreadyCached
+    case cached
+    case failed
+    case cancelled
+}
+
+/// 阅读页「缓存」面板的选择：从哪一章开始、缓存多少章。
+public struct ChapterCacheRequest: Sendable, Equatable {
+    public enum Start: Sendable, Equatable, Hashable { case currentChapter, firstChapter }
+    public enum Count: Sendable, Equatable, Hashable {
+        case chapters(Int)
+        /// 起点之后的全部章节。
+        case allRemaining
+    }
+
+    public var start: Start
+    public var count: Count
+
+    public init(start: Start, count: Count) {
+        self.start = start
+        self.count = count
+    }
+
+    public func startIndex(currentIndex: Int, chapterCount: Int) -> Int {
+        guard chapterCount > 0 else { return 0 }
+        switch start {
+        case .firstChapter: return 0
+        case .currentChapter: return min(max(currentIndex, 0), chapterCount - 1)
+        }
+    }
+
+    public var limit: Int? {
+        switch count {
+        case .chapters(let value): return max(value, 0)
+        case .allRemaining: return nil
+        }
+    }
+
+    public func jobs(chapters: [BookChapter], currentIndex: Int) -> [ChapterCacheJob] {
+        ChapterCachePlanner.plan(
+            chapters: chapters,
+            startIndex: startIndex(currentIndex: currentIndex, chapterCount: chapters.count),
+            limit: limit
+        )
+    }
+
+    /// 只重试失败的章节（按目录顺序）。
+    public static func retryJobs(chapters: [BookChapter], failedURLs: Set<String>) -> [ChapterCacheJob] {
+        guard !failedURLs.isEmpty else { return [] }
+        return ChapterCachePlanner.plan(chapters: chapters, startIndex: 0).filter { failedURLs.contains($0.chapter.url) }
+    }
+}
+
 public enum ChapterCachePlanner {
     public static func plan(chapters: [BookChapter], startIndex: Int, limit: Int? = nil) -> [ChapterCacheJob] {
         guard !chapters.isEmpty, limit.map({ $0 > 0 }) ?? true else { return [] }
@@ -365,14 +420,26 @@ public actor ChapterContentCoordinator {
         source: BookSource,
         nextChapterURL: String? = nil
     ) async -> Bool {
+        await cacheChapter(book: book, chapter: chapter, source: source, nextChapterURL: nextChapterURL) == .cached
+    }
+
+    /// 缓存一章，并说明结果：本来就有可用缓存、这次取到并存好、还是没取到（缓存面板据此统计失败章节）。
+    public func cacheChapter(
+        book: Book,
+        chapter: BookChapter,
+        source: BookSource,
+        nextChapterURL: String? = nil
+    ) async -> ChapterCacheOutcome {
         // 与 load() 同一判定：配置指纹已过期的缓存不能算“已缓存”，否则离线缓存会跳过它，
         // 阅读时却因指纹不符而重新走网络。
         if let cached = try? await cache.load(bookURL: book.bookUrl, chapterURL: chapter.url),
-           Self.isUsable(cached, for: source) { return false }
+           Self.isUsable(cached, for: source) { return .alreadyCached }
         let result = await load(book: book, chapter: chapter, source: source, nextChapterURL: nextChapterURL,
                                 maxPages: 20, forceRefresh: false, isPrefetch: true)
-        return !Task.isCancelled && !result.report.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard !Task.isCancelled else { return .cancelled }
+        let ok = !result.report.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !result.report.diagnostics.contains(where: { $0.severity == .error })
+        return ok ? .cached : .failed
     }
 
     static func isUsable(_ cached: CachedChapterContent, for source: BookSource) -> Bool {

@@ -41,6 +41,8 @@ final class SourceImportFile: @unchecked Sendable {
 final class SourceLibraryModel: ObservableObject {
     @Published private(set) var sources: [BookSource] = []
     @Published private(set) var isWorking = false
+    /// 书源库已经读过一次（成功或失败）：自动换源据此区分「书源已删除」和「书源还没读出来」。
+    @Published private(set) var hasLoaded = false
     @Published var notice: Notice?
     @Published var pendingImport: PendingImport?
 
@@ -173,9 +175,15 @@ final class SourceLibraryModel: ObservableObject {
     }
 
     func load() async {
-        guard sources.isEmpty else { return }
+        guard sources.isEmpty else {
+            hasLoaded = true
+            return
+        }
         isWorking = true
-        defer { isWorking = false }
+        defer {
+            isWorking = false
+            hasLoaded = true
+        }
         do {
             sources = try await repository.load()
             persistedSources = sources
@@ -241,6 +249,20 @@ final class SourceLibraryModel: ObservableObject {
     func remove(sourceIDs: Set<String>) async {
         guard !sourceIDs.isEmpty else { return }
         await persist(sources.filter { !sourceIDs.contains($0.id) }, successTitle: "已删除 \(sourceIDs.count) 个书源")
+    }
+
+    /// 换源页行菜单「置顶 / 置底」：把书源的排序编号改成比现有最小的还小（或比最大的还大）。
+    func moveToEdge(_ sourceID: String, top: Bool) async {
+        var updated = sources
+        guard let index = updated.firstIndex(where: { $0.id == sourceID }) else { return }
+        let others = updated.indices.filter { $0 != index }.map { updated[$0].customOrder }
+        updated[index].customOrder = Self.edgeOrder(others: others, top: top)
+        await persist(updated, successTitle: top ? "已置顶" : "已置底")
+    }
+
+    nonisolated static func edgeOrder(others: [Int], top: Bool) -> Int {
+        if top { return (others.min() ?? 1) - 1 }
+        return (others.max() ?? -1) + 1
     }
 
     func setEnabled(_ enabled: Bool, for sourceID: String) async {

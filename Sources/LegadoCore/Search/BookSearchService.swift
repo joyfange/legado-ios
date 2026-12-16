@@ -4,11 +4,14 @@ public struct SourceSearchOutcome: Sendable {
     public var sourceID: String
     public var books: [SearchBook]
     public var diagnostics: [RuleDiagnostic]
+    /// 这个书源本次搜索用了多少毫秒（换源页显示响应时间；测试桩可不填）。
+    public var elapsedMs: Int?
 
-    public init(sourceID: String, books: [SearchBook], diagnostics: [RuleDiagnostic]) {
+    public init(sourceID: String, books: [SearchBook], diagnostics: [RuleDiagnostic], elapsedMs: Int? = nil) {
         self.sourceID = sourceID
         self.books = books
         self.diagnostics = diagnostics
+        self.elapsedMs = elapsedMs
     }
 }
 
@@ -206,8 +209,12 @@ public struct BookSearchService: Sendable {
                             normalIndex += 1
                         }
                         group.addTask {
-                            await search(keyword: keyword, page: page, source: source,
-                                         timeoutLimit: enabled.count > 1 ? 8 : 30)
+                            let started = DispatchTime.now().uptimeNanoseconds
+                            var outcome = await search(keyword: keyword, page: page, source: source,
+                                                       timeoutLimit: enabled.count > 1 ? 8 : 30)
+                            let finished = DispatchTime.now().uptimeNanoseconds
+                            outcome.elapsedMs = Int((finished &- started) / 1_000_000)
+                            return outcome
                         }
                         return true
                     }

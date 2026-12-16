@@ -36,11 +36,132 @@ extension NetworkBookService: BookDetailLoading {}
 public struct BookSourceCandidate: Identifiable, Sendable, Equatable {
     public var book: SearchBook
     public var score: Int
+    /// 这个书源搜索用了多少毫秒（换源页显示）；不知道时为 nil。
+    public var respondMs: Int?
     public var id: String { book.origin + "|" + book.bookURL }
 
-    public init(book: SearchBook, score: Int) {
+    public init(book: SearchBook, score: Int, respondMs: Int? = nil) {
         self.book = book
         self.score = score
+        self.respondMs = respondMs
+    }
+}
+
+/// 换源搜索进度：已找到的候选、已搜完几个书源、一共要搜几个。
+public struct BookSourceSearchProgress: Sendable, Equatable {
+    public var candidates: [BookSourceCandidate]
+    public var searched: Int
+    public var total: Int
+
+    public init(candidates: [BookSourceCandidate], searched: Int, total: Int) {
+        self.candidates = candidates
+        self.searched = searched
+        self.total = total
+    }
+}
+
+/// 换源时预先载入的目录（「载入目录」开关打开时，搜到候选就先取它的详情和目录；选中时不再重取）。
+public struct PreloadedSourceTOC: Sendable {
+    public var book: Book
+    public var chapters: [BookChapter]
+    public var diagnostics: [RuleDiagnostic]
+
+    public init(book: Book, chapters: [BookChapter], diagnostics: [RuleDiagnostic] = []) {
+        self.book = book
+        self.chapters = chapters
+        self.diagnostics = diagnostics
+    }
+
+    public var latestChapterTitle: String? { chapters.last(where: { !$0.isVolume })?.title }
+    public var readableCount: Int { chapters.reduce(0) { $0 + ($1.isVolume ? 0 : 1) } }
+}
+
+/// 换源页的选项（与 Legado / 参考应用同名设置，存在 UserDefaults）。
+public struct SourceSwitchOptions: Sendable, Equatable {
+    public static let checkAuthorKey = "changeSourceCheckAuthor"
+    public static let loadTOCKey = "changeSourceLoadToc"
+    public static let groupKey = "changeSourceGroup"
+    /// 自动换源总开关（参考应用默认打开）。
+    public static let autoChangeKey = "autoChangeSource"
+
+    /// 校验作者：只留作者一致的结果（默认关，和 Legado 一样只看书名）。
+    public var checkAuthor: Bool
+    /// 载入目录：搜到候选就先取目录，显示章数和最新章节，选中时直接用（默认关：每个书源多一次请求）。
+    public var loadTOC: Bool
+    /// 按分组搜索：空字符串表示全部书源。
+    public var group: String
+
+    public init(checkAuthor: Bool = false, loadTOC: Bool = false, group: String = "") {
+        self.checkAuthor = checkAuthor
+        self.loadTOC = loadTOC
+        self.group = group
+    }
+
+    public static func load(from defaults: UserDefaults = .standard) -> SourceSwitchOptions {
+        .init(
+            checkAuthor: defaults.object(forKey: checkAuthorKey) as? Bool ?? false,
+            loadTOC: defaults.object(forKey: loadTOCKey) as? Bool ?? false,
+            group: defaults.string(forKey: groupKey) ?? ""
+        )
+    }
+
+    public func save(to defaults: UserDefaults = .standard) {
+        defaults.set(checkAuthor, forKey: Self.checkAuthorKey)
+        defaults.set(loadTOC, forKey: Self.loadTOCKey)
+        defaults.set(group, forKey: Self.groupKey)
+    }
+
+    public static func autoChangeEnabled(_ defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: autoChangeKey) as? Bool ?? true
+    }
+}
+
+/// 换源页的纯逻辑：作者校验、结果筛选、分组范围。
+public enum SourceSwitchMatching {
+    public static func normalize(_ value: String) -> String {
+        String(value.unicodeScalars.filter {
+            !CharacterSet.whitespacesAndNewlines.contains($0) && !CharacterSet.punctuationCharacters.contains($0)
+        }).lowercased()
+    }
+
+    public static func normalizeAuthor(_ value: String) -> String {
+        normalize(value.replacingOccurrences(of: "作者", with: "").replacingOccurrences(of: "著", with: ""))
+    }
+
+    /// 校验作者：书本身没有作者时不拦；候选没写作者时不算一致；去掉「作者：」「著」和标点后相同或互相包含算一致。
+    public static func authorMatches(_ candidateAuthor: String, bookAuthor: String) -> Bool {
+        let expected = normalizeAuthor(bookAuthor)
+        guard !expected.isEmpty else { return true }
+        let actual = normalizeAuthor(candidateAuthor)
+        guard !actual.isEmpty else { return false }
+        return actual == expected || actual.contains(expected) || expected.contains(actual)
+    }
+
+    /// 换源结果筛选：书源名或最新章节包含关键字（不分大小写）；关键字为空时全部保留。
+    public static func matches(_ candidate: BookSourceCandidate, filter: String) -> Bool {
+        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return true }
+        if candidate.book.originName.localizedCaseInsensitiveContains(query) { return true }
+        return candidate.book.latestChapterTitle?.localizedCaseInsensitiveContains(query) ?? false
+    }
+
+    /// 按分组搜索时参与的书源；分组为空表示全部。
+    public static func sources(_ sources: [BookSource], inGroup group: String) -> [BookSource] {
+        let trimmed = group.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return sources }
+        return sources.filter { $0.hasGroup(trimmed) }
+    }
+
+    /// 分组里能用来搜索的书源（启用、有搜索地址、不是当前书源）有几个。
+    public static func searchableCount(_ sources: [BookSource], inGroup group: String, excludingOrigin origin: String) -> Int {
+        Self.sources(sources, inGroup: group).filter {
+            $0.enabled && $0.bookSourceUrl != origin && $0.searchUrl?.isEmpty == false
+        }.count
+    }
+
+    /// 按分组搜完（或分组里根本没有可搜的书源）却一个结果都没有：提示「搜索全部」。
+    public static func offersSearchAll(group: String, finished: Bool, candidateCount: Int) -> Bool {
+        !group.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && finished && candidateCount == 0
     }
 }
 
@@ -144,16 +265,41 @@ public actor BookSourceSwitchService {
         self.mapper = mapper
     }
 
-    public func candidates(for book: Book, sources: [BookSource]) async -> [BookSourceCandidate] {
+    public func candidates(for book: Book, sources: [BookSource], checkAuthor: Bool = false) async -> [BookSourceCandidate] {
         var result: [BookSourceCandidate] = []
-        for await update in candidateUpdates(for: book, sources: sources) {
+        for await update in candidateUpdates(for: book, sources: sources, checkAuthor: checkAuthor) {
             guard !Task.isCancelled else { return result }
             result = update
         }
         return result
     }
 
-    public func candidateUpdates(for book: Book, sources: [BookSource]) -> AsyncStream<[BookSourceCandidate]> {
+    public func candidateUpdates(
+        for book: Book,
+        sources: [BookSource],
+        checkAuthor: Bool = false
+    ) -> AsyncStream<[BookSourceCandidate]> {
+        let progress = candidateProgress(for: book, sources: sources, checkAuthor: checkAuthor)
+        return AsyncStream { continuation in
+            let task = Task {
+                for await update in progress {
+                    guard !Task.isCancelled else { break }
+                    // 第一条是「还没搜完任何书源」的起始进度，只给需要进度的换源页用。
+                    guard update.searched > 0 else { continue }
+                    continuation.yield(update.candidates)
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// 换源搜索：每搜完一个书源报告一次进度（已找到的候选按匹配程度排好）。
+    public func candidateProgress(
+        for book: Book,
+        sources: [BookSource],
+        checkAuthor: Bool = false
+    ) -> AsyncStream<BookSourceSearchProgress> {
         let eligible = sources.enumerated()
             .filter { $0.element.enabled && $0.element.bookSourceUrl != book.origin && $0.element.searchUrl?.isEmpty == false }
             .sorted {
@@ -163,16 +309,23 @@ public actor BookSourceSwitchService {
             .map(\.element)
         guard !eligible.isEmpty else { return AsyncStream { $0.finish() } }
         let eligibleIDs = Set(eligible.map(\.id))
+        let total = eligibleIDs.count
         let searcher = self.searcher
         return AsyncStream { continuation in
+            continuation.yield(.init(candidates: [], searched: 0, total: total))
             let task = Task {
                 var found: [String: SearchBook] = [:]
+                var timings: [String: Int] = [:]
+                var searched = Set<String>()
                 for await outcome in searcher.searchStream(keyword: book.name, sources: eligible) {
                     guard !Task.isCancelled else { break }
+                    if eligibleIDs.contains(outcome.sourceID) { searched.insert(outcome.sourceID) }
+                    if let elapsed = outcome.elapsedMs { timings[outcome.sourceID] = elapsed }
                     for candidate in outcome.books where eligibleIDs.contains(candidate.origin) {
                         found[BookSourceCandidate(book: candidate, score: 0).id] = candidate
                     }
-                    continuation.yield(Self.ranked(Array(found.values), for: book))
+                    let ranked = Self.ranked(Array(found.values), for: book, checkAuthor: checkAuthor, timings: timings)
+                    continuation.yield(.init(candidates: ranked, searched: min(max(searched.count, 1), total), total: total))
                 }
                 continuation.finish()
             }
@@ -180,17 +333,23 @@ public actor BookSourceSwitchService {
         }
     }
 
-    private nonisolated static func ranked(_ books: [SearchBook], for book: Book) -> [BookSourceCandidate] {
-        let normalizedName = normalize(book.name)
-        let normalizedAuthor = normalizeAuthor(book.author)
+    nonisolated static func ranked(
+        _ books: [SearchBook],
+        for book: Book,
+        checkAuthor: Bool = false,
+        timings: [String: Int] = [:]
+    ) -> [BookSourceCandidate] {
+        let normalizedName = SourceSwitchMatching.normalize(book.name)
+        let normalizedAuthor = SourceSwitchMatching.normalizeAuthor(book.author)
         return books.compactMap { candidate in
-            guard normalize(candidate.name) == normalizedName else { return nil }
-            let author = normalizeAuthor(candidate.author)
+            guard SourceSwitchMatching.normalize(candidate.name) == normalizedName else { return nil }
+            if checkAuthor, !SourceSwitchMatching.authorMatches(candidate.author, bookAuthor: book.author) { return nil }
+            let author = SourceSwitchMatching.normalizeAuthor(candidate.author)
             var score = 100
             if !normalizedAuthor.isEmpty && author == normalizedAuthor { score += 80 }
             if candidate.latestChapterTitle?.isEmpty == false { score += 10 }
             score -= max(candidate.originOrder, 0)
-            return BookSourceCandidate(book: candidate, score: score)
+            return BookSourceCandidate(book: candidate, score: score, respondMs: timings[candidate.origin])
         }
         .sorted {
             if $0.score != $1.score { return $0.score > $1.score }
@@ -198,25 +357,41 @@ public actor BookSourceSwitchService {
         }
     }
 
-    public func prepareSwitch(
-        current: Book,
-        candidate: SearchBook,
-        source: BookSource,
-        now: Int64? = nil
-    ) async -> BookSourceSwitchReport? {
+    /// 「载入目录」：先取候选的详情和目录（不验证正文、不保存）。目录为空或出错时返回 nil。
+    public func preloadTOC(candidate: SearchBook, source: BookSource) async -> PreloadedSourceTOC? {
         guard !Task.isCancelled else { return nil }
         let detail = await detailLoader.loadDetail(searchBook: candidate, source: source)
         guard !Task.isCancelled else { return nil }
         let toc = await chapterLoader.loadChapters(book: detail.book, source: source, maxPages: 20)
         guard !Task.isCancelled, toc.chapters.contains(where: { !$0.isVolume }),
               !toc.diagnostics.contains(where: { $0.severity == .error }) else { return nil }
+        return .init(book: detail.book, chapters: toc.chapters, diagnostics: detail.diagnostics + toc.diagnostics)
+    }
+
+    public func prepareSwitch(
+        current: Book,
+        candidate: SearchBook,
+        source: BookSource,
+        now: Int64? = nil,
+        preloaded: PreloadedSourceTOC? = nil
+    ) async -> BookSourceSwitchReport? {
+        guard !Task.isCancelled else { return nil }
+        let loadedTOC: PreloadedSourceTOC
+        if let preloaded, preloaded.chapters.contains(where: { !$0.isVolume }) {
+            loadedTOC = preloaded
+        } else if let fetched = await preloadTOC(candidate: candidate, source: source) {
+            loadedTOC = fetched
+        } else {
+            return nil
+        }
+        guard !Task.isCancelled else { return nil }
         var result = mapper.migrate(
             current: current,
-            replacement: detail.book,
-            chapters: toc.chapters,
+            replacement: loadedTOC.book,
+            chapters: loadedTOC.chapters,
             now: now ?? Int64(Date().timeIntervalSince1970 * 1_000)
         )
-        result.diagnostics = detail.diagnostics + toc.diagnostics
+        result.diagnostics = loadedTOC.diagnostics
         let readableIndex = result.chapters.indices.dropFirst(result.book.durChapterIndex)
             .first(where: { !result.chapters[$0].isVolume })
             ?? result.chapters.indices.last(where: { !result.chapters[$0].isVolume })
@@ -250,16 +425,21 @@ public actor BookSourceSwitchService {
         return result
     }
 
+    /// 自动换源：按匹配顺序逐个试，第一个能读出目录和当前章正文的书源胜出（不等慢书源搜完）。
+    /// `checkAuthor` 打开时只认作者一致的同名书；`excludingSourceIDs` 里的书源不试（比如刚删掉 / 停用的）。
     public func firstAvailableSource(
         for book: Book,
         sources: [BookSource],
+        checkAuthor: Bool = false,
+        excludingSourceIDs: Set<String> = [],
         now: Int64? = nil
     ) async -> AvailableBookSource? {
         var tried = Set<String>()
-        for await update in candidateUpdates(for: book, sources: sources) {
+        let usable = sources.filter { !excludingSourceIDs.contains($0.id) }
+        for await update in candidateUpdates(for: book, sources: usable, checkAuthor: checkAuthor) {
             for candidate in update where tried.insert(candidate.id).inserted {
                 guard !Task.isCancelled else { return nil }
-                guard let source = sources.first(where: { $0.bookSourceUrl == candidate.book.origin }) else { continue }
+                guard let source = usable.first(where: { $0.bookSourceUrl == candidate.book.origin }) else { continue }
                 if let report = await prepareSwitch(
                     current: book,
                     candidate: candidate.book,
@@ -273,13 +453,4 @@ public actor BookSourceSwitchService {
         return nil
     }
 
-    private nonisolated static func normalize(_ value: String) -> String {
-        String(value.unicodeScalars.filter {
-            !CharacterSet.whitespacesAndNewlines.contains($0) && !CharacterSet.punctuationCharacters.contains($0)
-        }).lowercased()
-    }
-
-    private nonisolated static func normalizeAuthor(_ value: String) -> String {
-        normalize(value.replacingOccurrences(of: "作者", with: "").replacingOccurrences(of: "著", with: ""))
-    }
 }

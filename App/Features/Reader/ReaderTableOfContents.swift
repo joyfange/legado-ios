@@ -38,6 +38,13 @@ struct ReaderTOCEntry: Identifiable, Equatable, Sendable {
     }
 }
 
+/// 目录 + 后台缓存进度：变了就重新扫一遍哪些章节已缓存。
+struct ReaderTOCCacheScanKey: Equatable {
+    let toc: ReaderTOCKey
+    let completed: Int
+    let caching: Bool
+}
+
 /// Cheap fingerprint of a chapter list, used to decide when the cached
 /// entries must be rebuilt without comparing thousands of chapters.
 struct ReaderTOCKey: Equatable {
@@ -72,6 +79,14 @@ struct ReaderTableOfContentsView: View {
     @State private var readableCount = 0
     @State private var builtKey: ReaderTOCKey?
     @State private var cachedURLs: Set<String> = []
+    /// 阅读页 / 书架在后台缓存这本书时，已缓存标记跟着进度刷新。
+    @ObservedObject private var cacheCenter = BookshelfCacheCenter.shared
+
+    private var cacheScanKey: ReaderTOCCacheScanKey {
+        let running = cacheBookURL.flatMap { cacheCenter.progress[$0] }
+        return ReaderTOCCacheScanKey(toc: ReaderTOCKey(chapters), completed: running?.completed ?? -1,
+                                     caching: running?.isCaching ?? false)
+    }
 
     private var currentEntryID: String? {
         entries.indices.contains(currentIndex) ? entries[currentIndex].id : nil
@@ -115,7 +130,7 @@ struct ReaderTableOfContentsView: View {
                 .onChange(of: ReaderTOCKey(chapters)) { _ in
                     rebuildIfNeeded()
                 }
-                .task(id: ReaderTOCKey(chapters)) { await loadCachedChapters() }
+                .task(id: cacheScanKey) { await loadCachedChapters() }
                 .onChange(of: descending) { _ in
                     refilter()
                     scroll(proxy, animated: false, delay: 0)

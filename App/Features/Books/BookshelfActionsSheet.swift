@@ -461,7 +461,7 @@ struct BookshelfBookActionsSheet: View {
             .environmentObject(sources)
         case .switchSource:
             ReadingNavigationStack {
-                SourceSwitchView(book: book, sources: sources.sources) { report, _ in
+                SourceSwitchView(book: book, sources: sources.sources, sourceLibrary: sources) { report, _ in
                     applySourceSwitch(report.book)
                 }
             }
@@ -663,15 +663,32 @@ final class BookshelfCacheCenter: ObservableObject {
         var isCaching: Bool
         var completed: Int
         var total: Int
+        /// 没取到的章节数（「重试失败章节」用）。
+        var failed: Int = 0
+        /// 用户在阅读页缓存面板里点了暂停（可以继续）。
+        var isPaused = false
+    }
+
+    /// 阅读页缓存面板的一次选择：暂停后「继续」按同样的范围接着缓存（已缓存的章节会直接跳过）。
+    private struct ReaderRequest {
+        var book: Book
+        var source: BookSource
+        var chapters: [BookChapter]
+        var request: ChapterCacheRequest
+        var currentIndex: Int
     }
 
     @Published private(set) var progress: [String: Progress] = [:]
     private var models: [String: BookDetailViewModel] = [:]
     private var watchers: [String: Task<Void, Never>] = [:]
+    private var readerRequests: [String: ReaderRequest] = [:]
+    private var failedURLs: [String: Set<String>] = [:]
 
     func start(book: Book, source: BookSource, sources: [BookSource]) {
         let url = book.bookUrl
         cancel(url)
+        readerRequests[url] = nil
+        failedURLs[url] = nil
         let model = BookDetailViewModel(book: book, source: source)
         models[url] = model
         progress[url] = Progress(isCaching: true, completed: 0, total: 0)
@@ -679,16 +696,42 @@ final class BookshelfCacheCenter: ObservableObject {
             await model.load(sources: sources)
             guard !Task.isCancelled else { return }
             model.cacheRemaining()
-            // 缓存任务在模型里跑；这里每半秒把进度同步出来，直到结束。
-            while !Task.isCancelled {
-                self?.progress[url] = Progress(isCaching: model.isCaching, completed: model.cacheCompleted, total: model.cacheTotal)
-                if !model.isCaching { break }
-                try? await Task.sleep(nanoseconds: 500_000_000)
-            }
-            self?.progress[url]?.isCaching = false
-            self?.models[url] = nil
-            self?.watchers[url] = nil
+            await self?.follow(model, url: url)
         }
+    }
+
+    /// 阅读页里的缓存：用阅读页已有的目录，从当前章 / 第一章开始缓存若干章。
+    func start(book: Book, source: BookSource, chapters: [BookChapter], request: ChapterCacheRequest, currentIndex: Int) {
+        let url = book.bookUrl
+        cancel(url)
+        let entry = ReaderRequest(book: book, source: source, chapters: chapters, request: request, currentIndex: currentIndex)
+        readerRequests[url] = entry
+        failedURLs[url] = nil
+        run(entry, url: url) { $0.startCaching(request, currentIndex: currentIndex) }
+    }
+
+    /// 暂停：停下正在进行的缓存，记住范围，之后可以继续。
+    func pause(_ url: String) {
+        guard progress[url]?.isCaching == true else { return }
+        cancel(url)
+        progress[url]?.isPaused = readerRequests[url] != nil
+    }
+
+    /// 继续上次暂停的阅读页缓存（同一范围，已缓存的章节很快跳过）。
+    func resume(_ url: String) {
+        guard let entry = readerRequests[url] else { return }
+        start(book: entry.book, source: entry.source, chapters: entry.chapters,
+              request: entry.request, currentIndex: entry.currentIndex)
+    }
+
+    func canResume(_ url: String) -> Bool { readerRequests[url] != nil }
+
+    /// 只重新缓存上一轮没取到的章节。
+    func retryFailed(_ url: String) {
+        guard let entry = readerRequests[url], let failed = failedURLs[url], !failed.isEmpty else { return }
+        cancel(url)
+        failedURLs[url] = nil
+        run(entry, url: url) { $0.retryCaching(failedURLs: failed) }
     }
 
     func cancel(_ url: String) {
@@ -697,6 +740,33 @@ final class BookshelfCacheCenter: ObservableObject {
         models[url]?.cancelCaching()
         models[url] = nil
         if progress[url]?.isCaching == true { progress[url]?.isCaching = false }
+    }
+
+    private func run(_ entry: ReaderRequest, url: String, begin: (BookDetailViewModel) -> Void) {
+        let model = BookDetailViewModel(book: entry.book, source: entry.source, allowsAutoSourceFallback: false)
+        model.useLoadedChapters(entry.chapters)
+        models[url] = model
+        begin(model)
+        progress[url] = Progress(isCaching: model.isCaching, completed: 0, total: model.cacheTotal)
+        watchers[url] = Task { [weak self] in
+            await self?.follow(model, url: url)
+        }
+    }
+
+    /// 缓存任务在模型里跑；这里每半秒把进度同步出来，直到结束。
+    private func follow(_ model: BookDetailViewModel, url: String) async {
+        while !Task.isCancelled {
+            progress[url] = Progress(isCaching: model.isCaching, completed: model.cacheCompleted,
+                                     total: model.cacheTotal, failed: model.cacheFailedURLs.count)
+            if !model.isCaching { break }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        // 被取消（暂停、重新开始）时进度和任务表已经由 cancel / 新任务处理，不能再改。
+        guard !Task.isCancelled, models[url] === model else { return }
+        failedURLs[url] = model.cacheFailedURLs
+        progress[url]?.isCaching = false
+        models[url] = nil
+        watchers[url] = nil
     }
 }
 
@@ -1327,7 +1397,7 @@ struct BookshelfQuickDetailSheet: View {
         }
         .sheet(isPresented: $showsSwitchSource) {
             ReadingNavigationStack {
-                SourceSwitchView(book: book, sources: sources.sources) { report, _ in
+                SourceSwitchView(book: book, sources: sources.sources, sourceLibrary: sources) { report, _ in
                     showsSwitchSource = false
                     switchSource(report.book)
                 }

@@ -71,6 +71,19 @@ struct ReaderView: View {
     @State private var readerNotice: String?
     @State private var readerNoticeTask: Task<Void, Never>?
     @State private var isRefreshingToc = false
+    /// 自动换源横幅：「正在自动换源…」一直显示到有结果，结果再停留几秒。
+    @State private var autoSourceNotice: String?
+    @State private var autoSourceNoticeTask: Task<Void, Never>?
+    @State private var isAutoChangingSource = false
+    /// 打开书时检查过书源是否还在（每次打开只查一次）。
+    @State private var checkedSourceOnOpen = false
+    @AppStorage(SourceSwitchOptions.autoChangeKey) private var autoChangeSourceEnabled = true
+    /// 阅读页里打开了书源登录：关掉登录页后自动重试本章。
+    @State private var retriesAfterLogin = false
+    /// 打开登录页前的登录信息指纹（登录界面型书源）：关掉时变了就说明登录过，本章重新获取。
+    @State private var loginStampBeforeLogin: String?
+    /// 阅读页内「缓存」面板。
+    @State private var showsCacheSheet = false
     /// 退出阅读时，书还不在书架上：先问是否加入书架。
     @State private var showsAddToShelfPrompt = false
     /// 拖动底部进度条时的本章位置（0…1）；松手后跳转，拖动过程中只预览页码。
@@ -404,7 +417,7 @@ struct ReaderView: View {
     private var readerBodyStage2Content: some View {
         readerBodyStage1
         .overlay(alignment: .top) {
-            if let readerNotice {
+            if let readerNotice = autoSourceNotice ?? readerNotice {
                 Text(readerNotice)
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(readerChromeTint)
@@ -416,7 +429,7 @@ struct ReaderView: View {
                     .allowsHitTesting(false)
             }
         }
-        .animation(.easeOut(duration: 0.2), value: readerNotice)
+        .animation(.easeOut(duration: 0.2), value: autoSourceNotice ?? readerNotice)
         .animation(.spring(response: 0.32, dampingFraction: 0.86), value: showsBookActions)
         // 「无动画」翻页时菜单也不做淡入淡出：以前点一下会看到半透明的顶栏、底栏残影。
         .animation(pageAnimation == 4 ? nil : .easeOut(duration: 0.22), value: showsReaderMenu)
@@ -447,6 +460,7 @@ struct ReaderView: View {
             ReaderScreenOrientation.apply(screenOrientation)
             LegadoCrashLog.mark("屏幕方向已设置")
             Task { await loadHTTPEngines() }
+            Task { await autoChangeSourceIfUnavailable() }
             if ProcessInfo.processInfo.arguments.contains("-uiDemoBookmarks") {
                 showsBookmarks = true
             }
@@ -570,19 +584,20 @@ struct ReaderView: View {
         .sheet(isPresented: $showsContentSearch) { contentSearchSheet.readerPanelAppearance(followsPanelTheme).readerGlassSheet(!followsPanelTheme) }
         .sheet(item: $sourceSwitchBook) { currentBook in
             ReadingNavigationStack {
-                SourceSwitchView(book: currentBook, sources: sourceLibrary.sources) { report, source in
-                    Task {
-                        await progressSaveTask?.value
-                        await activity.endReading(book)
-                        await library.replace(oldBookURL: book.bookUrl, with: report.book)
-                        model.applySourceSwitch(report, source: source)
-                        readerPosition = report.book.durChapterPos
-                        readerJumpPosition = nil
-                        readerPageRanges = []
-                        readerRenderRevision &+= 1
-                        activity.beginReading(report.book)
-                    }
+                SourceSwitchView(
+                    book: currentBook,
+                    sources: sourceLibrary.sources,
+                    sourceLibrary: sourceLibrary,
+                    onDeletedCurrent: { autoChangeSource(.deletedCurrent) }
+                ) { report, source in
+                    Task { await commitSourceSwitch(report, source: source) }
                 }
+            }
+        }
+        .sheet(isPresented: $showsCacheSheet) {
+            if let source = currentSource {
+                ReaderCacheSheet(book: model.book, source: source, chapters: model.chapters, currentIndex: model.currentIndex)
+                    .readingPresentationDetents([.medium, .large])
             }
         }
         .sheet(isPresented: $showsReplaceRules, onDismiss: {
@@ -611,7 +626,7 @@ struct ReaderView: View {
             }
         }
         .sheet(isPresented: $showsReaderSettings) { readerSettings.readerPanelAppearance(followsPanelTheme).readerGlassSheet(!followsPanelTheme) }
-        .sheet(item: $sourceSheet) { sheet in sourceSheetView(sheet) }
+        .sheet(item: $sourceSheet, onDismiss: { retryChapterAfterLoginIfNeeded() }) { sheet in sourceSheetView(sheet) }
         .onChange(of: model.staleTOCRevalidationRequest) { _ in
             // 连续多章正文失败：目录网址可能过期了，重取一次目录再重试本章（每次打开书最多一次）。
             refreshTableOfContents(retryFailedChapter: true)
@@ -1042,7 +1057,7 @@ struct ReaderView: View {
             if let source = sourceLoginTarget {
                 Button {
                     showsReaderMenu = false
-                    sourceSheet = .login(source)
+                    openSourceLogin(source)
                 } label: {
                     Label("登录", systemImage: "person.badge.key")
                 }
@@ -2242,7 +2257,17 @@ struct ReaderView: View {
             ReadingNavigationStack {
                 Group {
                     if book.origin != "local", let source = currentSource {
-                        BookDetailView(book: library.books.first { $0.bookUrl == book.bookUrl } ?? model.book, source: source)
+                        BookDetailView(
+                            book: library.books.first { $0.bookUrl == book.bookUrl } ?? model.book,
+                            source: source,
+                            readerActions: BookDetailReaderActions(
+                                close: { sourceSheet = nil },
+                                openChapter: { index in
+                                    sourceSheet = nil
+                                    jumpToChapter(index)
+                                }
+                            )
+                        )
                     } else {
                         LocalBookDetailView(book: library.books.first { $0.bookUrl == book.bookUrl } ?? model.book)
                     }
@@ -2272,6 +2297,103 @@ struct ReaderView: View {
         }
     }
 
+    /// 换源生效：等进度存完，书架换成新书源的这本书，阅读页换上新目录并按章节名回到原来读的那一章。
+    private func commitSourceSwitch(_ report: BookSourceSwitchReport, source: BookSource) async {
+        await progressSaveTask?.value
+        await activity.endReading(book)
+        await library.replace(oldBookURL: book.bookUrl, with: report.book)
+        model.applySourceSwitch(report, source: source)
+        readerPosition = report.book.durChapterPos
+        readerJumpPosition = nil
+        readerPageRanges = []
+        readerRenderRevision &+= 1
+        activity.beginReading(report.book)
+    }
+
+    enum AutoSourceTrigger { case sourceUnavailable, tocFailed, deletedCurrent }
+
+    /// 打开书时：书架上的这本书用的书源已被删除或停用，且打开了「自动换源」，就自动换一个能读的同名书源。
+    private func autoChangeSourceIfUnavailable() async {
+        guard !checkedSourceOnOpen, autoChangeSourceEnabled, let source = model.source, model.canEditContent,
+              !ProcessInfo.processInfo.arguments.contains("-uiDemo") else { return }
+        checkedSourceOnOpen = true
+        if !sourceLibrary.hasLoaded { await sourceLibrary.load() }
+        guard sourceLibrary.hasLoaded, !sourceLibrary.sources.isEmpty,
+              model.source?.id == source.id,
+              library.books.contains(where: { $0.bookUrl == model.book.bookUrl }) else { return }
+        let stored = sourceLibrary.sources.first { $0.id == source.id }
+        guard ReaderAutoSourcePolicy.isUnavailable(stored),
+              !ReaderAutoSourcePolicy.recentlyFailed(bookURL: model.book.bookUrl) else { return }
+        autoChangeSource(.sourceUnavailable)
+    }
+
+    /// 自动换源：按书名（打开「校验作者」时加作者）找第一个能读出目录和本章正文的书源，按章节名保持阅读位置。
+    /// 删掉当前书源时总是换（不然这本书就读不了了）；其余情况看「自动换源」开关。
+    private func autoChangeSource(_ trigger: AutoSourceTrigger) {
+        guard !isAutoChangingSource, let source = model.source else { return }
+        guard trigger == .deletedCurrent || autoChangeSourceEnabled else { return }
+        isAutoChangingSource = true
+        stopSpeechIfNeeded()
+        isAutoReading = false
+        saveProgress(immediate: true)
+        let current = model.bookForSourceSwitch(position: readerPosition)
+        let sources = sourceLibrary.sources
+        let checkAuthor = SourceSwitchOptions.load().checkAuthor
+        LegadoCrashLog.mark("自动换源 \(trigger) 《\(current.name)》 原书源 \(source.bookSourceName)")
+        autoSourceNoticeTask?.cancel()
+        autoSourceNotice = "正在自动换源…"
+        Task {
+            let service = BookSourceSwitchService(chapterRepository: AppBookChapterRepository.live())
+            let found = await service.firstAvailableSource(
+                for: current, sources: sources, checkAuthor: checkAuthor, excludingSourceIDs: [source.id]
+            )
+            // 换源期间用户自己换了书源：不再覆盖。
+            if let found, model.source?.id == source.id {
+                await commitSourceSwitch(found.report, source: found.source)
+                finishAutoSourceNotice("已换到「\(found.source.bookSourceName)」")
+            } else if found == nil {
+                ReaderAutoSourcePolicy.recordFailure(bookURL: current.bookUrl)
+                finishAutoSourceNotice(checkAuthor ? "自动换源失败：没有找到书名和作者一致、能读的书源"
+                                                   : "自动换源失败：没有找到能读的同名书源")
+            } else {
+                finishAutoSourceNotice(nil)
+            }
+            isAutoChangingSource = false
+        }
+    }
+
+    private func finishAutoSourceNotice(_ text: String?) {
+        autoSourceNoticeTask?.cancel()
+        autoSourceNotice = text
+        guard text != nil else { return }
+        autoSourceNoticeTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled else { return }
+            autoSourceNotice = nil
+        }
+    }
+
+    private func openSourceLogin(_ source: BookSource) {
+        retriesAfterLogin = true
+        loginStampBeforeLogin = CachedChapterContent.loginStamp(for: source)
+        sourceSheet = .login(source)
+    }
+
+    /// 在阅读页里登录书源后：本章之前没读出来，或者登录信息变了（登录成功），就重新获取本章。
+    private func retryChapterAfterLoginIfNeeded() {
+        guard retriesAfterLogin else { return }
+        retriesAfterLogin = false
+        guard model.canEditContent, !model.isLoading, let source = currentSource else { return }
+        let failed = model.currentChapterError != nil || model.content.isEmpty
+        guard ReaderAutoSourcePolicy.shouldRetryAfterLogin(
+            chapterFailed: failed,
+            stampBefore: loginStampBeforeLogin,
+            stampAfter: CachedChapterContent.loginStamp(for: source)
+        ) else { return }
+        retryCurrentChapterForMode()
+        showReaderNotice("正在重新获取本章…")
+    }
+
     private func showReaderNotice(_ text: String) {
         readerNoticeTask?.cancel()
         readerNotice = text
@@ -2290,11 +2412,16 @@ struct ReaderView: View {
         let stored = model.book
         let all = sourceLibrary.sources
         Task {
-            let detail = BookDetailViewModel(book: stored, source: source)
+            // 刷新目录只在当前书源上取；读不出来时由阅读页决定要不要自动换源（详情模型不再悄悄换源）。
+            let detail = BookDetailViewModel(book: stored, source: source, allowsAutoSourceFallback: false)
             await detail.refresh(sources: all)
             isRefreshingToc = false
             guard detail.state == .ready, !detail.chapters.isEmpty else {
-                showReaderNotice("目录刷新失败，稍后再试")
+                if retryFailedChapter, autoChangeSourceEnabled, model.source?.id == source.id {
+                    autoChangeSource(.tocFailed)
+                } else {
+                    showReaderNotice("目录刷新失败，稍后再试")
+                }
                 return
             }
             let latest = library.books.first { $0.bookUrl == stored.bookUrl } ?? stored
@@ -2348,6 +2475,10 @@ struct ReaderView: View {
             items.append(ReaderBookActionItem("arrow.triangle.2.circlepath", "换源", enabled: model.canEditContent, action: {
                 afterBookActions { openSourceSwitch() }
             }))
+            items.append(ReaderBookActionItem("arrow.down.circle", "缓存",
+                                              enabled: model.canEditContent && !model.chapters.isEmpty, action: {
+                afterBookActions { showsCacheSheet = true }
+            }))
         }
         // 替换净化：原书排版也生效（引擎逐个文字节点套用作用于正文的规则）。
         items.append(ReaderBookActionItem("wand.and.stars", "替换净化", action: {
@@ -2364,7 +2495,7 @@ struct ReaderView: View {
             }))
             if let source = sourceLoginTarget {
                 items.append(ReaderBookActionItem("person.badge.key", "登录", action: {
-                    afterBookActions { sourceSheet = .login(source) }
+                    afterBookActions { openSourceLogin(source) }
                 }))
             }
         }
@@ -3470,16 +3601,20 @@ struct ReaderView: View {
             cacheBookURL: model.canEditContent ? book.bookUrl : nil,
             onClose: { showsTableOfContents = false },
             onSelect: { index in
-                guard model.chapters.indices.contains(index) else { return }
                 showsTableOfContents = false
-                guard index != model.currentIndex else { return }
-                stopSpeechIfNeeded()
-                saveProgress(immediate: true)
-                readerJumpPosition = nil
-                model.select(index: index)
-                readerPosition = 0
+                jumpToChapter(index)
             }
         )
+    }
+
+    /// 跳到某一章开头（目录、从阅读页打开的书籍详情里点章节）。
+    private func jumpToChapter(_ index: Int) {
+        guard model.chapters.indices.contains(index), index != model.currentIndex else { return }
+        stopSpeechIfNeeded()
+        saveProgress(immediate: true)
+        readerJumpPosition = nil
+        model.select(index: index)
+        readerPosition = 0
     }
 
 
@@ -5116,6 +5251,107 @@ extension View {
     }
 }
 
+
+/// 阅读页「缓存」面板：从当前章 / 第一章开始，缓存 50 章 / 100 章 / 剩余全部；显示进度，可暂停、继续、重试失败章节。
+/// 下载用书架同一个缓存中心（BookshelfCacheCenter），关掉面板、离开阅读页也会继续。
+struct ReaderCacheSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var center = BookshelfCacheCenter.shared
+    let book: Book
+    let source: BookSource
+    let chapters: [BookChapter]
+    let currentIndex: Int
+    @State private var start: ChapterCacheRequest.Start = .currentChapter
+    @State private var count: ChapterCacheRequest.Count = .chapters(50)
+
+    private var progress: BookshelfCacheCenter.Progress? { center.progress[book.bookUrl] }
+    private var isCaching: Bool { progress?.isCaching == true }
+    private var request: ChapterCacheRequest { .init(start: start, count: count) }
+
+    private var plannedRange: (count: Int, first: String?, last: String?) {
+        let jobs = request.jobs(chapters: chapters, currentIndex: currentIndex)
+        return (jobs.count, jobs.first?.chapter.title, jobs.last?.chapter.title)
+    }
+
+    var body: some View {
+        ReadingNavigationStack {
+            Form {
+                Section("从哪里开始") {
+                    Picker("起点", selection: $start) {
+                        Text("从当前章").tag(ChapterCacheRequest.Start.currentChapter)
+                        Text("从第一章").tag(ChapterCacheRequest.Start.firstChapter)
+                    }
+                    .pickerStyle(.segmented)
+                }
+                .readingRowBackground()
+                Section {
+                    Picker("章数", selection: $count) {
+                        Text("50 章").tag(ChapterCacheRequest.Count.chapters(50))
+                        Text("100 章").tag(ChapterCacheRequest.Count.chapters(100))
+                        Text("剩余全部").tag(ChapterCacheRequest.Count.allRemaining)
+                    }
+                    .pickerStyle(.segmented)
+                } header: {
+                    Text("缓存多少章")
+                } footer: {
+                    let range = plannedRange
+                    if range.count > 0, let first = range.first, let last = range.last {
+                        Text("将缓存 \(range.count) 章：\(first) — \(last)。已缓存的章节会直接跳过。")
+                    } else {
+                        Text("没有可缓存的章节。")
+                    }
+                }
+                .readingRowBackground()
+                if let progress, progress.total > 0 || progress.isPaused {
+                    Section("进度") {
+                        ProgressView(value: Double(progress.completed), total: Double(max(progress.total, 1)))
+                            .tint(ReadingTheme.accent)
+                        HStack {
+                            Text(progress.isCaching ? "正在缓存" : (progress.isPaused ? "已暂停" : "缓存完成"))
+                            Spacer()
+                            Text("\(progress.completed) / \(progress.total)").monospacedDigit().foregroundStyle(.secondary)
+                        }
+                        if progress.failed > 0 {
+                            Text("\(progress.failed) 章没有取到").foregroundStyle(.orange)
+                        }
+                        if progress.isCaching {
+                            Button("暂停", systemImage: "pause.circle") { center.pause(book.bookUrl) }
+                                .accessibilityIdentifier("reader.cache.pause")
+                        } else if progress.isPaused, center.canResume(book.bookUrl) {
+                            Button("继续", systemImage: "play.circle") { center.resume(book.bookUrl) }
+                                .accessibilityIdentifier("reader.cache.resume")
+                        }
+                        if !progress.isCaching, progress.failed > 0, center.canResume(book.bookUrl) {
+                            Button("重试失败章节（\(progress.failed)）", systemImage: "arrow.clockwise") {
+                                center.retryFailed(book.bookUrl)
+                            }
+                            .accessibilityIdentifier("reader.cache.retry")
+                        }
+                    }
+                    .readingRowBackground()
+                }
+                Section {
+                    Button {
+                        center.start(book: book, source: source, chapters: chapters, request: request, currentIndex: currentIndex)
+                    } label: {
+                        Label(isCaching ? "正在缓存…" : "开始缓存", systemImage: "arrow.down.circle")
+                    }
+                    .disabled(isCaching || plannedRange.count == 0)
+                    .accessibilityIdentifier("reader.cache.start")
+                } footer: {
+                    Text("关掉面板或离开阅读页后会在后台继续；目录里的已缓存标记会跟着更新。")
+                }
+                .readingRowBackground()
+            }
+            .readingThemedListBackground()
+            .navigationTitle("缓存章节")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+            }
+        }
+    }
+}
 
 /// 阅读页里和书源有关的面板。
 enum ReaderSourceSheet: Identifiable {

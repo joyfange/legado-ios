@@ -115,6 +115,7 @@ struct OtherSettingsView: View {
 }
 
 struct NetworkSettingsView: View {
+    @AppStorage(SourceSwitchOptions.autoChangeKey) private var autoChangeSource = true
     @Environment(\.dismiss) private var dismiss
     @State private var settings = ApplicationSettingsStore.shared.settings
     @State private var errorMessage: String?
@@ -153,6 +154,12 @@ struct NetworkSettingsView: View {
                 Toggle("兼容无效证书的书源", isOn: $settings.ignoreCertificateErrors)
                 Text("证书兼容开启时允许自签名或过期证书；关闭后由系统验证 HTTPS 证书。")
                     .font(AppFontStyle.footnote.themed).foregroundStyle(.secondary)
+            }.readingRowBackground()
+            Section {
+                Toggle("自动换源", isOn: $autoChangeSource)
+                    .accessibilityIdentifier("settings.autoChangeSource")
+            } header: { Text("换源") } footer: {
+                Text("书架上的书打开时书源已删除或停用、或目录读不出来，自动换到第一个能读的同名书源（换源页打开「校验作者」时还要作者一致），按章节名保持阅读位置。在换源页删掉正在用的书源时总会自动换源。")
             }.readingRowBackground()
             Section("章节缓存") {
                 Picker("容量上限", selection: $settings.chapterCacheMB) {

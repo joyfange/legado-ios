@@ -14,6 +14,8 @@ final class BookDetailViewModel: ObservableObject {
     @Published private(set) var isCaching = false
     @Published private(set) var cacheCompleted = 0
     @Published private(set) var cacheTotal = 0
+    /// 这一轮缓存里没取到的章节（地址）；「重试失败章节」只重新取这些。
+    @Published private(set) var cacheFailedURLs: Set<String> = []
 
     @Published private(set) var source: BookSource
     private var searchBook: SearchBook?
@@ -23,6 +25,9 @@ final class BookDetailViewModel: ObservableObject {
     private let sourceSwitchService: BookSourceSwitchService
     private var cacheTask: Task<Void, Never>?
     private var loadTask: Task<Void, Never>?
+    /// 目录读不出来时自动去别的书源找（书籍详情默认开；阅读页里刷新目录 / 从阅读页打开的详情关掉，
+    /// 换源只由阅读页自己做，免得详情悄悄换了书源而阅读页还在用旧的）。
+    private let allowsAutoSourceFallback: Bool
 
     init(
         searchBook: SearchBook,
@@ -30,6 +35,7 @@ final class BookDetailViewModel: ObservableObject {
         service: NetworkBookService = .init(),
         chapterRepository: any BookChapterRepository = AppBookChapterRepository.live()
     ) {
+        allowsAutoSourceFallback = true
         self.searchBook = searchBook
         self.source = source
         self.service = service
@@ -55,7 +61,8 @@ final class BookDetailViewModel: ObservableObject {
         self.book = book
     }
 
-    init(book: Book, source: BookSource, service: NetworkBookService = .init()) {
+    init(book: Book, source: BookSource, service: NetworkBookService = .init(), allowsAutoSourceFallback: Bool = true) {
+        self.allowsAutoSourceFallback = allowsAutoSourceFallback
         searchBook = nil
         self.book = book
         self.source = source
@@ -72,6 +79,7 @@ final class BookDetailViewModel: ObservableObject {
     }
 
     init(demoBook: Book, source: BookSource, chapters: [BookChapter]) {
+        allowsAutoSourceFallback = false
         searchBook = nil
         book = demoBook
         self.source = source
@@ -159,6 +167,10 @@ final class BookDetailViewModel: ObservableObject {
             return
         }
 
+        guard allowsAutoSourceFallback else {
+            state = .failed
+            return
+        }
         state = .findingSource
         if let available = await sourceSwitchService.firstAvailableSource(for: book, sources: sources) {
             applySourceSwitch(available.report, source: available.source)
@@ -264,41 +276,67 @@ final class BookDetailViewModel: ObservableObject {
     }
 
     private func startCaching(limit: Int?) {
-        cancelCaching()
         let start = min(max(book.durChapterIndex, 0), max(chapters.count - 1, 0))
-        let jobs = ChapterCachePlanner.plan(chapters: chapters, startIndex: start, limit: limit)
+        startCaching(jobs: ChapterCachePlanner.plan(chapters: chapters, startIndex: start, limit: limit))
+    }
+
+    /// 阅读页已经有目录：直接用它缓存，不再向书源重取一次。
+    func useLoadedChapters(_ loaded: [BookChapter]) {
+        guard state == .idle || state == .failed, !loaded.isEmpty else { return }
+        chapters = loaded
+        state = .ready
+    }
+
+    /// 阅读页「缓存」面板：按选好的起点和章数缓存。
+    func startCaching(_ request: ChapterCacheRequest, currentIndex: Int) {
+        startCaching(jobs: request.jobs(chapters: chapters, currentIndex: currentIndex))
+    }
+
+    /// 只重新缓存上一轮失败的章节。
+    func retryFailedCaching() { retryCaching(failedURLs: cacheFailedURLs) }
+
+    func retryCaching(failedURLs: Set<String>) {
+        startCaching(jobs: ChapterCacheRequest.retryJobs(chapters: chapters, failedURLs: failedURLs))
+    }
+
+    private func startCaching(jobs: [ChapterCacheJob]) {
+        cancelCaching()
         guard !jobs.isEmpty else { return }
 
         isCaching = true
         cacheCompleted = 0
         cacheTotal = jobs.count
+        cacheFailedURLs = []
         let coordinator = contentCoordinator
         let currentBook = book
         let currentSource = source
         cacheTask = Task { [weak self] in
-            await withTaskGroup(of: Bool.self) { group in
+            await withTaskGroup(of: (String, ChapterCacheOutcome).self) { group in
                 var next = 0
                 func enqueue() {
                     guard next < jobs.count else { return }
                     let job = jobs[next]
                     next += 1
                     group.addTask {
-                        guard !Task.isCancelled else { return false }
-                        return await coordinator.prefetch(
+                        guard !Task.isCancelled else { return (job.chapter.url, .cancelled) }
+                        let outcome = await coordinator.cacheChapter(
                             book: currentBook,
                             chapter: job.chapter,
                             source: currentSource,
                             nextChapterURL: job.nextChapterURL
                         )
+                        return (job.chapter.url, outcome)
                     }
                 }
                 for _ in 0..<min(3, jobs.count) { enqueue() }
-                while await group.next() != nil {
+                while let finished = await group.next() {
+                    let (url, outcome) = finished
                     guard !Task.isCancelled else {
                         group.cancelAll()
                         break
                     }
                     self?.cacheCompleted += 1
+                    if outcome == .failed { self?.cacheFailedURLs.insert(url) }
                     enqueue()
                 }
             }

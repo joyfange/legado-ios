@@ -71,6 +71,31 @@ enum ReaderChapterLink {
     }
 }
 
+/// 阅读页自动换源、登录后重试的判断（纯逻辑，便于测试）。
+enum ReaderAutoSourcePolicy {
+    /// 书架上的书用的书源在书源库里找不到（已删除）或已停用。
+    static func isUnavailable(_ stored: BookSource?) -> Bool {
+        stored?.enabled != true
+    }
+
+    /// 最近自动换源失败过的书（书籍地址 → 时间）：打开书架时刚失败过，进阅读页后不再马上重试一遍。
+    @MainActor private static var recentFailures: [String: Date] = [:]
+
+    @MainActor static func recordFailure(bookURL: String, now: Date = Date()) {
+        recentFailures[bookURL] = now
+    }
+
+    @MainActor static func recentlyFailed(bookURL: String, now: Date = Date(), within interval: TimeInterval = 600) -> Bool {
+        guard let last = recentFailures[bookURL] else { return false }
+        return now.timeIntervalSince(last) < interval
+    }
+
+    /// 关掉登录页后要不要重新获取本章：本章本来就没读出来，或登录信息变了。
+    static func shouldRetryAfterLogin(chapterFailed: Bool, stampBefore: String?, stampAfter: String?) -> Bool {
+        chapterFailed || stampBefore != stampAfter
+    }
+}
+
 @MainActor
 final class ReaderViewModel: ObservableObject {
     @Published private(set) var isLoading = false
