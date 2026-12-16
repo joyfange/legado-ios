@@ -37,13 +37,61 @@ final class ShareViewController: UIViewController {
         let lock = NSLock()
         var saved: [URL] = []
         var pasted: [(Data, String)] = []
+        /// 分享来的链接（书源地址、legado:// / yuedu:// 导入链接）。
+        var links: [URL] = []
         let inbox = Self.sharedInbox()
+        /// 分享来的一段文字：只有一个链接时当链接导入；否则存成文件（书源 JSON 存成 .json，其余 .txt），交给主应用识别。
+        func keepText(_ raw: String) {
+            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            if !text.contains("\n"), !text.contains(" "), let url = URL(string: text), Self.importLink(for: url) != nil {
+                lock.lock(); links.append(url); lock.unlock()
+                return
+            }
+            let isJSON = text.hasPrefix("[") || text.hasPrefix("{") || text.hasPrefix("```")
+            let name = isJSON ? "分享的书源.json" : "分享的文字.txt"
+            let data = Data(text.utf8)
+            if let inbox {
+                let target = Self.uniqueURL(in: inbox, name: name)
+                if (try? data.write(to: target, options: .atomic)) != nil {
+                    lock.lock(); saved.append(target); lock.unlock()
+                    return
+                }
+            }
+            lock.lock(); pasted.append((data, name)); lock.unlock()
+        }
         for provider in providers {
+            // 只有链接（Safari、书源网站分享的书源地址）：交给主应用按导入链接处理。
+            if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
+               !provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+               Self.bestFileType(for: provider) == nil {
+                group.enter()
+                provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, _ in
+                    defer { group.leave() }
+                    var url = item as? URL
+                    if url == nil, let text = item as? String { url = URL(string: text) }
+                    if url == nil, let data = item as? Data { url = URL(dataRepresentation: data, relativeTo: nil) }
+                    if let url, Self.importLink(for: url) != nil { lock.lock(); links.append(url); lock.unlock() }
+                }
+                continue
+            }
             guard let type = Self.bestType(for: provider) else { continue }
             group.enter()
             provider.loadFileRepresentation(forTypeIdentifier: type) { url, _ in
                 defer { group.leave() }
-                guard let url else { return }
+                guard let url else {
+                    // 纯文字（复制的书源 JSON、导入链接）没有文件形式：按文字读出来。
+                    if UTType(type)?.conforms(to: .text) == true {
+                        group.enter()
+                        provider.loadItem(forTypeIdentifier: type, options: nil) { item, _ in
+                            defer { group.leave() }
+                            if let text = item as? String { keepText(text) }
+                            else if let data = item as? Data, let text = String(data: data, encoding: .utf8) { keepText(text) }
+                            else if let url = item as? URL, url.isFileURL, let text = try? String(contentsOf: url) { keepText(text) }
+                        }
+                    }
+                    return
+                }
                 let name = Self.fileName(provider: provider, url: url, type: type)
                 if let inbox {
                     let target = Self.uniqueURL(in: inbox, name: name)
@@ -65,6 +113,12 @@ final class ShareViewController: UIViewController {
                 UIPasteboard.general.items = [[Self.pasteType: data, Self.pasteNameType: Data(name.utf8)]]
             }
             let count = saved.count + (pasted.isEmpty ? 0 : 1)
+            if count == 0, let link = links.first, let target = Self.importLink(for: link) {
+                self.label.text = "已送到墨卷，正在导入…"
+                self.openHostApp(target)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.finish() }
+                return
+            }
             guard count > 0 else {
                 self.label.text = "没有拿到可以导入的文件"
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { self.finish() }
@@ -105,6 +159,25 @@ final class ShareViewController: UIViewController {
         let inbox = container.appendingPathComponent("ShareInbox", isDirectory: true)
         try? FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
         return FileManager.default.isWritableFile(atPath: inbox.path) ? inbox : nil
+    }
+
+    /// 分享来的链接怎么交给主应用：legado:// / yuedu:// 导入链接原样打开；http(s) 地址包成
+    /// `mojuanimport://import/auto?src=…`（主应用按书源导入，下载下来是书源 JSON / 订阅清单就导入）。
+    static func importLink(for url: URL) -> URL? {
+        let scheme = url.scheme?.lowercased() ?? ""
+        if ["legado", "yuedu", "mojuanimport"].contains(scheme) { return url }
+        guard ["http", "https"].contains(scheme), url.host?.isEmpty == false,
+              let encoded = url.absoluteString.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return nil }
+        return URL(string: "mojuanimport://import/auto?src=" + encoded)
+    }
+
+    /// 只看文件类的类型（不含纯文字、链接）：有文件时优先当文件导入。
+    static func bestFileType(for provider: NSItemProvider) -> String? {
+        let ids = provider.registeredTypeIdentifiers
+        return ids.first(where: {
+            guard let type = UTType($0) else { return false }
+            return type.conforms(to: .data) && !type.conforms(to: .url) && !type.conforms(to: .text)
+        }) ?? ids.first(where: { UTType($0)?.conforms(to: .fileURL) == true })
     }
 
     static func bestType(for provider: NSItemProvider) -> String? {

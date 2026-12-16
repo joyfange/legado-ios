@@ -95,6 +95,141 @@ final class LocalAudiobookPlayer: ObservableObject {
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
 
+    // MARK: 在线有声书（音频书源）
+
+    /// 音频书源的书：一章一个音频，播放地址由书源的正文规则给出（参考 Yuedu-reader 的有声书：
+    /// 章节地址按正文规则解析成音频流，带着书源的请求头交给播放器）。
+    struct OnlineAudiobook {
+        let source: BookSource
+        /// 播放器里的第 i 章就是这里的第 i 项（已去掉卷名）。
+        let chapters: [BookChapter]
+    }
+
+    private(set) var online: OnlineAudiobook?
+    var isOnline: Bool { online != nil }
+    /// 解析好的播放地址（只在这次播放里有效：不少音频地址带有时效签名）。
+    private var streamCache: [Int: OnlineAudioStream] = [:]
+    private var streamTasks: [Int: Task<OnlineAudioStream, Error>] = [:]
+
+    /// 书的第几章（目录里的序号，含卷名）对应播放器里的第几章。
+    func playerIndex(forBookChapter index: Int) -> Int {
+        guard let online else { return index }
+        if let exact = online.chapters.firstIndex(where: { $0.index == index }) { return exact }
+        return online.chapters.lastIndex(where: { $0.index < index }) ?? 0
+    }
+
+    /// 播放器里的第几章对应的目录章节（在线有声书保存进度用）。
+    func onlineChapter(atPlayerIndex index: Int) -> BookChapter? {
+        guard let online, online.chapters.indices.contains(index) else { return nil }
+        return online.chapters[index]
+    }
+
+    /// 打开音频书源的一本书：目录已经由书籍详情 / 书架读好。`chapter` 是目录里的序号。
+    func openOnline(book: Book, source: BookSource, chapters bookChapters: [BookChapter], chapter: Int, positionMs: Int) {
+        if !isClosed, self.book?.bookUrl != book.bookUrl { close() }
+        let playable = bookChapters.filter { !$0.isVolume }
+        if self.book?.bookUrl != book.bookUrl || online == nil {
+            artwork = nil
+            nowPlayingArtwork = nil
+            currentIndex = 0
+            elapsed = 0
+            duration = 0
+            streamCache = [:]
+        }
+        for task in streamTasks.values { task.cancel() }
+        streamTasks = [:]
+        isClosed = false
+        let credits = LocalAudiobook.credits(forBookURL: book.bookUrl)
+        openingCredits = credits.opening
+        closingCredits = credits.closing
+        closingHandledIndex = nil
+        openGeneration &+= 1
+        self.book = book
+        fileURL = nil
+        loadedFileURL = nil
+        isArchive = false
+        online = OnlineAudiobook(source: source, chapters: playable)
+        chapters = playable.map { LocalAudiobookChapter(title: $0.title) }
+        errorMessage = nil
+        guard !playable.isEmpty else {
+            isLoading = false
+            errorMessage = "目录里没有可以播放的章节"
+            return
+        }
+        isLoading = true
+        if ReaderSpeechController.shared.isActive { ReaderSpeechController.shared.stop() }
+        activateAudioSession()
+        installObservers()
+        installRemoteCommands()
+        loadOnlineArtwork(book: book, source: source)
+        load(chapter: playerIndex(forBookChapter: chapter), at: Double(max(positionMs, 0)) / 1_000, play: true)
+    }
+
+    /// 这一章的播放地址：先看这次已经解析过的，同一章同时只解析一次。
+    private func onlineStream(for index: Int) async throws -> OnlineAudioStream {
+        if let cached = streamCache[index] { return cached }
+        guard let online, let book, online.chapters.indices.contains(index) else {
+            throw OnlineAudioError(message: "找不到这一章")
+        }
+        let task: Task<OnlineAudioStream, Error>
+        if let running = streamTasks[index] {
+            task = running
+        } else {
+            let chapter = online.chapters[index]
+            let source = online.source
+            task = Task { try await Self.resolveStream(book: book, chapter: chapter, source: source) }
+            streamTasks[index] = task
+        }
+        do {
+            let stream = try await task.value
+            streamTasks[index] = nil
+            if self.online != nil, self.book?.bookUrl == book.bookUrl { streamCache[index] = stream }
+            return stream
+        } catch {
+            streamTasks[index] = nil
+            throw error
+        }
+    }
+
+    /// 按书源的正文规则取这一章的音频地址，带上书源的请求头（User-Agent、Referer、Cookie、登录头）。
+    nonisolated static func resolveStream(book: Book, chapter: BookChapter, source: BookSource) async throws -> OnlineAudioStream {
+        let report = await NetworkBookService().loadMediaContent(book: book, chapter: chapter, source: source)
+        try Task.checkCancellation()
+        var headers = (try? BookSourceHeaderResolver().resolve(source)) ?? [:]
+        for key in headers.keys where ["content-type", "content-length", "accept-encoding", "host"].contains(key.lowercased()) {
+            headers.removeValue(forKey: key)
+        }
+        guard var stream = OnlineAudioStream.parse(report.content, defaultHeaders: headers) else {
+            let reason = report.diagnostics.first(where: { $0.severity == .error })?.message
+            throw OnlineAudioError(message: reason.map { "没有取到音频地址：\($0)" } ?? "书源没有给出这一章的音频地址")
+        }
+        if source.enabledCookieJar == true,
+           !stream.headers.keys.contains(where: { $0.caseInsensitiveCompare("Cookie") == .orderedSame }) {
+            let cookie = LegadoCookieStore.shared.cookieHeader(for: stream.url.absoluteString)
+            if !cookie.isEmpty { stream.headers["Cookie"] = cookie }
+        }
+        return stream
+    }
+
+    /// 锁屏 / 控制中心的封面：在线书用书源给的封面（带书源请求头）。
+    private func loadOnlineArtwork(book: Book, source: BookSource) {
+        let address = (book.customCoverUrl?.isEmpty == false ? book.customCoverUrl : book.coverUrl) ?? ""
+        guard let url = URL(string: address), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return }
+        let generation = openGeneration
+        Task { @MainActor in
+            var request = URLRequest(url: url, timeoutInterval: 20)
+            for (key, value) in (try? BookSourceHeaderResolver().resolve(source)) ?? [:] {
+                request.setValue(value, forHTTPHeaderField: key)
+            }
+            guard let response = try? await URLSessionHTTPTransport.shared.data(for: request),
+                  let image = UIImage(data: response.data) else { return }
+            guard self.openGeneration == generation, !self.isClosed else { return }
+            self.artwork = image
+            self.nowPlayingArtwork = Self.makeArtwork(image)
+            self.updateNowPlaying()
+        }
+    }
+
     /// 压缩包里的音频解压到这里，只留正在听的这一章和下一章。
     private var cacheDirectory: URL? {
         guard let book else { return nil }
@@ -142,6 +277,10 @@ final class LocalAudiobookPlayer: ObservableObject {
         let generation = openGeneration
         self.book = book
         self.fileURL = fileURL
+        online = nil
+        streamCache = [:]
+        for task in streamTasks.values { task.cancel() }
+        streamTasks = [:]
         loadedFileURL = nil
         isArchive = fileURL.pathExtension.lowercased() == LocalAudiobook.archiveExtension
         isLoading = true
@@ -197,6 +336,10 @@ final class LocalAudiobookPlayer: ObservableObject {
         if let routeChangeObserver { NotificationCenter.default.removeObserver(routeChangeObserver) }
         routeChangeObserver = nil
         loadedFileURL = nil
+        online = nil
+        streamCache = [:]
+        for task in streamTasks.values { task.cancel() }
+        streamTasks = [:]
         for (command, target) in remoteTargets { command.removeTarget(target) }
         remoteTargets = []
         let center = MPRemoteCommandCenter.shared()
@@ -230,6 +373,11 @@ final class LocalAudiobookPlayer: ObservableObject {
             saveProgress(force: true)
         } else {
             guard !isClosed, chapters.indices.contains(currentIndex) else { return }
+            if online != nil, errorMessage != nil || loadedFileURL == nil {
+                // 在线有声书这一章没取到 / 放不了：重新取地址再放。
+                load(chapter: currentIndex, at: elapsed, play: true)
+                return
+            }
             // 整本听完了（进度停在最后一章末尾）：从这一章开头重新放，不再按了播放没反应。
             if duration > 0, elapsed >= duration - 1, !canGoNext {
                 seek(toChapterTime: 0)
@@ -344,7 +492,8 @@ final class LocalAudiobookPlayer: ObservableObject {
 
     /// `skipsOpening`：换章（下一章、上一章、目录、一章放完接着放）时从片头之后开始。
     private func load(chapter index: Int, at seconds: Double, play: Bool, skipsOpening: Bool = false) {
-        guard chapters.indices.contains(index), let fileURL else { return }
+        guard chapters.indices.contains(index), fileURL != nil || online != nil else { return }
+        let archive = fileURL
         loadGeneration &+= 1
         let generation = loadGeneration
         let chapter = chapters[index]
@@ -360,8 +509,19 @@ final class LocalAudiobookPlayer: ObservableObject {
         errorMessage = nil
         Task { @MainActor in
             let url: URL
+            var headers: [String: String] = [:]
             do {
-                url = try await self.playableURL(for: index, chapter: chapter, archive: fileURL)
+                if self.online != nil {
+                    // 在线有声书：按书源规则取这一章的音频地址（先停下上一章，免得换章时还在放旧的）。
+                    if self.loadedFileURL != nil, self.streamCache[index] == nil { self.player.pause() }
+                    let stream = try await self.onlineStream(for: index)
+                    url = stream.url
+                    headers = stream.headers
+                } else if let archive {
+                    url = try await self.playableURL(for: index, chapter: chapter, archive: archive)
+                } else {
+                    return
+                }
             } catch {
                 guard self.loadGeneration == generation, !self.isClosed else { return }
                 self.isLoading = false
@@ -370,7 +530,9 @@ final class LocalAudiobookPlayer: ObservableObject {
             }
             guard self.loadGeneration == generation, !self.isClosed else { return }
             if self.loadedFileURL != url {
-                let item = AVPlayerItem(url: url)
+                let item = url.isFileURL || headers.isEmpty
+                    ? AVPlayerItem(url: url)
+                    : AVPlayerItem(asset: HeaderedMediaAsset.make(url: url, headers: headers))
                 if let endObserver = self.endObserver { NotificationCenter.default.removeObserver(endObserver) }
                 self.endObserver = Self.observeEnd(of: item, owner: self)
                 self.statusObservation = Self.observeStatus(of: item, owner: self)
@@ -406,6 +568,12 @@ final class LocalAudiobookPlayer: ObservableObject {
 
     /// 提前解压下一章，换章时不用等。
     private func prepareNext(after index: Int) {
+        if online != nil {
+            // 在线有声书：提前把下一章的音频地址解析好，换章时不用再等书源。
+            guard chapters.indices.contains(index + 1), streamCache[index + 1] == nil else { return }
+            Task { @MainActor in _ = try? await self.onlineStream(for: index + 1) }
+            return
+        }
         guard isArchive, let fileURL, let directory = cacheDirectory, chapters.indices.contains(index + 1),
               let currentPath = chapters[index].entryPath, let nextPath = chapters[index + 1].entryPath else { return }
         let current = Self.cachedURL(index: index, entryPath: currentPath, in: directory)
@@ -453,7 +621,7 @@ final class LocalAudiobookPlayer: ObservableObject {
         guard !isClosed, !isLoading, !isSeeking, chapters.indices.contains(currentIndex) else { return }
         let absolute = time.seconds
         guard absolute.isFinite else { return }
-        if !isArchive, chapters.count > 1 {
+        if !isArchive, online == nil, chapters.count > 1 {
             // 单个文件里按章节标记换章。
             let index = LocalAudiobook.chapterIndex(forTime: absolute, chapters: chapters)
             if index != currentIndex {
@@ -536,7 +704,8 @@ final class LocalAudiobookPlayer: ObservableObject {
         guard force || now.timeIntervalSince(lastSavedAt) >= 5 else { return }
         lastSavedAt = now
         guard let book else { return }
-        onSaveProgress?(book, currentIndex, chapters[currentIndex].title, Int((elapsed * 1_000).rounded()))
+        let index = onlineChapter(atPlayerIndex: currentIndex)?.index ?? currentIndex
+        onSaveProgress?(book, index, chapters[currentIndex].title, Int((elapsed * 1_000).rounded()))
     }
 
     // MARK: 系统
@@ -581,6 +750,11 @@ final class LocalAudiobookPlayer: ObservableObject {
     fileprivate func itemFailed(_ message: String) {
         isLoading = false
         errorMessage = "播放失败：\(message)"
+        if online != nil {
+            // 在线音频地址可能过期了：下次播放这一章时重新向书源要地址。
+            streamCache[currentIndex] = nil
+            loadedFileURL = nil
+        }
     }
 
     private func updateNowPlaying() {
@@ -712,6 +886,23 @@ final class LocalAudiobookPlayer: ObservableObject {
     }
 }
 
+/// 在线有声书取不到音频地址时的提示。
+struct OnlineAudioError: LocalizedError, Sendable {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+/// 带请求头的音频资源（移植自 Yuedu-reader 的 HeaderedMediaAsset，MPL-2.0，见 THIRD_PARTY_NOTICES.md）。
+/// 不少有声书的音频地址要校验书源的 User-Agent / Referer / Cookie（安卓阅读同样把请求头交给播放器）。
+/// `AVURLAssetHTTPHeaderFieldsKey` 不是公开常量，但这是不经过资源加载代理就能带请求头的唯一办法，
+/// 各个 iOS 版本都认；只在这里用，将来不认了只改这一处。
+enum HeaderedMediaAsset {
+    static func make(url: URL, headers: [String: String]) -> AVURLAsset {
+        let options: [String: Any] = headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": headers]
+        return AVURLAsset(url: url, options: options)
+    }
+}
+
 // MARK: - 播放页
 
 /// 迷你播放条上轻点重新打开播放页。
@@ -751,6 +942,11 @@ struct LocalAudiobookPlayerView: View {
     var initialChapter: Int? = nil
     /// 从书签点进来：章内第几毫秒（准确位置）；从目录进来时为 nil（从章首、跳过片头）。
     var initialPositionMs: Int? = nil
+    /// 音频书源的书：目录（含卷名，`initialChapter` 是这里的序号）和书源。本地有声书为 nil。
+    var onlineChapters: [BookChapter]? = nil
+    var source: BookSource? = nil
+
+    private var isOnlineBook: Bool { source != nil || player.isOnline && player.isActive(for: book) }
 
     @EnvironmentObject private var library: BookLibraryModel
     @EnvironmentObject private var activity: ReadingActivityModel
@@ -877,18 +1073,29 @@ struct LocalAudiobookPlayerView: View {
         player.visiblePages += 1
         ReaderAutoResume.readerOpened(book)
         installSaveHandler()
-        guard let fileURL = LocalAudiobook.fileURL(of: book) else { return }
         if player.isActive(for: book) {
             // 收起后又打开（迷你播放条、书架）：接着放，不重新打开；从目录、书签进来时跳过去。
             if let initialChapter {
+                // 在线有声书：目录序号换算成播放器里的章（去掉了卷名）；正在放的就是这一章时不打断。
+                let target = player.isOnline ? player.playerIndex(forBookChapter: initialChapter) : initialChapter
                 if let initialPositionMs {
-                    player.jump(toChapter: initialChapter, positionMs: initialPositionMs)
-                } else {
-                    player.select(chapter: initialChapter)
+                    player.jump(toChapter: target, positionMs: initialPositionMs)
+                } else if !(player.isOnline && target == player.currentIndex) {
+                    player.select(chapter: target)
                 }
             }
             return
         }
+        if let source, let onlineChapters {
+            // 音频书源的书：按书源规则逐章取音频地址播放。
+            let current = storedBook
+            let chapter = initialChapter ?? current.durChapterIndex
+            let resumes = initialChapter == nil || initialChapter == current.durChapterIndex
+            let position = initialPositionMs ?? (resumes ? current.durChapterPos : 0)
+            player.openOnline(book: current, source: source, chapters: onlineChapters, chapter: chapter, positionMs: position)
+            return
+        }
+        guard let fileURL = LocalAudiobook.fileURL(of: book) else { return }
         let current = storedBook
         let chapter = initialChapter ?? current.durChapterIndex
         let position = initialChapter == nil ? current.durChapterPos : (initialPositionMs ?? 0)
@@ -906,8 +1113,12 @@ struct LocalAudiobookPlayerView: View {
     private func installSaveHandler() {
         let library = self.library
         let activity = self.activity
+        let player = self.player
         player.onSaveProgress = { target, index, title, milliseconds in
-            let chapter = BookChapter(url: "audio:\(index)", title: title, bookUrl: target.bookUrl, index: index)
+            // 在线有声书记目录里真实的章节（地址、序号），本地有声书照旧。
+            let onlineChapter = player.isOnline ? player.onlineChapter(atPlayerIndex: player.playerIndex(forBookChapter: index)) : nil
+            let chapter = onlineChapter.map { BookChapter(url: $0.url, title: $0.title, bookUrl: target.bookUrl, index: $0.index) }
+                ?? BookChapter(url: "audio:\(index)", title: title, bookUrl: target.bookUrl, index: index)
             Task {
                 await library.updateProgress(for: target, chapter: chapter, position: milliseconds)
                 // 关掉播放页后晚到的保存不能又开出一段计时（checkpointIfReading 只在播放页开着时记）。
@@ -967,11 +1178,15 @@ struct LocalAudiobookPlayerView: View {
             Section {
                 Button { markFinished() } label: { Label("标记为已听完", systemImage: "checkmark.circle") }
                 Button { showsGroup = true } label: { Label("加入分组", systemImage: "folder.badge.plus") }
-                Button { showsDetail = true } label: { Label("作品详情", systemImage: "info.circle") }
-                Button { shareOriginalFile() } label: { Label("分享原文件", systemImage: "square.and.arrow.up") }
+                if !isOnlineBook {
+                    Button { showsDetail = true } label: { Label("作品详情", systemImage: "info.circle") }
+                    Button { shareOriginalFile() } label: { Label("分享原文件", systemImage: "square.and.arrow.up") }
+                }
             }
-            Section {
-                Button(role: .destructive) { confirmsRemoval = true } label: { Label("移出书架", systemImage: "trash") }
+            if !isOnlineBook || library.books.contains(where: { $0.bookUrl == book.bookUrl }) {
+                Section {
+                    Button(role: .destructive) { confirmsRemoval = true } label: { Label("移出书架", systemImage: "trash") }
+                }
             }
         } label: {
             Image(systemName: "ellipsis")
@@ -1504,7 +1719,8 @@ struct LocalAudiobookMiniPlayer: View {
         .onReceive(library.$books) { books in
             // 这本书移出书架、文件删掉了：停下。
             guard let current = player.book, !player.isClosed else { return }
-            if !books.contains(where: { $0.bookUrl == current.bookUrl }) { player.close() }
+            // 在线有声书（音频书源）可以不在书架上就听：只有本地书被移出书架时才停下。
+            if !player.isOnline, !books.contains(where: { $0.bookUrl == current.bookUrl }) { player.close() }
         }
         .fullScreenCover(item: $player.reopenRequest) { request in
             ReadingNavigationStack {
@@ -1627,5 +1843,32 @@ private struct LocalAudiobookChapterList: View {
                 ToolbarItem(placement: .cancellationAction) { Button("关闭", action: onClose) }
             }
         }
+    }
+}
+
+
+// MARK: - 书源书的阅读入口
+
+/// 书源书打开时用哪个界面：音频书源的书（有声书）用有声书播放器（锁屏控制、后台播放、迷你播放条、
+/// 倍速、定时），其余用阅读页。以前音频书源的书也进阅读页，正文那一步还会把整个音频文件当网页下载。
+struct SourceBookReaderView: View {
+    let book: Book
+    let chapters: [BookChapter]
+    let initialIndex: Int
+    let source: BookSource
+
+    var body: some View {
+        if Self.playsAsAudiobook(book: book, source: source) {
+            LocalAudiobookPlayerView(book: book, initialChapter: initialIndex, onlineChapters: chapters, source: source)
+        } else {
+            ReaderView(book: book, chapters: chapters, initialIndex: initialIndex, source: source)
+        }
+    }
+
+    /// 书的类型是音频（书源类型 1 加入的书是类型位 32），或还没定类型而书源是音频书源。
+    static func playsAsAudiobook(book: Book, source: BookSource) -> Bool {
+        guard book.origin != "local" else { return false }
+        if book.typeFlags & 32 != 0 { return true }
+        return book.type == 0 && source.bookSourceType == 1
     }
 }

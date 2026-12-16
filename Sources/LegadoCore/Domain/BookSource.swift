@@ -82,7 +82,7 @@ public struct BookSource: Codable, Hashable, Identifiable, Sendable {
         bookSourceUrl = values.decodeLossyString(forKey: .bookSourceUrl) ?? ""
         bookSourceName = values.decodeLossyString(forKey: .bookSourceName) ?? ""
         bookSourceGroup = values.decodeLossyString(forKey: .bookSourceGroup)
-        bookSourceType = try values.decodeLossyInt(forKey: .bookSourceType) ?? 0
+        bookSourceType = values.decodeSourceType(forKey: .bookSourceType)
         bookUrlPattern = values.decodeLossyString(forKey: .bookUrlPattern)
         customOrder = try values.decodeLossyInt(forKey: .customOrder) ?? 0
         enabled = try values.decodeLossyBool(forKey: .enabled) ?? true
@@ -256,25 +256,60 @@ private extension KeyedDecodingContainer {
         return nil
     }
 
+    /// 布尔值：别的应用导出时可能是 true / 1 / "true" / "1" / "yes"；认不出的值按没写处理，不整条拒收。
     func decodeLossyBool(forKey key: Key) throws -> Bool? {
-        guard contains(key), try !decodeNil(forKey: key) else { return nil }
+        guard contains(key), (try? decodeNil(forKey: key)) != true else { return nil }
         if let value = try? decode(Bool.self, forKey: key) { return value }
-        if let value = try? decode(Int.self, forKey: key) { return value != 0 }
-        let value = try decode(String.self, forKey: key).lowercased()
-        if ["true", "1", "yes"].contains(value) { return true }
-        if ["false", "0", "no"].contains(value) { return false }
+        if let value = try? decode(Double.self, forKey: key) { return value != 0 }
+        guard let value = try? decode(String.self, forKey: key) else { return nil }
+        let lower = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["true", "1", "yes", "on", "是"].contains(lower) { return true }
+        if ["false", "0", "no", "off", "否", ""].contains(lower) { return false }
         return nil
     }
 
+    /// 整数：数字、带小数的数字（1.0）、字符串（"1"、" 2 "、"3.0"）都认；认不出时按没写处理。
     func decodeLossyInt(forKey key: Key) throws -> Int? {
-        guard contains(key), try !decodeNil(forKey: key) else { return nil }
-        if let value = try? decode(Int.self, forKey: key) { return value }
-        return Int(try decode(String.self, forKey: key))
+        try decodeLossyInt64(forKey: key).map { Int(clamping: $0) }
     }
 
     func decodeLossyInt64(forKey key: Key) throws -> Int64? {
-        guard contains(key), try !decodeNil(forKey: key) else { return nil }
+        guard contains(key), (try? decodeNil(forKey: key)) != true else { return nil }
         if let value = try? decode(Int64.self, forKey: key) { return value }
-        return Int64(try decode(String.self, forKey: key))
+        if let value = try? decode(Double.self, forKey: key), value.isFinite,
+           value >= -9.2e18, value <= 9.2e18 { return Int64(value) }
+        if let value = try? decode(Bool.self, forKey: key) { return value ? 1 : 0 }
+        guard let text = try? decode(String.self, forKey: key) else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let value = Int64(trimmed) { return value }
+        if let value = Double(trimmed), value.isFinite, value >= -9.2e18, value <= 9.2e18 { return Int64(value) }
+        return nil
+    }
+
+    /// 书源类型：0 文本、1 音频、2 图片、3 文件、4 视频。别的应用 / 分支导出成字符串（"1"、"audio"、"有声"）
+    /// 或书籍类型位（音频 32、图片 64、文件 128）时换算回来（参考 Yuedu-reader 的类型识别）。
+    func decodeSourceType(forKey key: Key) -> Int {
+        if let number = try? decodeLossyInt(forKey: key) {
+            switch number {
+            case 8: return 0
+            case 32: return 1
+            case 64: return 2
+            case 128: return 3
+            case 2048: return 4
+            default: return (0...4).contains(number) ? number : 0
+            }
+        }
+        guard let text = try? decode(String.self, forKey: key) else { return 0 }
+        let normalized = text.lowercased()
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: "-", with: "")
+        switch normalized {
+        case "audio", "audiobook", "sound", "music", "听书", "聽書", "有声", "有聲", "有声书", "有聲書", "音频", "音頻": return 1
+        case "image", "comic", "manga", "漫画", "漫畫", "图片", "圖片": return 2
+        case "file", "download", "文件", "下载": return 3
+        case "video", "视频", "視頻", "影视", "短剧", "短劇": return 4
+        default: return 0
+        }
     }
 }

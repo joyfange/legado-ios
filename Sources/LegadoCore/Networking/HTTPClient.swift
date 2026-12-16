@@ -1071,3 +1071,20 @@ public final class CoverRequestRegistry: @unchecked Sendable {
         entry(forCover: cover)?.headers ?? [:]
     }
 }
+
+/// 书源请求的超时（秒）。
+///
+/// 以前按书源的 `respondTime` 换算、最长 180 秒；但 `respondTime` 是「校验书源」测出来的响应时间，
+/// 新导入的书源默认就是 180000（毫秒），于是所有新书源的每个请求都要等满 3 分钟才算失败，
+/// 发现页分区、目录一直转圈。参考 Yuedu-reader（WebFetcher.sourceRequestTimeout）和安卓阅读的 OkHttp
+/// （读取 / 整个请求各 60 秒）：至少 15 秒，最多 60 秒。
+public enum SourceRequestTimeout {
+    public static let minimum: TimeInterval = 15
+    public static let maximum: TimeInterval = 60
+
+    public static func seconds(for source: BookSource?, limit: TimeInterval = maximum) -> TimeInterval {
+        let measured = Double(source?.respondTime ?? 30_000) / 1_000
+        return min(max(measured, minimum), min(limit, maximum))
+    }
+}
+

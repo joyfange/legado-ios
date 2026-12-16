@@ -132,6 +132,12 @@ public struct LegadoURLBuilder: Sendable {
     public static func resolve(_ value: String, against baseURL: URL) -> String {
         let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if value.lowercased().hasPrefix("javascript:") { return "" }
+        // 已经是绝对地址、又带着 `||` 拼接的附加地址（音频书源常把「播放地址||字幕地址」放进章节地址）：原样保留。
+        // iOS 17 起 URL(string:) 会把 `|` 编码成 %7C，正文规则就再也拆不开这两个地址了。
+        if value.contains("||"), let scheme = value.range(of: "://"),
+           ["http", "https"].contains(value[..<scheme.lowerBound].lowercased()) {
+            return value
+        }
         guard let pattern = RegexCache.shared.optionalExpression(#",\s*(?=\{)"#),
               let match = pattern.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)),
               let range = Range(match.range, in: value) else {

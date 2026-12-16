@@ -83,6 +83,67 @@ public struct ChapterContentReport: Sendable {
     }
 }
 
+/// 有声书一章的播放地址（书源正文规则给出的结果）。
+public struct OnlineAudioStream: Equatable, Sendable {
+    public var url: URL
+    public var headers: [String: String]
+    /// 「播放地址||字幕地址」里的字幕 / 歌词地址。
+    public var attachmentURL: URL?
+
+    public init(url: URL, headers: [String: String] = [:], attachmentURL: URL? = nil) {
+        self.url = url
+        self.headers = headers
+        self.attachmentURL = attachmentURL
+    }
+
+    /// 从正文里取出播放地址：第一行 http 地址；`||` 之后是附加地址；`,{"headers":{…}}` 是请求选项；
+    /// 包在 HTML 里时取第一个 http 地址。
+    public static func parse(_ content: String, defaultHeaders: [String: String] = [:]) -> OnlineAudioStream? {
+        let lines = content.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var line = lines.first(where: { $0.lowercased().hasPrefix("http") }) ?? ""
+        if line.isEmpty, let start = content.range(of: "http") {
+            var text = String(content[start.lowerBound...])
+            if let end = text.firstIndex(where: { "\"'<> \n\r\t".contains($0) }) { text = String(text[..<end]) }
+            line = text
+        }
+        guard !line.isEmpty else { return nil }
+        var attachment: URL?
+        if let range = line.range(of: "||") {
+            let rest = String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            attachment = makeURL(rest)
+            line = String(line[..<range.lowerBound])
+        }
+        var headers = defaultHeaders
+        if let range = line.range(of: #",\s*\{"#, options: .regularExpression) {
+            let options = String(line[line.index(after: range.lowerBound)...])
+            line = String(line[..<range.lowerBound])
+            if case .object(let object)? = try? LegadoURLBuilder.decodeLenientJSON(options) {
+                var headerValue = object["headers"] ?? object["header"]
+                if case .string(let text)? = headerValue { headerValue = try? LegadoURLBuilder.decodeLenientJSON(text) }
+                if case .object(let values)? = headerValue {
+                    for (key, value) in values { headers[key] = value.stringValue }
+                }
+            }
+        }
+        line = line.replacingOccurrences(of: "&amp;", with: "&").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = makeURL(line) else { return nil }
+        return .init(url: url, headers: headers, attachmentURL: attachment)
+    }
+
+    static func makeURL(_ text: String) -> URL? {
+        guard text.lowercased().hasPrefix("http") else { return nil }
+        if let url = URL(string: text), url.host?.isEmpty == false { return url }
+        // 地址里有空格、中文等没编码的字符（iOS 17 以前 URL(string:) 不认）。
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.insert(charactersIn: "#%[]")
+        guard let encoded = text.addingPercentEncoding(withAllowedCharacters: allowed),
+              let url = URL(string: encoded), url.host?.isEmpty == false else { return nil }
+        return url
+    }
+}
+
 public struct NetworkBookService: Sendable {
     private let transport: any HTTPTransport
     private let urlBuilder: LegadoURLBuilder
@@ -470,6 +531,96 @@ public struct NetworkBookService: Sendable {
         return report
     }
 
+    /// 有声书播放器取一章的播放地址：章节地址本身就是音频时不下载它（见 `readsChapterURLAsMedia`），
+    /// 也不取字幕等附加内容；其余情况和正文一样按正文规则请求、解析。
+    public func loadMediaContent(book: Book, chapter: BookChapter, source: BookSource) async -> ChapterContentReport {
+        if Self.readsChapterURLAsMedia(book: book, chapter: chapter, source: source) {
+            let started = LoadTiming.now()
+            let report = await HTMLDocumentScope.run {
+                await directMediaContent(book: book, chapter: chapter, source: source, includeSupplemental: false)
+            }
+            LoadTiming.log("音频地址", source: source.bookSourceName, since: started, detail: chapter.title)
+            return report
+        }
+        return await loadContent(book: book, chapter: chapter, source: source)
+    }
+
+    /// 音频 / 视频书源的章节地址就是播放地址（或「播放地址||字幕地址」）时，不去请求它：
+    /// 安卓阅读在正文规则为空时直接把章节地址当正文（WebBook.getContentAwait），Yuedu-reader 的
+    /// `readsChapterURLAsContent` 同理——以前这里会把整个音频文件（几十 MB）当网页下载下来再解析，
+    /// 有声书一章要等很久甚至失败。正文规则不为空、只用到 baseUrl 的（如「截掉 || 之后的部分」）
+    /// 照样执行，只是 result 为空。
+    public static func readsChapterURLAsMedia(book: Book, chapter: BookChapter, source: BookSource) -> Bool {
+        guard !chapter.isVolume else { return false }
+        let isMediaSource = source.bookSourceType == 1 || source.bookSourceType == 4 || book.typeFlags & (32 | 4) != 0
+        guard isMediaSource else { return false }
+        let rule = (source.ruleContent?.content ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if rule.isEmpty { return chapter.url.lowercased().hasPrefix("http") }
+        return looksLikeMediaURL(chapter.url)
+    }
+
+    static let mediaExtensions: Set<String> = [
+        "mp3", "m4a", "m4b", "aac", "flac", "wav", "ogg", "oga", "opus", "wma", "ape", "amr",
+        "mp4", "m4v", "mov", "m3u8", "flv", "webm", "mkv", "ts"
+    ]
+
+    /// 看起来是音视频文件的地址：扩展名是常见音视频格式，或带着 `||` 附加地址。
+    public static func looksLikeMediaURL(_ value: String) -> Bool {
+        var text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasAttachment = text.contains("||")
+        if let range = text.range(of: "||") { text = String(text[..<range.lowerBound]) }
+        if let range = text.range(of: #",\s*\{"#, options: .regularExpression) { text = String(text[..<range.lowerBound]) }
+        let lower = text.lowercased()
+        guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { return false }
+        if hasAttachment { return true }
+        var path = lower
+        if let query = path.firstIndex(where: { $0 == "?" || $0 == "#" }) { path = String(path[..<query]) }
+        let last = path.split(separator: "/").last.map(String.init) ?? ""
+        guard let dot = last.lastIndex(of: ".") else { return false }
+        let ext = String(last[last.index(after: dot)...]).removingPercentEncoding ?? String(last[last.index(after: dot)...])
+        return mediaExtensions.contains(ext)
+    }
+
+    /// 不请求章节地址，直接在空页面上执行正文规则（baseUrl 是章节地址）。
+    private func directMediaContent(
+        book: Book,
+        chapter: BookChapter,
+        source: BookSource,
+        includeSupplemental: Bool
+    ) async -> ChapterContentReport {
+        var variables = decodeVariables(book.variable)
+        variables.merge(decodeVariables(chapter.variable)) { _, chapterValue in chapterValue }
+        guard let rules = source.ruleContent, let contentRule = nonempty(rules.content) else {
+            return .init(content: chapter.url, pagesVisited: 0)
+        }
+        let document = PageDocument(value: .string(""), baseURL: chapter.url)
+        var execution = RuleExecutionContext(
+            variables: variables,
+            baseURL: chapter.url,
+            source: source,
+            book: book,
+            chapter: chapter
+        )
+        let content = await evaluate(contentRule, in: document, context: execution)
+        var diagnostics = content.diagnostics
+        execution.variables = content.variables
+        var text = content.strings.filter { !$0.isEmpty }.joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty {
+            // 规则要从页面里取东西（页面却是音频）：退回安卓阅读的做法，章节地址就是播放地址。
+            text = chapter.url
+        }
+        var supplemental: String?
+        if includeSupplemental {
+            let value = await evaluate(rules.subContent, in: document, context: execution)
+            diagnostics += value.diagnostics
+            supplemental = nonempty(value.strings.filter { !$0.isEmpty }.joined(separator: "\n"))
+        }
+        // 规则失败但已经退回章节地址：不当成错误（播放器会照常播放）。
+        if text == chapter.url { diagnostics = diagnostics.filter { $0.severity != .error } }
+        return .init(content: text, supplementalContent: supplemental, diagnostics: diagnostics, pagesVisited: 0)
+    }
+
     private func loadContentInScope(
         book: Book,
         chapter: BookChapter,
@@ -477,6 +628,9 @@ public struct NetworkBookService: Sendable {
         nextChapterURL: String?,
         maxPages: Int
     ) async -> ChapterContentReport {
+        if Self.readsChapterURLAsMedia(book: book, chapter: chapter, source: source) {
+            return await directMediaContent(book: book, chapter: chapter, source: source, includeSupplemental: true)
+        }
         guard let rules = source.ruleContent,
               let contentRule = nonempty(rules.content) else {
             return .init(diagnostics: [diagnostic(
@@ -615,7 +769,7 @@ public struct NetworkBookService: Sendable {
                 defaultHeaders: try BookSourceHeaderResolver().resolve(source)
             )
         }
-        let timeout = min(max(Double(source.respondTime) / 1_000, 15), 180)
+        let timeout = SourceRequestTimeout.seconds(for: source)
         return try await networkPolicy.execute(
             prepared,
             source: source,

@@ -47,6 +47,12 @@
   - 固定页阅读器里墨卷自己加的工具（[App/Features/FixedPageReader/FixedPageReaderTools.swift](App/Features/FixedPageReader/FixedPageReaderTools.swift)：PDF 朗读、全书搜索、书签列表）以及菜单的玻璃样式是本项目的代码（GPL v3），不来自 Yuedu。
 - 用途（有声书）：MP3 / M4A / M4B / AAC / FLAC / WAV 和装着音频的 ZIP 原样导入。[Sources/LegadoCore/LocalBook/LocalAudiobook.swift](Sources/LegadoCore/LocalBook/LocalAudiobook.swift) 移植自 `Modules/Core/Audio/LocalAudiobookArchive.swift`（音频条目挑选与自然排序、按文件名分章、m4b 章节标记、标题 / 艺术家 / 封面元数据、压缩包里的封面），ZIP 读取改用 ZIPFoundation 0.9.20 的同步接口，压缩包整个存进书库、播放时才解压用到的那一章。播放页 [App/Features/Audiobook/LocalAudiobookPlayerView.swift](App/Features/Audiobook/LocalAudiobookPlayerView.swift) 是本项目的代码（GPL v3），参考了 Yuedu 有声书的功能（按章进度、倍速、定时关闭、锁屏控制），没有移植它的代码。
 - 用途（JSON 电子书）：[Sources/LegadoCore/LocalBook/JSONBookEPUBConverter.swift](Sources/LegadoCore/LocalBook/JSONBookEPUBConverter.swift) 移植自 `Modules/Core/EPUB/BookParsing.swift` 的 `JSONBookParser`（书名作者字段、章节列表的查找、每章标题和正文的读取），导入时转成 EPUB；增加了书源、订阅、规则、朗读引擎等配置 JSON 的排除。
+- 用途（在线有声书、导入深链、书源请求超时）：
+  - [App/Features/Audiobook/LocalAudiobookPlayerView.swift](App/Features/Audiobook/LocalAudiobookPlayerView.swift) 里的 `HeaderedMediaAsset` 移植自 `Modules/Core/Audio/HeaderedMediaAsset.swift`（带书源请求头的 `AVURLAsset`）；在线有声书（音频书源）播放模式是本项目的代码，参考了 Yuedu 把章节地址按正文规则解析成音频流再交给播放器的做法。
+  - [Sources/LegadoCore/Book/NetworkBookService.swift](Sources/LegadoCore/Book/NetworkBookService.swift) 的 `readsChapterURLAsMedia` 参考 `Modules/Core/BookSource/BookSourceFetcher+Chapter.swift` 的 `readsChapterURLAsContent`（音频 / 视频书源不下载章节地址），并扩展到「播放地址||字幕地址」和只用 baseUrl 的正文规则。
+  - [Sources/LegadoCore/Import/RuleImportInput.swift](Sources/LegadoCore/Import/RuleImportInput.swift) 的 `ImportDeepLink` 移植自 `Modules/Core/BookSource/BookSourceImportDeepLink.swift`（legado:// / yuedu:// 的 import、booksource/importonline 写法，`src` / `url` 参数），增加了 mojuanimport 协议、未编码 JSON 的 `src` 和按类型匹配。
+  - [Sources/LegadoCore/Networking/HTTPClient.swift](Sources/LegadoCore/Networking/HTTPClient.swift) 的 `SourceRequestTimeout` 采用 `Modules/Services/Network/WebFetcher.swift` 中 `sourceRequestTimeout`（60 秒）的取值与理由。
+  - JS 规则在同一次页面解析里复用 JSContext（[JavaScriptRuleEvaluator.swift](Sources/LegadoCore/RuleEngine/JavaScriptRuleEvaluator.swift) 的 `JavaScriptContextReuse`）参考了 Yuedu 每个书源常驻一个 JSContext、jsLib 只执行一次的设计，代码是本项目自己写的。
 - 许可：Mozilla Public License 2.0（文件级 copyleft），完整文本见 <https://mozilla.org/MPL/2.0/>。这些文件保留 MPL-2.0 许可声明，修改后的源码按 MPL-2.0 随本项目公开；本项目其余部分仍以 GPL v3 提供（MPL-2.0 第 3.3 节允许与 GPL 组合）。
 
 ## foliate-js（MOBI 解析）

@@ -35,6 +35,8 @@ public final class HTMLDocumentScope: @unchecked Sendable {
 
     private let maximumPages = 4
     private let maximumFragments = 64
+    /// 同一次页面解析（详情 / 目录一页 / 正文 / 发现 / 搜索）里复用的 JS 上下文，作用域结束时一起释放。
+    let javaScriptContexts = JavaScriptContextReuse()
 
     public init() {}
 

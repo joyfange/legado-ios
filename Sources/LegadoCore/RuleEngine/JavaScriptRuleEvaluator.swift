@@ -219,6 +219,62 @@ final class JavaScriptVirtualMachinePool: @unchecked Sendable {
     }
 }
 
+/// 一次页面解析里复用的 JS 上下文（参考 Yuedu-reader 每个书源常驻一个 JSContext、jsLib 只执行一次的做法，
+/// 也和安卓阅读 SharedJsScope 共享 jsLib 作用域一致）。
+///
+/// 以前每条 JS 规则都新建 JSContext，再装几十个原生方法、执行 20 多 KB 的兼容脚本和整段 jsLib；
+/// 目录有上千章、每章几条 JS 规则时光这些准备就要十几秒。现在同一作用域（HTMLDocumentScope）里
+/// 同一书源的规则借用同一个已经准备好的上下文：只重新绑定 result / baseUrl / java / book / chapter 等
+/// 每次调用不同的对象，jsLib 和兼容脚本不再重复执行。
+///
+/// 为了不改变结果：顶层写了 let / const / class 的脚本（同一全局作用域里第二次执行会报重复声明）、
+/// 朗读引擎（speakText）和替换规则仍然每次新建上下文；作用域外（单独一次求值）也照旧每次新建。
+final class JavaScriptContextReuse: @unchecked Sendable {
+    private let lock = NSLock()
+    private var idle: [String: [JSContext]] = [:]
+    private var created = 0
+    /// 一个作用域里最多准备这么多个上下文（并发的嵌套调用各用各的）。
+    private let maximumContexts = 6
+
+    func checkout(_ key: String) -> JSContext? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var list = idle[key], let context = list.popLast() else { return nil }
+        idle[key] = list
+        return context
+    }
+
+    /// 能不能再准备一个新的可复用上下文。
+    func reserve() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard created < maximumContexts else { return false }
+        created += 1
+        return true
+    }
+
+    func checkin(_ context: JSContext, key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        idle[key, default: []].append(context)
+    }
+
+    static func key(for source: BookSource?) -> String {
+        let library = source?.jsLib ?? ""
+        return (source?.bookSourceUrl ?? "") + "\u{1F}" + String(library.utf8.count) + "\u{1F}" + String(library.hashValue)
+            + "\u{1F}" + String((source?.header ?? "").hashValue)
+    }
+
+    /// 顶层 let / const / class 第二次执行会报「重复声明」，这类脚本不复用。
+    static func canReuse(script: String, variables: [String: String]) -> Bool {
+        if variables["speakText"] != nil || variables["speakSpeed"] != nil { return false }
+        for token in ["let ", "let\n", "let\t", "const ", "const\n", "const\t", "class ", "class\n"] where script.contains(token) {
+            return false
+        }
+        return true
+    }
+}
+
 public struct JavaScriptRuleEvaluator: Sendable {
     static let browserURLKey = "__legadoBrowserURL"
     static let browserTitleKey = "__legadoBrowserTitle"
@@ -282,8 +338,10 @@ public struct JavaScriptRuleEvaluator: Sendable {
     private let urlBuilder: LegadoURLBuilder
 
     public func evaluateAsync(script: String, result: JSONValue, executionContext: RuleExecutionContext) async throws -> JavaScriptRuleResult {
-        try await RuleExecutionWorker.run {
-            try evaluate(script: script, result: result, executionContext: executionContext)
+        // 在页面解析的作用域里：同一书源的规则复用已经准备好的上下文（见 JavaScriptContextReuse）。
+        let reuse = HTMLDocumentScope.current?.javaScriptContexts
+        return try await RuleExecutionWorker.run {
+            try evaluate(script: script, result: result, executionContext: executionContext, reuse: reuse)
         }
     }
 
@@ -304,6 +362,32 @@ public struct JavaScriptRuleEvaluator: Sendable {
         result: JSONValue,
         executionContext: RuleExecutionContext
     ) throws -> JavaScriptRuleResult {
+        try evaluate(script: script, result: result, executionContext: executionContext, reuse: nil)
+    }
+
+    func evaluate(
+        script: String,
+        result: JSONValue,
+        executionContext: RuleExecutionContext,
+        reuse: JavaScriptContextReuse?
+    ) throws -> JavaScriptRuleResult {
+        if let reuse, JavaScriptContextReuse.canReuse(script: script, variables: executionContext.variables) {
+            let key = JavaScriptContextReuse.key(for: executionContext.source)
+            if let context = reuse.checkout(key) {
+                return try autoreleasepool {
+                    try evaluate(script: script, result: result, executionContext: executionContext,
+                                 prepared: context, reuseKey: key, reuse: reuse)
+                }
+            }
+            if reuse.reserve() {
+                // 准备一个新的可复用上下文：用自己的虚拟机（作用域结束时和上下文一起释放）。
+                let machine = JSVirtualMachine()
+                return try autoreleasepool {
+                    try evaluate(script: script, result: result, executionContext: executionContext,
+                                 virtualMachine: machine, stringifyResult: false, reuseKey: key, reuse: reuse)
+                }
+            }
+        }
         // 每次调用仍是全新的 JSContext（全局变量互不影响），只复用底层的 JSVirtualMachine（堆），
         // 省掉每段 JS 新建一整个虚拟机的开销。同一时刻一个虚拟机只借给一个调用。
         let virtualMachine = JavaScriptVirtualMachinePool.shared.checkout()
@@ -313,6 +397,66 @@ public struct JavaScriptRuleEvaluator: Sendable {
                          virtualMachine: virtualMachine, stringifyResult: false)
         }
     }
+
+    /// 在已经准备好的上下文里再执行一段规则：只重新绑定每次调用不同的对象。
+    private func evaluate(
+        script: String,
+        result: JSONValue,
+        executionContext: RuleExecutionContext,
+        prepared context: JSContext,
+        reuseKey: String,
+        reuse: JavaScriptContextReuse
+    ) throws -> JavaScriptRuleResult {
+        guard script.utf8.count <= maximumScriptLength else {
+            reuse.checkin(context, key: reuseKey)
+            throw RuleEngineError.resourceLimit(rule: script, detail: "JavaScript 规则超过长度上限")
+        }
+        do { try rejectUnboundedExecution(script) } catch {
+            reuse.checkin(context, key: reuseKey)
+            throw error
+        }
+        let box = JSVariableBox(executionContext.variables)
+        var exceptionMessage: String?
+        context.exceptionHandler = { _, exception in
+            exceptionMessage = exception?.toString() ?? "未知 JavaScript 异常"
+            DiagnosticLog.shared.record(.error, category: "JS", message: exceptionMessage ?? "未知 JavaScript 异常")
+        }
+        bindPerCallValues(in: context, box: box, result: result, executionContext: executionContext)
+        // 绑定过程本身出错（极少见）：这个上下文不再放回去。
+        if exceptionMessage != nil { exceptionMessage = nil }
+        let evaluated = context.evaluateScript(script)
+        defer { reuse.checkin(context, key: reuseKey) }
+        return try finish(evaluated, in: context, script: script, box: box, stringifyResult: false) { exceptionMessage }
+    }
+
+    /// 每次调用都不同的全局对象：result / src / $ / baseUrl / key / page、java（闭包里带着本次的变量表）、
+    /// book / chapter 和依赖它们的辅助方法。
+    private func bindPerCallValues(in context: JSContext, box: JSVariableBox, result: JSONValue, executionContext: RuleExecutionContext) {
+        context.setObject(result.foundationObject, forKeyedSubscript: "result" as NSString)
+        context.setObject((executionContext.content ?? result).foundationObject, forKeyedSubscript: "src" as NSString)
+        context.setObject(result.foundationObject, forKeyedSubscript: "$" as NSString)
+        context.setObject(executionContext.baseURL, forKeyedSubscript: "baseUrl" as NSString)
+        context.setObject(executionContext.key ?? "", forKeyedSubscript: "key" as NSString)
+        context.setObject(executionContext.page ?? 0, forKeyedSubscript: "page" as NSString)
+        installJava(in: context, variables: box, result: result, executionContext: executionContext)
+        context.evaluateScript(Self.javaInterfaceStubs)
+        installBook(in: context, book: executionContext.book)
+        installChapter(in: context, chapter: executionContext.chapter)
+        installRuntimeExtras(in: context, book: executionContext.book)
+    }
+
+    /// 安卓界面相关的 java 接口：iOS 上没有对应界面，给个安全的空实现，别让规则因此中断。
+    static let javaInterfaceStubs = """
+        (function () {
+          if (typeof java !== 'undefined' && java) {
+            if (!java.refreshExplore) java.refreshExplore = function () { return null; };
+            if (!java.reLoginView) java.reLoginView = function () { return null; };
+            if (!java.getThemeConfig) java.getThemeConfig = function () { return '{}'; };
+            if (!java.getActivityRef) java.getActivityRef = function () { return null; };
+            if (!java.searchBook) java.searchBook = function () { return null; };
+          }
+        })();
+        """
 
     /// A rule shares java.get/put storage, but each match gets fresh JS globals.
     /// Keep this closure on the synchronous replacement call's thread.
@@ -335,7 +479,9 @@ public struct JavaScriptRuleEvaluator: Sendable {
         result: JSONValue,
         executionContext: RuleExecutionContext,
         virtualMachine: JSVirtualMachine,
-        stringifyResult: Bool
+        stringifyResult: Bool,
+        reuseKey: String? = nil,
+        reuse: JavaScriptContextReuse? = nil
     ) throws -> JavaScriptRuleResult {
         guard script.utf8.count <= maximumScriptLength else {
             throw RuleEngineError.resourceLimit(rule: script, detail: "JavaScript 规则超过长度上限")
@@ -410,8 +556,24 @@ public struct JavaScriptRuleEvaluator: Sendable {
             }
         }
 
+        // jsLib 和兼容脚本都准备好了：这个上下文可以在本作用域里接着给同一书源的规则用。
         let evaluated = context.evaluateScript(script)
-        if let exceptionMessage {
+        let output = Result {
+            try finish(evaluated, in: context, script: script, box: box, stringifyResult: stringifyResult) { exceptionMessage }
+        }
+        if let reuseKey, let reuse { reuse.checkin(context, key: reuseKey) }
+        return try output.get()
+    }
+
+    private func finish(
+        _ evaluated: JSValue?,
+        in context: JSContext,
+        script: String,
+        box: JSVariableBox,
+        stringifyResult: Bool,
+        exceptionMessage: () -> String?
+    ) throws -> JavaScriptRuleResult {
+        if let exceptionMessage = exceptionMessage() {
             throw RuleEngineError.malformedRule(rule: script, detail: "JavaScript 执行失败：\(exceptionMessage)")
         }
         // JavaString supplies getBytes() on a boxed JS String. JSC otherwise
@@ -438,7 +600,7 @@ public struct JavaScriptRuleEvaluator: Sendable {
         } else {
             value = JSONValue.bridge(normalized?.toObject())
         }
-        if let exceptionMessage {
+        if let exceptionMessage = exceptionMessage() {
             throw RuleEngineError.malformedRule(rule: script, detail: "JavaScript 执行失败：\(exceptionMessage)")
         }
         guard value.stringValue.utf8.count <= maximumResultLength else {
@@ -1017,7 +1179,7 @@ public struct JavaScriptRuleEvaluator: Sendable {
         }
         let milliseconds = Self.number(timeoutValue)
         let timeout = milliseconds.map { min(max($0 / 1_000, 1), 180) }
-            ?? min(max(Double(source?.respondTime ?? 30_000) / 1_000, 15), 180)
+            ?? SourceRequestTimeout.seconds(for: source)
         var request = prepared.urlRequest(timeout: timeout, handleCookies: source?.enabledCookieJar == true)
         if source?.enabledCookieJar == true {
             let stored = LegadoCookieStore.shared.cookieHeader(for: prepared.url.absoluteString)

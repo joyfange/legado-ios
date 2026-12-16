@@ -205,7 +205,7 @@ struct BookDetailView: View {
             Button { readerActions.openChapter(index) } label: { label() }
         } else {
             NavigationLink {
-                ReaderView(book: model.book, chapters: model.chapters, initialIndex: index, source: model.source)
+                SourceBookReaderView(book: model.book, chapters: model.chapters, initialIndex: index, source: model.source)
             } label: { label() }
         }
     }
@@ -484,7 +484,7 @@ struct BookDetailView: View {
         if ProcessInfo.processInfo.arguments.contains("-uiDemo") {
             ReaderView(demoBook: model.book, chapters: model.chapters, initialIndex: index, content: DemoContent.readerText)
         } else {
-            ReaderView(book: model.book, chapters: model.chapters, initialIndex: index, source: model.source)
+            SourceBookReaderView(book: model.book, chapters: model.chapters, initialIndex: index, source: model.source)
         }
     }
 
@@ -803,7 +803,7 @@ private struct BookTableOfContentsView: View {
                             .foregroundStyle(.primary)
                     } else {
                         NavigationLink {
-                            ReaderView(book: book, chapters: chapters, initialIndex: chapter.index, source: source)
+                            SourceBookReaderView(book: book, chapters: chapters, initialIndex: chapter.index, source: source)
                         } label: { chapterRow(chapter) }
                     }
                 }

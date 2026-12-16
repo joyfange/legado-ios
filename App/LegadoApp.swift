@@ -202,10 +202,20 @@ extension LegadoApp {
             return
         }
         guard OpenedURLInbox.claim(url) else { importTrace("重复送达，已在处理"); return }
+        // 整个导入期间保持安全作用域访问（原地打开的文件、文件提供方里的文件都需要），导入完才释放。
+        // 以前在 if 块里 defer，书源 / 规则文件走到后面的导入时访问权已经释放，「文件」App 里原地打开的书源读不出来。
+        let scoped = url.isFileURL && url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         if url.isFileURL {
-            // 整个导入期间保持安全作用域访问（原地打开的文件、文件提供方里的文件都需要），导入完才释放。
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            // 书源、订阅源、净化规则（.json / .txt / 没有扩展名，内容是配置或导入链接）：先认出来，
+            // 不能当成 TXT 书或 JSON 电子书导入（以前从微信、Telegram 发来的「书源.txt」变成了一本书）。
+            if !ThemeFileCodec.recognizes(url),
+               let kind = await Task.detached(priority: .userInitiated, operation: { Self.configurationKind(of: url) }).value {
+                importTrace("配置文件 \(url.lastPathComponent)：\(kind)")
+                await importConfiguration(kind, fileURL: url)
+                Self.discardInboxCopy(url)
+                return
+            }
             if !ThemeFileCodec.recognizes(url) {
                 let staged = await Task.detached(priority: .userInitiated) { Self.stageIncomingBook(url) }.value
                 importTrace(staged == nil ? "复制失败 \(url.path)" : "已复制 \(staged!.lastPathComponent)")
@@ -230,6 +240,19 @@ extension LegadoApp {
             return
         }
         await sourceLibrary.load()
+        // 订阅源深链（legado://import/rssSource?src=…、yuedu://rsssource/importonline?src=…）。
+        if !url.isFileURL, let link = ImportDeepLink.parse(url.absoluteString), link.kind == "rsssource" {
+            await rssLibrary.load()
+            await rssLibrary.importText(link.source)
+            reportRSSImport()
+            return
+        }
+        if !url.isFileURL, let link = ImportDeepLink.parse(url.absoluteString), link.kind == "replacerule" {
+            await replaceRuleLibrary.load()
+            await replaceRuleLibrary.importText(link.source)
+            forwardReplaceRuleNotice()
+            return
+        }
         if url.scheme?.lowercased() == "legado", url.path.lowercased() == "/replacerule" {
             await replaceRuleLibrary.load()
             await replaceRuleLibrary.importText(url.absoluteString)
@@ -238,6 +261,65 @@ extension LegadoApp {
                 replaceRuleLibrary.notice = nil
             }
         } else { await sourceLibrary.handleDeepLink(url) }
+    }
+
+    /// 文件里装的是哪种配置（在后台线程读：文件可能还在下载，用 NSFileCoordinator 读完整的内容）。
+    /// 只看 .json / .txt / 没有扩展名 / 其他纯文本文件；书（EPUB 等）直接返回 nil。
+    nonisolated static func configurationKind(of url: URL) -> ImportedConfigurationKind? {
+        let ext = url.pathExtension.lowercased()
+        guard ["", "json", "txt", "text", "js", "conf", "yuedu", "legado"].contains(ext) else { return nil }
+        var result: ImportedConfigurationKind?
+        var coordinationError: NSError?
+        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: url, options: [], error: &coordinationError) { readable in
+            guard (try? readable.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true else { return }
+            result = ImportedConfigurationSniffer.kind(ofFile: readable)
+        }
+        return result
+    }
+
+    /// 把认出来的配置文件交给对应的导入：书源走确认导入页，订阅源 / 净化规则直接合并后提示。
+    @MainActor
+    func importConfiguration(_ kind: ImportedConfigurationKind, fileURL: URL) async {
+        switch kind {
+        case .bookSources:
+            await sourceLibrary.load()
+            // 读进来放到确认导入页（读完后 Inbox 里的副本就可以删了）。
+            await sourceLibrary.previewFiles([fileURL])
+        case .rssSources:
+            await rssLibrary.load()
+            await rssLibrary.importFiles([fileURL])
+            reportRSSImport()
+        case .replaceRules:
+            await replaceRuleLibrary.load()
+            await replaceRuleLibrary.importFiles([fileURL])
+            forwardReplaceRuleNotice()
+        case .link(let text):
+            if let link = URL(string: text) ?? URL(string: text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""),
+               ImportDeepLink.parse(text) != nil {
+                await handleOpened(link)
+            } else {
+                await sourceLibrary.load()
+                await sourceLibrary.previewInput(text)
+            }
+        }
+    }
+
+    @MainActor
+    private func reportRSSImport() {
+        if let message = rssLibrary.errorMessage {
+            rssLibrary.errorMessage = nil
+            sourceLibrary.notice = .init(kind: .error, title: "订阅源导入失败", detail: message)
+        } else {
+            sourceLibrary.notice = .init(kind: .success, title: "订阅源已导入", detail: "当前共 \(rssLibrary.sources.count) 个订阅源")
+        }
+    }
+
+    @MainActor
+    private func forwardReplaceRuleNotice() {
+        if let notice = replaceRuleLibrary.notice {
+            sourceLibrary.notice = .init(kind: notice.kind == .error ? .error : .success, title: notice.title, detail: notice.detail)
+            replaceRuleLibrary.notice = nil
+        }
     }
 
     @MainActor
@@ -389,6 +471,22 @@ extension LegadoApp {
         return candidates
     }
 
+    /// Inbox / 分享收件夹里的配置文件（「墨卷阅读」文件夹本身不扫：那里是用户自己放的文件）。
+    nonisolated static func droppedConfigurationFiles(in folders: [URL], documents: URL) -> [(URL, ImportedConfigurationKind)] {
+        let fm = FileManager.default
+        var result: [(URL, ImportedConfigurationKind)] = []
+        for folder in folders where folder.standardizedFileURL != documents.standardizedFileURL {
+            guard let items = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey],
+                                                          options: [.skipsHiddenFiles]) else { continue }
+            for item in items where (try? item.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                guard !item.lastPathComponent.contains("闪退日志"), !item.lastPathComponent.contains("运行轨迹"),
+                      let kind = configurationKind(of: item) else { continue }
+                result.append((item, kind))
+            }
+        }
+        return result
+    }
+
     @MainActor
     func importDroppedBooks() async {
         let fm = FileManager.default
@@ -409,9 +507,20 @@ extension LegadoApp {
         // 看 ZIP 里有没有音频 / 图片要读压缩包目录，认 JSON 电子书要把整个 JSON 解析一遍（最大 64 MB）：
         // 放到后台做。以前在主线程上做，每次回到前台扫「墨卷阅读」文件夹时，里面的大压缩包会让界面卡住。
         let scanFolders = folders
+        // 别的应用 / 分享扩展送来的书源、订阅源、净化规则（.json / .txt）：交给对应的导入，不当成书。
+        let configurations = await Task.detached(priority: .utility) {
+            Self.droppedConfigurationFiles(in: scanFolders, documents: documents)
+        }.value
+        for (url, kind) in configurations where FileManager.default.fileExists(atPath: url.path) {
+            guard OpenedURLInbox.claim(url) else { continue }
+            importTrace("Inbox 里的配置文件 \(url.lastPathComponent)：\(kind)")
+            await importConfiguration(kind, fileURL: url)
+            Self.discardInboxCopy(url)
+        }
+        let configurationPaths = Set(configurations.map { $0.0.standardizedFileURL.path })
         candidates += await Task.detached(priority: .utility) {
             Self.droppedBookCandidates(in: scanFolders, documents: documents, ownLogs: ownLogs)
-        }.value
+        }.value.filter { !configurationPaths.contains($0.standardizedFileURL.path) }
         importTrace("扫描 Inbox：\(folders.map { $0.lastPathComponent }.joined(separator: ",")) 找到 \(candidates.count) 个（App Group \(AppGroupLocator.container.map { "可用 " + $0.group } ?? "不可用，签名里有：" + AppGroupLocator.signedGroups().joined(separator: ","))）")
         let busy = candidates.filter { OpenedURLInbox.inFlight.contains($0.standardizedFileURL.path) }
         if !busy.isEmpty {

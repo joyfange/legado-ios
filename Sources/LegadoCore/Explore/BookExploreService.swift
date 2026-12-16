@@ -91,7 +91,7 @@ public struct BookExploreService: Sendable {
                     defaultHeaders: headers
                 )
             }
-            let timeout = min(max(Double(source.respondTime) / 1_000, 15), 180)
+            let timeout = SourceRequestTimeout.seconds(for: source)
             let response = try await networkPolicy.execute(
                 prepared,
                 source: source,

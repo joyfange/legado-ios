@@ -1861,7 +1861,7 @@ struct BookshelfReadView: View {
             if showsReader, !model.chapters.isEmpty, let resolvedBook = model.resolvedBook {
                 Group {
                     if let source = model.resolvedSource ?? source {
-                        ReaderView(
+                        SourceBookReaderView(
                             book: resolvedBook,
                             chapters: model.chapters,
                             initialIndex: resolvedBook.durChapterIndex,
@@ -3457,7 +3457,7 @@ private struct BookmarkReaderDestination: View {
                 } else if book.origin == "local" {
                     ReaderView(book: preparedBook, chapters: chapters, initialIndex: preparedBook.durChapterIndex)
                 } else if let source {
-                    ReaderView(book: preparedBook, chapters: chapters, initialIndex: preparedBook.durChapterIndex, source: source)
+                    SourceBookReaderView(book: preparedBook, chapters: chapters, initialIndex: preparedBook.durChapterIndex, source: source)
                 } else {
                     ReadingUnavailableView("书源不可用", systemImage: "network.slash", description: Text("请先恢复或启用这本书对应的书源。"))
                 }

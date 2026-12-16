@@ -74,9 +74,9 @@ public struct BookSourceImporter: Sendable {
         do { root = try JSONValue.decode(data: cleaned) }
         catch { throw BookSourceImportError.invalidDocument(error.localizedDescription) }
         let entries: [JSONValue]
-        switch root {
+        switch Self.unwrapSources(root) {
         case .array(let array): entries = array
-        case .object: entries = [root]
+        case .object(let object): entries = [.object(object)]
         default: throw BookSourceImportError.invalidDocument("需要书源对象或数组")
         }
         guard !entries.isEmpty else { throw BookSourceImportError.emptyDocument }
@@ -107,12 +107,72 @@ public struct BookSourceImporter: Sendable {
 
     public func normalizedData(_ data: Data) throws -> Data {
         guard data.count <= Self.maximumDocumentBytes else { throw BookSourceImportError.invalidDocument("书源文件超过 50 MB") }
-        let cleaned = decodeText(stripUTF8BOM(decompressIfGzip(data)))
+        var cleaned = decodeText(stripUTF8BOM(decompressIfGzip(data)))
         guard cleaned.count <= Self.maximumDocumentBytes else { throw BookSourceImportError.invalidDocument("解压后书源超过 50 MB") }
-        guard !String(decoding: cleaned, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let text = String(decoding: cleaned, as: UTF8.self)
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw BookSourceImportError.emptyDocument
         }
+        // 别的应用导出的书源：带注释、末尾多余逗号、包在代码块或说明文字里、整个 JSON 又被转义成一个字符串。
+        // 严格解析通过时原样返回；不通过才清理，清理后能解析才采用。
+        if (try? JSONSerialization.jsonObject(with: cleaned, options: [.fragmentsAllowed])) == nil {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let fixed = LenientJSONText.cleaned(trimmed) ?? LenientJSONText.extractJSON(trimmed) {
+                cleaned = Data(fixed.utf8)
+            }
+        }
+        if let object = try? JSONSerialization.jsonObject(with: cleaned, options: [.fragmentsAllowed]) as? String {
+            let inner = object.trimmingCharacters(in: .whitespacesAndNewlines)
+            if inner.hasPrefix("[") || inner.hasPrefix("{"),
+               (try? JSONSerialization.jsonObject(with: Data(inner.utf8), options: [])) != nil {
+                cleaned = Data(inner.utf8)
+            }
+        }
         return cleaned
+    }
+
+    /// 包了一层的导出格式：`{"bookSources": [...]}`、`{"data": [...]}`、`{"code":0,"data":{"list":[...]}}`、
+    /// 以书源地址为键的对象、被转义成字符串的 JSON。认不出时原样返回。
+    static func unwrapSources(_ root: JSONValue, depth: Int = 0) -> JSONValue {
+        guard depth < 4 else { return root }
+        switch root {
+        case .string(let text):
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("[") || trimmed.hasPrefix("{"),
+                  let inner = try? JSONValue.decode(data: Data(trimmed.utf8)) else { return root }
+            return unwrapSources(inner, depth: depth + 1)
+        case .array(let items):
+            // 数组里的书源被转义成字符串：逐个解开。
+            guard items.contains(where: { if case .string = $0 { return true } else { return false } }) else { return root }
+            return .array(items.map { item in
+                if case .string = item, case .object(let object) = unwrapSources(item, depth: depth + 1) { return .object(object) }
+                return item
+            })
+        case .object(let object):
+            if object["bookSourceUrl"] != nil || object["bookSourceName"] != nil || object["sourceUrls"] != nil { return root }
+            for key in ["bookSources", "bookSource", "booksource", "booksources", "sources", "source", "data", "list", "items", "result", "rows"] {
+                guard let value = object[key] else { continue }
+                let unwrapped = unwrapSources(value, depth: depth + 1)
+                switch unwrapped {
+                case .array(let items) where items.contains(where: { Self.looksLikeSource($0) }): return unwrapped
+                case .object where Self.looksLikeSource(unwrapped): return unwrapped
+                default: continue
+                }
+            }
+            // `{"https://a.com": {...书源}, "https://b.com": {...}}`
+            let values = Array(object.values)
+            if !values.isEmpty, values.allSatisfy({ Self.looksLikeSource($0) }) {
+                return .array(values.sorted { ($0["bookSourceName"]?.stringValue ?? "") < ($1["bookSourceName"]?.stringValue ?? "") })
+            }
+            return root
+        default:
+            return root
+        }
+    }
+
+    static func looksLikeSource(_ value: JSONValue) -> Bool {
+        guard case .object(let object) = value else { return false }
+        return object["bookSourceUrl"] != nil || (object["bookSourceName"] != nil && object["ruleSearch"] != nil)
     }
 
     public func prepare(
@@ -236,6 +296,75 @@ public struct BookSourceImporter: Sendable {
             guard produced == capacity, capacity <= Int.max / 2 else { return nil }
             capacity = min(capacity * 2, Self.maximumDocumentBytes + 1)
             if capacity == produced { return nil }
+        }
+        return nil
+    }
+}
+
+/// 别的应用送来的文件（.json / .txt / 没有扩展名）里装的是什么配置：书源、订阅源、净化规则，
+/// 或者一个导入链接。是书（TXT 正文、JSON 电子书）时为 nil，照旧按书导入。
+public enum ImportedConfigurationKind: Equatable, Sendable {
+    case bookSources
+    case rssSources
+    case replaceRules
+    /// 整个文件只有一个导入链接（legado:// / yuedu:// 深链，或指向书源 JSON 的网址）。
+    case link(String)
+}
+
+public enum ImportedConfigurationSniffer {
+    /// 读文件时最多读这么多（书源合集很少超过 20 MB）。
+    public static let maximumBytes = 32 * 1_024 * 1_024
+
+    public static func kind(ofFile url: URL) -> ImportedConfigurationKind? {
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0, size <= maximumBytes,
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+        return kind(of: data)
+    }
+
+    public static func kind(of data: Data) -> ImportedConfigurationKind? {
+        // 先看开头：TXT 小说等大文件开头不是 JSON / 注释 / 代码块 / 链接时直接返回，不把整本书解析一遍。
+        let isGzip = data.count > 2 && data[data.startIndex] == 0x1F && data[data.startIndex + 1] == 0x8B
+        if !isGzip, data.count > 8_192 {
+            let head = String(decoding: data.prefix(1_024), as: UTF8.self)
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}")))
+            guard let first = head.first, "[{\"/`".contains(first) else { return nil }
+        }
+        guard let normalized = try? BookSourceImporter().normalizedData(data) else { return nil }
+        let text = String(decoding: normalized, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let root = try? JSONValue.decode(data: normalized) {
+            return kind(ofJSON: BookSourceImporter.unwrapSources(root))
+        }
+        // 只有一行的导入链接。
+        guard !text.contains("\n"), text.count < 8_192 else { return nil }
+        if ImportDeepLink.parse(text) != nil { return .link(text) }
+        let lower = text.lowercased()
+        if (lower.hasPrefix("http://") || lower.hasPrefix("https://")), !text.contains(" "),
+           lower.contains(".json") || lower.contains("source") || lower.contains("yuedu") || lower.contains("legado") {
+            return .link(text)
+        }
+        return nil
+    }
+
+    static func kind(ofJSON root: JSONValue) -> ImportedConfigurationKind? {
+        let samples: [[String: JSONValue]]
+        switch root {
+        case .object(let object): samples = [object]
+        case .array(let items):
+            samples = items.prefix(8).compactMap { if case .object(let object) = $0 { return object } else { return nil } }
+            // 一串链接：订阅清单。
+            if samples.isEmpty, !items.isEmpty, items.allSatisfy({ ($0.stringValue.lowercased().hasPrefix("http")) }) {
+                return .bookSources
+            }
+        default: return nil
+        }
+        guard !samples.isEmpty else { return nil }
+        func has(_ keys: [String]) -> Bool { samples.contains { object in keys.contains { object[$0] != nil } } }
+        if has(["bookSourceUrl", "bookSourceName", "ruleSearch", "ruleBookInfo", "ruleToc", "ruleContent", "sourceUrls"]) {
+            return .bookSources
+        }
+        if has(["sourceUrl", "ruleArticles", "sourceName"]) { return .rssSources }
+        if samples.contains(where: { $0["pattern"] != nil && ($0["replacement"] != nil || $0["isRegex"] != nil) }) {
+            return .replaceRules
         }
         return nil
     }
