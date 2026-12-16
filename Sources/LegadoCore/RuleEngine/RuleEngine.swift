@@ -176,7 +176,9 @@ public struct RuleEngine: Sendable {
         listMode: Bool,
         context: RuleExecutionContext
     ) async -> RuleEvaluation {
-        if let root = try? JSONValue.decode(data: Data(input.utf8)),
+        // 整页 JSON 解码每条规则只做一次（以前两次）；以 `<` 开头的 HTML 不可能是 JSON，直接跳过。
+        let decodedRoot = Self.decodeJSONIfPossible(input)
+        if let root = decodedRoot,
            let plan = try? parser.parse(rule, inputLooksLikeJSON: true),
            plan.branches.allSatisfy({ $0.mode == .jsonPath }) {
             return await evaluatePrepared(rule, in: root, listMode: listMode, context: context)
@@ -204,7 +206,7 @@ public struct RuleEngine: Sendable {
             }
         }
         do {
-            let plan = try parser.parse(rule, inputLooksLikeJSON: (try? JSONValue.decode(data: Data(input.utf8))) != nil)
+            let plan = try parser.parse(rule, inputLooksLikeJSON: decodedRoot != nil)
             var results: [[JSONValue]] = []
             var diagnostics: [RuleDiagnostic] = []
             for branch in plan.branches {
@@ -294,10 +296,7 @@ public struct RuleEngine: Sendable {
                 ? html.selectXPathFragments(branch.expression, html: input, isFragment: context.isHTMLFragment)
                 : html.extractXPath(branch.expression, html: input, isFragment: context.isHTMLFragment)
         case .jsonPath:
-            let root: JSONValue
-            do {
-                root = try JSONValue.decode(data: Data(input.utf8))
-            } catch {
+            guard let root = Self.decodeJSONIfPossible(input) else {
                 throw RuleEngineError.invalidInput(rule: branch.expression, expected: "JSON")
             }
             raw = try jsonPath.evaluateRule(branch.expression, in: root).map(\.stringValue)
@@ -406,8 +405,15 @@ public struct RuleEngine: Sendable {
         return await evaluate(rule, in: input, listMode: listMode, context: context)
     }
 
+    static func decodeJSONIfPossible(_ input: String) -> JSONValue? {
+        if let first = input.unicodeScalars.first(where: { !CharacterSet.whitespacesAndNewlines.contains($0) }),
+           first == "<" { return nil }
+        if let scope = HTMLDocumentScope.current { return scope.decodeJSON(input) }
+        return try? JSONValue.decode(data: Data(input.utf8))
+    }
+
     private func splitJavaScriptPipeline(_ rule: String) -> JavaScriptPipeline? {
-        guard let pattern = try? NSRegularExpression(pattern: #"<js>([\s\S]*?)</js>|@js:([\s\S]*)"#, options: .caseInsensitive),
+        guard let pattern = RegexCache.shared.optionalExpression(#"<js>([\s\S]*?)</js>|@js:([\s\S]*)"#, options: .caseInsensitive),
               let match = pattern.firstMatch(in: rule, range: NSRange(rule.startIndex..., in: rule)),
               let full = Range(match.range, in: rule),
               let script = Range(match.range(at: match.range(at: 2).location == NSNotFound ? 1 : 2), in: rule) else { return nil }
@@ -419,7 +425,7 @@ public struct RuleEngine: Sendable {
     }
 
     private func extractPutRules(_ source: String) throws -> (rule: String, puts: [String: String]) {
-        let expression = try NSRegularExpression(pattern: #"@put:(\{[^}]+?\})"#, options: .caseInsensitive)
+        let expression = try RegexCache.shared.expression(#"@put:(\{[^}]+?\})"#, options: .caseInsensitive)
         let matches = expression.matches(in: source, range: NSRange(source.startIndex..., in: source))
         guard !matches.isEmpty else { return (source, [:]) }
         var puts: [String: String] = [:]
@@ -447,7 +453,7 @@ public struct RuleEngine: Sendable {
         var source = source
         var captureLiteral = false
         if case .array(let captures) = result {
-            let captureExpression = try NSRegularExpression(pattern: #"\$(\d{1,2})"#)
+            let captureExpression = try RegexCache.shared.expression(#"\$(\d{1,2})"#)
             let captureEnd = source.range(of: "##")?.lowerBound ?? source.endIndex
             let matches = captureExpression.matches(in: source, range: NSRange(source.startIndex..<captureEnd, in: source))
             if !matches.isEmpty {
@@ -460,8 +466,8 @@ public struct RuleEngine: Sendable {
                 }
             }
         }
-        let expression = try NSRegularExpression(
-            pattern: #"@get:\{([^}]+?)\}|\{\{([\s\S]*?)\}\}"#,
+        let expression = try RegexCache.shared.expression(
+            #"@get:\{([^}]+?)\}|\{\{([\s\S]*?)\}\}"#,
             options: .caseInsensitive
         )
         let matches = expression.matches(in: source, range: NSRange(source.startIndex..., in: source))

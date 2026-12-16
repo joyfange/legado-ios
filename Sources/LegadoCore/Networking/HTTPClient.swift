@@ -40,9 +40,11 @@ public struct HTTPResponse: Sendable {
         try? JSONValue.decode(data: Data(decodedText.utf8))
     }
 
+    nonisolated(unsafe) private static let charsetExpression = RegexCache.shared.optionalExpression(#"charset\s*=\s*[\"']?([^;\"'\s]+)"#, options: .caseInsensitive)
+
     private var contentTypeCharset: String? {
         guard let value = headers.first(where: { $0.key.caseInsensitiveCompare("Content-Type") == .orderedSame })?.value,
-              let expression = try? NSRegularExpression(pattern: #"charset\s*=\s*[\"']?([^;\"'\s]+)"#, options: .caseInsensitive),
+              let expression = HTTPResponse.charsetExpression,
               let match = expression.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)),
               let range = Range(match.range(at: 1), in: value) else { return nil }
         return String(value[range])
@@ -85,8 +87,8 @@ public enum HTTPTextDecoder {
 
     public static func htmlEncoding(_ data: Data) -> String.Encoding? {
         let head = String(decoding: data.prefix(16_384), as: UTF8.self)
-        guard let meta = try? NSRegularExpression(pattern: #"<meta\b[^>]*>"#, options: .caseInsensitive),
-              let charset = try? NSRegularExpression(pattern: #"charset\s*=\s*["']?\s*([a-zA-Z0-9_-]+)"#, options: .caseInsensitive) else { return nil }
+        guard let meta = RegexCache.shared.optionalExpression(#"<meta\b[^>]*>"#, options: .caseInsensitive),
+              let charset = RegexCache.shared.optionalExpression(#"charset\s*=\s*["']?\s*([a-zA-Z0-9_-]+)"#, options: .caseInsensitive) else { return nil }
         for tag in meta.matches(in: head, range: NSRange(head.startIndex..., in: head)) {
             guard let match = charset.firstMatch(in: head, range: tag.range),
                   let range = Range(match.range(at: 1), in: head),
@@ -276,6 +278,23 @@ public final class URLSessionHTTPTransport: ProxyHTTPTransport, StreamingHTTPTra
         return session
     }
 
+    private var cachedHostsText: String?
+    private var cachedHosts: [String: String] = [:]
+
+    /// Hosts 文本没变时复用上次解析结果（每个请求都要查）。
+    private func parsedHosts(_ text: String) throws -> [String: String] {
+        if text.isEmpty { return [:] }
+        lock.lock()
+        if cachedHostsText == text { let value = cachedHosts; lock.unlock(); return value }
+        lock.unlock()
+        let value = try ApplicationSettings.parseHosts(text)
+        lock.lock()
+        cachedHostsText = text
+        cachedHosts = value
+        lock.unlock()
+        return value
+    }
+
     public func data(for request: URLRequest) async throws -> HTTPResponse {
         try await load(request, redirectsRemaining: 10)
     }
@@ -288,7 +307,7 @@ public final class URLSessionHTTPTransport: ProxyHTTPTransport, StreamingHTTPTra
         do {
             let response: HTTPResponse
             if settings.proxy.isEmpty,
-               let address = try ApplicationSettings.parseHosts(settings.hosts)[request.url?.host?.lowercased() ?? ""] {
+               let address = try parsedHosts(settings.hosts)[request.url?.host?.lowercased() ?? ""] {
                 response = try await HostsHTTPTransport.data(for: request, address: address, ignoreCertificateErrors: settings.ignoreCertificateErrors)
             } else {
                 let session = try configuredSession(settings: settings)

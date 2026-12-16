@@ -672,6 +672,23 @@ final class CoverImageCache {
         return image
     }
 
+    /// 只查内存缓存（视图 init 里用：SwiftUI 每次重建父视图都会求值 init，不能在这里读盘解码）。
+    func memoryImage(for url: URL) -> UIImage? {
+        memory.object(forKey: url.absoluteString as NSString)
+    }
+
+    /// 内存没有时在后台线程读盘 + 缩放解码，结果放进内存缓存。不发网络请求。
+    func diskImage(for url: URL) async -> UIImage? {
+        if let image = memoryImage(for: url) { return image }
+        let file = fileURL(for: url)
+        let image = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+            guard let data = try? Data(contentsOf: file) else { return nil }
+            return CoverImageCache.displayImage(from: data) ?? UIImage(data: data)
+        }.value
+        if let image { memory.setObject(image, forKey: url.absoluteString as NSString) }
+        return image
+    }
+
     /// `data:image/…;base64,` 内嵌封面：解码结果按地址缓存。
     func inlineImage(for address: String) -> UIImage? {
         let key = address as NSString
@@ -836,7 +853,7 @@ struct CachedCoverImage<Placeholder: View>: View {
         self.url = url
         cover = url.flatMap { CoverRequest(address: $0.absoluteString) }
         self.placeholder = placeholder
-        _image = State(initialValue: url.flatMap { CoverImageCache.shared.cachedImage(for: $0) })
+        _image = State(initialValue: url.flatMap { CoverImageCache.shared.memoryImage(for: $0) })
     }
 
     /// 直接用书源给的封面字符串（可能带请求头参数、未编码的中文）。
@@ -845,7 +862,7 @@ struct CachedCoverImage<Placeholder: View>: View {
         self.cover = cover
         url = cover?.url
         self.placeholder = placeholder
-        _image = State(initialValue: cover.flatMap { CoverImageCache.shared.cachedImage(for: $0.url) })
+        _image = State(initialValue: cover.flatMap { CoverImageCache.shared.memoryImage(for: $0.url) })
     }
 
     var body: some View {
@@ -858,8 +875,9 @@ struct CachedCoverImage<Placeholder: View>: View {
         }
         .task(id: url) {
             guard let url else { image = nil; return }
-            if let cached = CoverImageCache.shared.cachedImage(for: url) {
-                if image !== cached { image = cached }
+            // 内存 → 磁盘（后台线程解码）→ 网络。
+            if let cached = await CoverImageCache.shared.diskImage(for: url) {
+                if !Task.isCancelled, image !== cached { image = cached }
                 return
             }
             var loaded: UIImage?

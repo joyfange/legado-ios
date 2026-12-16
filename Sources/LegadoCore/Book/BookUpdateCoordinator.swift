@@ -2,6 +2,14 @@ import Foundation
 
 public protocol ChapterListLoading: Sendable {
     func loadChapters(book: Book, source: BookSource, maxPages: Int) async -> ChapterListReport
+    /// 带可选项的目录加载（复用已取回的页面、第一页回调、分页并发）。默认实现忽略可选项。
+    func loadChapters(book: Book, source: BookSource, maxPages: Int, options: ChapterListLoadOptions) async -> ChapterListReport
+}
+
+extension ChapterListLoading {
+    public func loadChapters(book: Book, source: BookSource, maxPages: Int, options: ChapterListLoadOptions) async -> ChapterListReport {
+        await loadChapters(book: book, source: source, maxPages: maxPages)
+    }
 }
 
 extension NetworkBookService: ChapterListLoading {}
@@ -117,9 +125,15 @@ public actor BookUpdateCoordinator {
         (try? await repository.load(bookURL: bookURL)) ?? []
     }
 
-    public func refresh(book: Book, source: BookSource, now: Int64? = nil, maxPages: Int = 300) async -> BookUpdateReport {
+    public func refresh(
+        book: Book,
+        source: BookSource,
+        now: Int64? = nil,
+        maxPages: Int = 300,
+        options: ChapterListLoadOptions = .init()
+    ) async -> BookUpdateReport {
         let old = (try? await repository.load(bookURL: book.bookUrl)) ?? []
-        let loaded = await loader.loadChapters(book: book, source: source, maxPages: maxPages)
+        let loaded = await loader.loadChapters(book: book, source: source, maxPages: maxPages, options: options)
         // 有报错（如翻页上限、某一页失败）时：已有更完整的旧目录就保留旧的；
         // 新书没有旧目录，则采用已解析到的章节，不能整份丢掉（否则详情页会先
         // 显示“当前源不可用”再换回同一源）。

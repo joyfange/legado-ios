@@ -131,7 +131,27 @@ final class BookDetailViewModel: ObservableObject {
                 chapters = stored
                 state = .ready
             }
+            // 搜索结果已带目录地址（且不是详情页）时，与详情并行先把目录第一页取回来；
+            // 解析仍在详情完成后进行（要用详情给出的变量与书籍信息），结果与串行完全一致。
+            let speculativeTOC = searchBook.tocURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            var prefetchTask: Task<PrefetchedPage?, Never>?
+            if !speculativeTOC.isEmpty, speculativeTOC != searchBook.bookURL {
+                let service = self.service
+                let currentBook = self.book
+                let currentSource = self.source
+                prefetchTask = Task {
+                    await service.prefetchPage(speculativeTOC, book: currentBook, source: currentSource)
+                }
+            }
             let detail = await service.loadDetail(searchBook: searchBook, source: source)
+            if let page = detail.detailPage { reusablePages.append(page) }
+            if let prefetchTask {
+                if detail.book.tocUrl == speculativeTOC || detail.book.tocUrl.isEmpty {
+                    if let page = await prefetchTask.value { reusablePages.append(page) }
+                } else {
+                    prefetchTask.cancel()
+                }
+            }
             let details = detail.book
             book.name = details.name
             book.author = details.author
@@ -151,10 +171,19 @@ final class BookDetailViewModel: ObservableObject {
                 BookDetailDiskCache.write(book)
             }
         }
-        var toc = await updateCoordinator.refresh(book: book, source: source)
-        if toc.chapters.isEmpty && chapters.isEmpty {
+        // 多页目录：第一页解析完先显示出来（最终目录到了再整体替换）。
+        let options = ChapterListLoadOptions(
+            firstPages: reusablePages,
+            onFirstPage: { [weak self] provisional in
+                await self?.showProvisionalChapters(provisional)
+            }
+        )
+        reusablePages = []
+        var toc = await updateCoordinator.refresh(book: book, source: source, options: options)
+        if toc.chapters.isEmpty && chapters.isEmpty && Self.shouldRetryEmptyTOC(toc.diagnostics, source: source, tocURL: book.tocUrl) {
             // 首次请求常因游客令牌刚下发、接口偶发超时而为空；先在原书源重试一次，
             // 仍为空再自动换源，避免一闪“当前源不可用”。
+            // 纯静态规则（无 JS）且页面已取回、只是没解析到章节时结果是确定的，不再等待重试。
             try? await Task.sleep(nanoseconds: 800_000_000)
             diagnostics += toc.diagnostics
             toc = await updateCoordinator.refresh(book: toc.book, source: source)
@@ -177,6 +206,33 @@ final class BookDetailViewModel: ObservableObject {
         } else {
             state = .failed
         }
+    }
+
+    /// 本次加载里已经取回、可以给目录复用的页面（详情页 / 并行预取的目录第一页）。
+    private var reusablePages: [PrefetchedPage] = []
+
+    private func showProvisionalChapters(_ provisional: [BookChapter]) {
+        guard chapters.isEmpty, !provisional.isEmpty else { return }
+        chapters = provisional
+        state = .ready
+    }
+
+    /// 目录为空时是否值得原地重试一次：有请求失败（超时、网络错误）或书源用到脚本 / 登录（游客令牌）时重试；
+    /// 缺少目录规则，或纯静态规则下页面都取回了只是没解析到章节，重试结果不会变，直接进入换源。
+    nonisolated static func shouldRetryEmptyTOC(_ diagnostics: [RuleDiagnostic], source: BookSource, tocURL: String) -> Bool {
+        if diagnostics.contains(where: { $0.code == "toc.configuration" }) { return false }
+        let requestFailed = diagnostics.contains { $0.code != "toc.empty" && $0.severity == .error }
+        if requestFailed { return true }
+        let toc = source.ruleToc
+        let texts: [String?] = [tocURL, toc?.chapterList, toc?.chapterName, toc?.chapterUrl, toc?.nextTocUrl, toc?.isVolume,
+                     toc?.isVip, toc?.isPay, toc?.updateTime, toc?.preUpdateJs, toc?.formatJs,
+                     source.ruleBookInfo?.tocUrl, source.ruleBookInfo?.`init`, source.header, source.loginUrl,
+                     source.loginCheckJs, source.jsLib]
+        let usesScript = texts.contains { text in
+            guard let text = text?.lowercased(), !text.isEmpty else { return false }
+            return text.contains("js") || text.contains("{{") || text.contains("java") || text.contains("@put") || text.contains("@get")
+        }
+        return usesScript
     }
 
     private func apply(_ cached: Book) {

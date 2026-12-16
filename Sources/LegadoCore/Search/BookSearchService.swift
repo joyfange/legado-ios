@@ -132,7 +132,7 @@ public struct BookSearchService: Sendable {
     private let history: BookSearchHistory
 
     public init(
-        transport: any HTTPTransport = URLSessionHTTPTransport(),
+        transport: any HTTPTransport = URLSessionHTTPTransport.shared,
         urlBuilder: LegadoURLBuilder = .init(),
         engine: RuleEngine = .init(),
         networkPolicy: SourceNetworkPolicy = .shared,
@@ -245,6 +245,16 @@ public struct BookSearchService: Sendable {
     }
 
     private func search(keyword: String, page: Int, source: BookSource, timeoutLimit: TimeInterval) async -> SourceSearchOutcome {
+        // 每个书源的搜索各自一个解析作用域（多个书源并发搜索，作用域不能共享）。
+        let started = LoadTiming.now()
+        let outcome = await HTMLDocumentScope.run {
+            await searchInScope(keyword: keyword, page: page, source: source, timeoutLimit: timeoutLimit)
+        }
+        LoadTiming.log("搜索", source: source.bookSourceName, since: started, detail: "\(outcome.books.count) 本")
+        return outcome
+    }
+
+    private func searchInScope(keyword: String, page: Int, source: BookSource, timeoutLimit: TimeInterval) async -> SourceSearchOutcome {
         guard let template = source.searchUrl, let rules = source.ruleSearch else {
             return failure(source, code: "search.configuration", message: "书源缺少搜索地址或规则")
         }

@@ -1,6 +1,9 @@
 import SwiftUI
 import CryptoKit
 
+/// 所有发现请求共用一个服务实例（底层共用一个 URLSession，连接可复用）。
+private let sharedExploreService = BookExploreService()
+
 /// 发现页内存缓存：分区列表和每个分区第一页的书。返回发现页、切换布局、书籍详情的同题材作品
 /// 都直接复用，不再重复请求书源；下拉刷新时跳过缓存。
 @MainActor
@@ -40,7 +43,7 @@ final class ExploreCache {
     /// 后台刷新一个分区的第一页（不打断界面，回来后更新内存与磁盘缓存）。
     private func revalidatePage(source: BookSource, kind: ExploreKind, key: String) {
         guard pageTasks[key] == nil else { return }
-        let task = Task { await BookExploreService().explore(source: source, kind: kind, page: 1) }
+        let task = Task { await sharedExploreService.explore(source: source, kind: kind, page: 1) }
         pageTasks[key] = task
         Task {
             let outcome = await task.value
@@ -61,7 +64,7 @@ final class ExploreCache {
         if !force, let stored: [ExploreKind] = ExploreDiskCache.read("kinds" + key, maxAge: 3 * 86400), !stored.isEmpty {
             let report = ExploreKindsReport(kinds: stored)
             kinds[key] = Entry(value: report, time: Date().addingTimeInterval(-lifetime + 60))
-            let task = Task { await BookExploreService().kinds(for: source) }
+            let task = Task { await sharedExploreService.kinds(for: source) }
             kindTasks[key] = task
             Task {
                 let fresh = await task.value
@@ -73,7 +76,7 @@ final class ExploreCache {
             }
             return report
         }
-        let task = Task { await BookExploreService().kinds(for: source) }
+        let task = Task { await sharedExploreService.kinds(for: source) }
         kindTasks[key] = task
         let report = await task.value
         kindTasks[key] = nil
@@ -90,7 +93,7 @@ final class ExploreCache {
         let key = pageKey(source, kind)
         if !force, let cached = cachedFirstPage(source: source, kind: kind) { return cached }
         if !force, let running = pageTasks[key] { return await running.value }
-        let task = Task { await BookExploreService().explore(source: source, kind: kind, page: 1) }
+        let task = Task { await sharedExploreService.explore(source: source, kind: kind, page: 1) }
         pageTasks[key] = task
         let outcome = await task.value
         pageTasks[key] = nil
@@ -104,22 +107,48 @@ final class ExploreCache {
 
     private var prewarmedSources: Set<String> = []
     private var prewarmTask: Task<Void, Never>?
+    /// 还没预热的书源（按顺序）。
+    private var prewarmQueue: [BookSource] = []
 
     /// 打开 App 后在后台预先算好各书源的分区列表和前两个分区的第一页（存进内存与磁盘缓存），
     /// 之后切到这些书源时直接显示，不用再等书源脚本和服务器（番茄等书源首次要十几秒）。
+    /// 用户点开某个书源时会暂停预热（见 `pausePrewarm`），不与用户的第一次点击抢 CPU 和网络。
     func prewarm(_ sources: [BookSource]) {
         let pending = sources.filter { !prewarmedSources.contains(sourceKey($0)) }
         guard !pending.isEmpty, prewarmTask == nil else { return }
+        prewarmQueue = Array(pending.prefix(16))
+        startPrewarm(afterNanoseconds: 1_200_000_000)
+    }
+
+    private func startPrewarm(afterNanoseconds delay: UInt64) {
+        prewarmTask?.cancel()
         prewarmTask = Task(priority: .utility) { [weak self] in
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-            for source in pending.prefix(16) {
-                guard let self, !Task.isCancelled else { break }
-                self.prewarmedSources.insert(self.sourceKey(source))
-                let report = await self.kinds(for: source)
+            try? await Task.sleep(nanoseconds: delay)
+            while !Task.isCancelled, let cache = self, let source = cache.prewarmQueue.first {
+                cache.prewarmQueue.removeFirst()
+                cache.prewarmedSources.insert(cache.sourceKey(source))
+                let report = await cache.kinds(for: source)
                 let first = report.kinds.filter { $0.navigableURL != nil }.prefix(2)
-                for kind in first { _ = await self.firstPage(source: source, kind: kind) }
+                for kind in first {
+                    guard !Task.isCancelled else { break }
+                    _ = await cache.firstPage(source: source, kind: kind)
+                }
             }
-            self?.prewarmTask = nil
+            if !Task.isCancelled { self?.prewarmTask = nil }
+        }
+    }
+
+    /// 用户打开了一个书源：停下后台预热，让用户点的书源独占资源；这个书源不再预热，
+    /// 其余的 20 秒后再继续（期间再打开别的书源会重新计时）。
+    func pausePrewarm(for source: BookSource) {
+        let key = sourceKey(source)
+        prewarmQueue.removeAll { sourceKey($0) == key }
+        guard prewarmTask != nil else { return }
+        if prewarmQueue.isEmpty {
+            prewarmTask?.cancel()
+            prewarmTask = nil
+        } else {
+            startPrewarm(afterNanoseconds: 20_000_000_000)
         }
     }
 
@@ -209,6 +238,7 @@ final class ExploreSourceViewModel: ObservableObject {
     }
 
     func reload(force: Bool = false) async {
+        ExploreCache.shared.pausePrewarm(for: source)
         if force { ExploreCache.shared.clear(source: source) }
         paginationTask?.cancel()
         selectedKind = nil

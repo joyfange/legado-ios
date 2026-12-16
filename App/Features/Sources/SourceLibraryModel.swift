@@ -39,7 +39,13 @@ final class SourceImportFile: @unchecked Sendable {
 
 @MainActor
 final class SourceLibraryModel: ObservableObject {
-    @Published private(set) var sources: [BookSource] = []
+    @Published private(set) var sources: [BookSource] = [] {
+        didSet { sourcesRevision &+= 1 }
+    }
+    /// 书源列表每变一次加一：书源页按它判断过滤 / 排序 / 分组统计结果能否复用。
+    private(set) var sourcesRevision = 0
+    private var groupsCache: (revision: Int, custom: [String], value: [String])?
+    private var groupCountCache: (revision: Int, counts: [String: Int])?
     @Published private(set) var isWorking = false
     /// 书源库已经读过一次（成功或失败）：自动换源据此区分「书源已删除」和「书源还没读出来」。
     @Published private(set) var hasLoaded = false
@@ -95,16 +101,24 @@ final class SourceLibraryModel: ObservableObject {
 
     /// 全部分组：书源里出现过的分组 + 手动建立的空分组。
     var groups: [String] {
+        if let cache = groupsCache, cache.revision == sourcesRevision, cache.custom == customGroups { return cache.value }
         var seen = Set<String>()
         let all = (sources.flatMap(\.groups) + customGroups).filter { !$0.isEmpty && seen.insert($0).inserted }
-        return all.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        let value = all.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        groupsCache = (sourcesRevision, customGroups, value)
+        return value
     }
 
     /// 未隐藏的分组，用于书源页分组栏和搜索范围。
     var visibleGroups: [String] { groups.filter { !hiddenGroups.contains($0) } }
 
     func sourceCount(inGroup group: String) -> Int {
-        sources.filter { $0.hasGroup(group) }.count
+        if let cache = groupCountCache, cache.revision == sourcesRevision, let count = cache.counts[group] { return count }
+        let count = sources.filter { $0.hasGroup(group) }.count
+        var counts = groupCountCache?.revision == sourcesRevision ? groupCountCache?.counts ?? [:] : [:]
+        counts[group] = count
+        groupCountCache = (sourcesRevision, counts)
+        return count
     }
 
     /// 新建一个空分组；之后可以手动把书源移进来。

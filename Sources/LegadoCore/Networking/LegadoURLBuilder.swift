@@ -132,7 +132,7 @@ public struct LegadoURLBuilder: Sendable {
     public static func resolve(_ value: String, against baseURL: URL) -> String {
         let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if value.lowercased().hasPrefix("javascript:") { return "" }
-        guard let pattern = try? NSRegularExpression(pattern: #",\s*(?=\{)"#),
+        guard let pattern = RegexCache.shared.optionalExpression(#",\s*(?=\{)"#),
               let match = pattern.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)),
               let range = Range(match.range, in: value) else {
             return URL(string: value, relativeTo: baseURL)?.absoluteURL.absoluteString ?? value
@@ -299,7 +299,7 @@ public struct LegadoURLBuilder: Sendable {
         )
         var result = segments.text
         variables = segments.variables
-        let inline = try NSRegularExpression(pattern: #"\{\{([\s\S]*?)\}\}"#)
+        let inline = try RegexCache.shared.expression(#"\{\{([\s\S]*?)\}\}"#)
         let matches = inline.matches(in: result, range: NSRange(result.startIndex..., in: result)).reversed()
         for match in matches {
             guard let fullRange = Range(match.range(at: 0), in: result),
@@ -328,7 +328,7 @@ public struct LegadoURLBuilder: Sendable {
             result = result.replacingOccurrences(of: "searchPage", with: String(page))
         }
         if let page = context.page {
-            let pageExpression = try NSRegularExpression(pattern: #"<([^<>]*?)>"#)
+            let pageExpression = try RegexCache.shared.expression(#"<([^<>]*?)>"#)
             let pageMatches = pageExpression.matches(
                 in: result,
                 range: NSRange(result.startIndex..., in: result)
@@ -406,7 +406,7 @@ public struct LegadoURLBuilder: Sendable {
     }
 
     private func splitOptions(_ value: String) -> [(url: String, options: String)] {
-        guard let expression = try? NSRegularExpression(pattern: #"\s*,\s*(?=\{)"#) else {
+        guard let expression = RegexCache.shared.optionalExpression(#"\s*,\s*(?=\{)"#) else {
             return [(value.trimmingCharacters(in: .whitespacesAndNewlines), "")]
         }
         let matches = expression.matches(in: value, range: NSRange(value.startIndex..., in: value))

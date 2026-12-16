@@ -2,6 +2,109 @@ import Foundation
 import Kanna
 import SwiftSoup
 
+/// 一次“页面处理”（详情页、某一页目录、某一页正文、一次发现/搜索结果页）内的解析缓存。
+///
+/// 同一页面的多条规则以前各自把整页（或同一行片段）重新解析一遍；在作用域内同一段 HTML
+/// 只解析一次，后续规则复用同一棵 DOM。只缓存“解析”这一步：规则仍按原样在解析结果上执行，
+/// 输出与不缓存时逐字相同；会修改 DOM 的取值（`@html` 删除 script/style）不走缓存。
+///
+/// 线程安全说明：SwiftSoup/Kanna 的文档对象不是线程安全的（读取也会改内部缓存）。作用域通过
+/// `@TaskLocal` 绑定，只在顺序执行的入口处建立；并发的子任务必须各自 `withValue` 新建作用域
+/// （TaskLocal 会被子任务继承）。内部字典另外加锁，防止误用时字典本身损坏。
+public final class HTMLDocumentScope: @unchecked Sendable {
+    @TaskLocal public static var current: HTMLDocumentScope?
+
+    private struct Key: Hashable {
+        let html: String
+        let baseURL: String
+        let isFragment: Bool
+    }
+
+    private let lock = NSLock()
+    private var pages: [Key: Element] = [:]
+    private var pageOrder: [Key] = []
+    private var fragments: [Key: Element] = [:]
+    private var fragmentOrder: [Key] = []
+    private var kanna: [String: any HTMLDocument] = [:]
+    private var kannaOrder: [String] = []
+    private var json: [String: JSONValue?] = [:]
+    private var jsonOrder: [String] = []
+    /// 解析次数 / 命中次数（调试与测试用）。
+    public private(set) var parseCount = 0
+    public private(set) var hitCount = 0
+
+    private let maximumPages = 4
+    private let maximumFragments = 64
+
+    public init() {}
+
+    /// 在一个全新的作用域里执行一段顺序的异步工作（不复用外层作用域：调用方可能在并发的子任务里）。
+    public static func run<T>(_ operation: () async throws -> T) async rethrows -> T {
+        try await $current.withValue(HTMLDocumentScope()) { try await operation() }
+    }
+
+    func root(_ html: String, baseURL: String, isFragment: Bool, parse: () throws -> Element) rethrows -> Element {
+        let key = Key(html: html, baseURL: baseURL, isFragment: isFragment)
+        let small = isFragment && html.utf16.count < 64 * 1_024
+        lock.lock()
+        if let element = small ? fragments[key] : pages[key] {
+            hitCount += 1
+            lock.unlock()
+            return element
+        }
+        lock.unlock()
+        let element = try parse()
+        lock.lock()
+        parseCount += 1
+        if small {
+            if fragments[key] == nil { fragmentOrder.append(key) }
+            fragments[key] = element
+            if fragmentOrder.count > maximumFragments { fragments[fragmentOrder.removeFirst()] = nil }
+        } else {
+            if pages[key] == nil { pageOrder.append(key) }
+            pages[key] = element
+            if pageOrder.count > maximumPages { pages[pageOrder.removeFirst()] = nil }
+        }
+        lock.unlock()
+        return element
+    }
+
+    func kannaDocument(_ html: String, parse: () throws -> any HTMLDocument) rethrows -> any HTMLDocument {
+        lock.lock()
+        if let document = kanna[html] {
+            hitCount += 1
+            lock.unlock()
+            return document
+        }
+        lock.unlock()
+        let document = try parse()
+        lock.lock()
+        parseCount += 1
+        if kanna[html] == nil { kannaOrder.append(html) }
+        kanna[html] = document
+        if kannaOrder.count > maximumFragments { kanna[kannaOrder.removeFirst()] = nil }
+        lock.unlock()
+        return document
+    }
+
+    /// 整页 JSON 解码结果（包括“不是 JSON”）在作用域内复用。JSONValue 是值类型，可安全共享。
+    func decodeJSON(_ input: String) -> JSONValue? {
+        lock.lock()
+        if let cached = json[input] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+        let value = try? JSONValue.decode(data: Data(input.utf8))
+        lock.lock()
+        if json[input] == nil { jsonOrder.append(input) }
+        json[input] = .some(value)
+        if jsonOrder.count > maximumPages { json[jsonOrder.removeFirst()] = nil }
+        lock.unlock()
+        return value
+    }
+}
+
 public struct HTMLRuleEvaluator: Sendable {
     private enum IndexItem {
         case index(Int)
@@ -29,7 +132,10 @@ public struct HTMLRuleEvaluator: Sendable {
     public func extractCSS(_ rule: String, html: String, baseURL: String = "", isFragment: Bool = false) throws -> [String] {
         do {
             let parsed = try parseCSSExtraction(rule)
-            let root = try parseRoot(html, baseURL: baseURL, isFragment: isFragment)
+            // `@html` 会删除 script/style（修改 DOM），必须用一份新解析的文档，不能动缓存里的那份。
+            let root = parsed.output == "html"
+                ? try parseRootUncached(html, baseURL: baseURL, isFragment: isFragment)
+                : try parseRoot(html, baseURL: baseURL, isFragment: isFragment)
             let elements = try selectElements(stages: parsed.selectors, from: root)
             if parsed.output == "html" {
                 for element in elements {
@@ -100,6 +206,9 @@ public struct HTMLRuleEvaluator: Sendable {
 
     private func parseKanna(_ html: String, rule: String) throws -> any HTMLDocument {
         do {
+            if let scope = HTMLDocumentScope.current {
+                return try scope.kannaDocument(html) { try Kanna.HTML(html: html, encoding: .utf8) }
+            }
             return try Kanna.HTML(html: html, encoding: .utf8)
         } catch {
             throw RuleEngineError.malformedRule(rule: rule, detail: "HTML 解析失败：\(error.localizedDescription)")
@@ -164,6 +273,15 @@ public struct HTMLRuleEvaluator: Sendable {
     }
 
     private func parseRoot(_ html: String, baseURL: String, isFragment: Bool) throws -> Element {
+        if let scope = HTMLDocumentScope.current {
+            return try scope.root(html, baseURL: baseURL, isFragment: isFragment) {
+                try parseRootUncached(html, baseURL: baseURL, isFragment: isFragment)
+            }
+        }
+        return try parseRootUncached(html, baseURL: baseURL, isFragment: isFragment)
+    }
+
+    private func parseRootUncached(_ html: String, baseURL: String, isFragment: Bool) throws -> Element {
         guard isFragment else { return try SwiftSoup.parse(html, baseURL) }
         if html.range(of: #"^\s*(?:<!doctype\b|<html\b)"#, options: [.regularExpression, .caseInsensitive]) != nil {
             return try SwiftSoup.parse(html, baseURL)

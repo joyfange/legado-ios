@@ -8,7 +8,7 @@ public struct BookExploreService: Sendable {
     private let webViewExecutor: (any SourceWebViewRequestExecuting)?
 
     public init(
-        transport: any HTTPTransport = URLSessionHTTPTransport(),
+        transport: any HTTPTransport = URLSessionHTTPTransport.shared,
         urlBuilder: LegadoURLBuilder = .init(),
         engine: RuleEngine = .init(),
         networkPolicy: SourceNetworkPolicy = .shared,
@@ -58,6 +58,20 @@ public struct BookExploreService: Sendable {
         kind: ExploreKind,
         page: Int = 1
     ) async -> SourceSearchOutcome {
+        // 同一页的列表规则与每本书的字段规则共用一次解析结果（见 HTMLDocumentScope）。
+        let started = LoadTiming.now()
+        let outcome = await HTMLDocumentScope.run {
+            await exploreInScope(source: source, kind: kind, page: page)
+        }
+        LoadTiming.log("发现", source: source.bookSourceName, since: started, detail: "\(outcome.books.count) 本")
+        return outcome
+    }
+
+    private func exploreInScope(
+        source: BookSource,
+        kind: ExploreKind,
+        page: Int
+    ) async -> SourceSearchOutcome {
         guard let template = kind.navigableURL else {
             return failure(source, code: "explore.url", message: "发现分类缺少 URL", rule: kind.title)
         }
@@ -66,12 +80,17 @@ public struct BookExploreService: Sendable {
             return failure(source, code: "explore.configuration", message: "书源缺少发现列表规则", rule: template)
         }
         do {
-            let prepared = try urlBuilder.prepare(
-                template,
-                context: .init(page: page, source: source),
-                baseURL: URL(string: source.bookSourceUrl),
-                defaultHeaders: parseHeaders(source.header)
-            )
+            // URL 模板可能执行同步 JS（java.ajax 会阻塞线程），放到 GCD 线程上，不占协作线程池。
+            let urlBuilder = self.urlBuilder
+            let headers = parseHeaders(source.header)
+            let prepared = try await RuleExecutionWorker.run {
+                try urlBuilder.prepare(
+                    template,
+                    context: .init(page: page, source: source),
+                    baseURL: URL(string: source.bookSourceUrl),
+                    defaultHeaders: headers
+                )
+            }
             let timeout = min(max(Double(source.respondTime) / 1_000, 15), 180)
             let response = try await networkPolicy.execute(
                 prepared,
@@ -81,7 +100,8 @@ public struct BookExploreService: Sendable {
                 webViewExecutor: webViewExecutor
             )
             let body = response.decodedText
-            let root = response.decodedJSON
+            // 等同 response.decodedJSON，但不再把正文解码第二遍。
+            let root = try? JSONValue.decode(data: Data(body.utf8))
             var context = RuleExecutionContext(
                 variables: response.requestVariables,
                 baseURL: response.finalURL.absoluteString,

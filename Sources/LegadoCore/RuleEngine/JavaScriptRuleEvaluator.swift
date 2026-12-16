@@ -187,6 +187,38 @@ private final class JavaScriptRedirectBlocker: NSObject, URLSessionTaskDelegate,
     }
 }
 
+/// JSVirtualMachine 池：每次 JS 调用仍新建 JSContext（全局作用域隔离不变），但复用虚拟机。
+/// 一个虚拟机同一时刻只借给一个调用（不同调用用不同虚拟机才能真正并行）；最多保留 4 个空闲的。
+final class JavaScriptVirtualMachinePool: @unchecked Sendable {
+    static let shared = JavaScriptVirtualMachinePool()
+    private let lock = NSLock()
+    private var idle: [JSVirtualMachine] = []
+    private var uses: [ObjectIdentifier: Int] = [:]
+    private let maximumIdle = 4
+    /// 一个虚拟机累计执行这么多次后换新的，避免长期积累的堆碎片 / 未回收对象。
+    private let maximumUses = 500
+
+    func checkout() -> JSVirtualMachine {
+        lock.lock()
+        defer { lock.unlock() }
+        if let machine = idle.popLast() { return machine }
+        return JSVirtualMachine()
+    }
+
+    func checkin(_ machine: JSVirtualMachine) {
+        lock.lock()
+        defer { lock.unlock() }
+        let id = ObjectIdentifier(machine)
+        let count = (uses[id] ?? 0) + 1
+        guard count < maximumUses, idle.count < maximumIdle else {
+            uses[id] = nil
+            return
+        }
+        uses[id] = count
+        idle.append(machine)
+    }
+}
+
 public struct JavaScriptRuleEvaluator: Sendable {
     static let browserURLKey = "__legadoBrowserURL"
     static let browserTitleKey = "__legadoBrowserTitle"
@@ -272,8 +304,14 @@ public struct JavaScriptRuleEvaluator: Sendable {
         result: JSONValue,
         executionContext: RuleExecutionContext
     ) throws -> JavaScriptRuleResult {
-        try evaluate(script: script, result: result, executionContext: executionContext,
-                     virtualMachine: JSVirtualMachine(), stringifyResult: false)
+        // 每次调用仍是全新的 JSContext（全局变量互不影响），只复用底层的 JSVirtualMachine（堆），
+        // 省掉每段 JS 新建一整个虚拟机的开销。同一时刻一个虚拟机只借给一个调用。
+        let virtualMachine = JavaScriptVirtualMachinePool.shared.checkout()
+        defer { JavaScriptVirtualMachinePool.shared.checkin(virtualMachine) }
+        return try autoreleasepool {
+            try evaluate(script: script, result: result, executionContext: executionContext,
+                         virtualMachine: virtualMachine, stringifyResult: false)
+        }
     }
 
     /// A rule shares java.get/put storage, but each match gets fresh JS globals.
@@ -1363,14 +1401,35 @@ public struct JavaScriptRuleEvaluator: Sendable {
 
     static let maximumLibraryLength = 8 * 1_024 * 1_024
 
+    private struct UnboundedScanKey: Hashable, Sendable {
+        let script: String
+        let allowsEval: Bool
+    }
+
+    /// 扫描结果（命中的危险结构，空字符串表示通过）按脚本缓存：jsLib 动辄几百 KB，
+    /// 以前每段 JS 执行前都对整份 jsLib 做一次正则压缩扫描。
+    private static let unboundedScanCache = BoundedCache<UnboundedScanKey, String>(capacity: 256)
+
     private func rejectUnboundedExecution(_ script: String, allowsEval: Bool = false) throws {
+        let key = UnboundedScanKey(script: script, allowsEval: allowsEval)
+        let token: String
+        if let cached = Self.unboundedScanCache.value(for: key) {
+            token = cached
+        } else {
+            token = Self.unboundedToken(script, allowsEval: allowsEval) ?? ""
+            Self.unboundedScanCache.insert(token, for: key)
+        }
+        if !token.isEmpty {
+            throw RuleEngineError.resourceLimit(rule: script, detail: "JavaScript 包含未受控执行结构：\(token)")
+        }
+    }
+
+    private static func unboundedToken(_ script: String, allowsEval: Bool) -> String? {
         let compact = script.replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression).lowercased()
         let rejected = allowsEval
             ? ["while(true){}", "while(1){}", "for(;;){}"]
             : ["while(true)", "while(1)", "for(;;)", "eval(", "functionconstructor("]
-        if let token = rejected.first(where: compact.contains) {
-            throw RuleEngineError.resourceLimit(rule: script, detail: "JavaScript 包含未受控执行结构：\(token)")
-        }
+        return rejected.first(where: compact.contains)
     }
 
     private static func stringify(_ value: Any?) -> String {
@@ -1868,7 +1927,7 @@ public enum CoverDecodeScript {
     }
 
     private static func allMatches(_ pattern: String, in text: String) -> [[String]] {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        guard let regex = RegexCache.shared.optionalExpression(pattern) else { return [] }
         return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).map { match in
             (0..<match.numberOfRanges).map { index in
                 Range(match.range(at: index), in: text).map { String(text[$0]) } ?? ""

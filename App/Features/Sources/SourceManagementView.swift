@@ -24,7 +24,32 @@ struct SourceManagementView: View {
     @AppStorage("bookSourceSort") private var sortMode = "manual"
     @AppStorage("bookSourceSortDescending") private var sortDescending = false
 
+    /// 过滤 + 排序结果的缓存：body 里多处读取 filteredSources，书源多时每次都重算很慢；
+    /// 输入（书源列表版本、分组、搜索词、排序方式）不变就直接复用。
+    final class FilterCache {
+        struct Key: Equatable {
+            var revision: Int
+            var group: String?
+            var query: String
+            var sortMode: String
+            var descending: Bool
+        }
+        var key: Key?
+        var value: [BookSource] = []
+    }
+    @State private var filterCache = FilterCache()
+
     private var filteredSources: [BookSource] {
+        let key = FilterCache.Key(revision: library.sourcesRevision, group: selectedGroup, query: searchText,
+                                  sortMode: sortMode, descending: sortDescending)
+        if filterCache.key == key { return filterCache.value }
+        let value = computeFilteredSources()
+        filterCache.key = key
+        filterCache.value = value
+        return value
+    }
+
+    private func computeFilteredSources() -> [BookSource] {
         let filtered = library.sources.filter { source in
             let matchesGroup: Bool
             if let selectedGroup {

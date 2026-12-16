@@ -110,11 +110,31 @@ public final class ApplicationSettingsStore: @unchecked Sendable {
 
     public static let prefetchMigrationKey = "legado.applicationSettings.prefetchDefaultMigrated"
 
+    private let cacheLock = NSLock()
+    private var cachedData: Data?
+    private var cachedValue: ApplicationSettings?
+
+    /// 每个请求都会读设置；按 UserDefaults 里的原始字节缓存解码 + 校验结果，
+    /// 字节变了（保存、外部写入、迁移）就重新解码，语义与每次解码一致。
     public var settings: ApplicationSettings {
-        guard let data = defaults.data(forKey: Self.key),
-              let value = try? JSONDecoder().decode(ApplicationSettings.self, from: data),
+        guard let data = defaults.data(forKey: Self.key) else { return .init() }
+        cacheLock.lock()
+        if let cachedValue, cachedData == data {
+            cacheLock.unlock()
+            return cachedValue
+        }
+        cacheLock.unlock()
+        guard let value = try? JSONDecoder().decode(ApplicationSettings.self, from: data),
               let validated = try? value.validated() else { return .init() }
-        return migratePrefetchDefaultIfNeeded(validated)
+        let result = migratePrefetchDefaultIfNeeded(validated)
+        // 迁移会改写存储；只在没有改写时按这份字节缓存（改写后下次按新字节再缓存）。
+        if defaults.data(forKey: Self.key) == data {
+            cacheLock.lock()
+            cachedData = data
+            cachedValue = result
+            cacheLock.unlock()
+        }
+        return result
     }
 
     /// Moves the old default (1 chapter) to the new default exactly once.

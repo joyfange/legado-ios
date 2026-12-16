@@ -499,7 +499,7 @@ public struct JSONPathEvaluator: Sendable {
             }
             let flags = literal[literal.index(after: closing)...]
             let options: NSRegularExpression.Options = flags.contains("i") ? .caseInsensitive : []
-            let regex = try NSRegularExpression(pattern: pattern, options: options)
+            let regex = try RegexCache.shared.expression(pattern, options: options)
             let range = NSRange(lhs.stringValue.startIndex..., in: lhs.stringValue)
             return regex.firstMatch(in: lhs.stringValue, range: range) != nil
         }

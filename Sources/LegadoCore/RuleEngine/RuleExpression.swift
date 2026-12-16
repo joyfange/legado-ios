@@ -47,7 +47,23 @@ public struct RulePlan: Codable, Hashable, Sendable {
 public struct RuleExpressionParser: Sendable {
     public init() {}
 
+    private struct PlanKey: Hashable, Sendable {
+        let source: String
+        let inputLooksLikeJSON: Bool
+    }
+
+    /// 解析结果只取决于规则文本和 inputLooksLikeJSON，缓存后目录每章、每条规则不再重复拆分。
+    private static let planCache = BoundedCache<PlanKey, RulePlan>(capacity: 4_096)
+
     public func parse(_ source: String, inputLooksLikeJSON: Bool = false) throws -> RulePlan {
+        let key = PlanKey(source: source, inputLooksLikeJSON: inputLooksLikeJSON)
+        if let cached = Self.planCache.value(for: key) { return cached }
+        let plan = try parseUncached(source, inputLooksLikeJSON: inputLooksLikeJSON)
+        if source.utf16.count <= 16_384 { Self.planCache.insert(plan, for: key) }
+        return plan
+    }
+
+    func parseUncached(_ source: String, inputLooksLikeJSON: Bool = false) throws -> RulePlan {
         let normalized = source.trimmingCharacters(in: .newlines)
         guard !normalized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw RuleEngineError.malformedRule(rule: source, detail: "规则不能为空")

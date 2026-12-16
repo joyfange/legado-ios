@@ -3,10 +3,49 @@ import Foundation
 public struct BookDetailReport: Sendable {
     public var book: Book
     public var diagnostics: [RuleDiagnostic]
+    /// 详情页的原始响应（只在内存中传递，不进缓存）。目录地址就是详情页时，
+    /// 目录直接复用这份响应，不再把同一页请求第二遍。
+    public var detailPage: PrefetchedPage?
 
-    public init(book: Book, diagnostics: [RuleDiagnostic] = []) {
+    public init(book: Book, diagnostics: [RuleDiagnostic] = [], detailPage: PrefetchedPage? = nil) {
         self.book = book
         self.diagnostics = diagnostics
+        self.detailPage = detailPage
+    }
+}
+
+/// 已经取回的一页（详情页，或与详情并行预取的目录第一页）。
+public struct PrefetchedPage: Sendable {
+    public var requestURL: String
+    public var response: HTTPResponse
+
+    public init(requestURL: String, response: HTTPResponse) {
+        self.requestURL = requestURL
+        self.response = response
+    }
+
+    func matches(_ url: String) -> Bool {
+        url == requestURL || url == response.finalURL.absoluteString
+    }
+}
+
+/// 目录加载的可选项：可复用的已取回页面、第一页解析完的回调、分页并发宽度。
+public struct ChapterListLoadOptions: Sendable {
+    public var firstPages: [PrefetchedPage]
+    /// 目录有多页时，第一页解析完立即回调（章节已去重、编号；倒序目录不回调）。
+    /// 回调里的章节是最终目录的前缀，最终结果仍以返回值为准。
+    public var onFirstPage: (@Sendable ([BookChapter]) async -> Void)?
+    /// 已知的多个分页地址同时请求的数量上限（只并发网络请求，解析仍按顺序进行）。
+    public var concurrentPages: Int
+
+    public init(
+        firstPages: [PrefetchedPage] = [],
+        onFirstPage: (@Sendable ([BookChapter]) async -> Void)? = nil,
+        concurrentPages: Int = 4
+    ) {
+        self.firstPages = firstPages
+        self.onFirstPage = onFirstPage
+        self.concurrentPages = concurrentPages
     }
 }
 
@@ -53,7 +92,7 @@ public struct NetworkBookService: Sendable {
     private let snapshotRecorder: (any DifferentialSnapshotRecording)?
 
     public init(
-        transport: any HTTPTransport = URLSessionHTTPTransport(),
+        transport: any HTTPTransport = URLSessionHTTPTransport.shared,
         urlBuilder: LegadoURLBuilder = .init(),
         engine: RuleEngine = .init(),
         networkPolicy: SourceNetworkPolicy = .shared,
@@ -69,6 +108,16 @@ public struct NetworkBookService: Sendable {
     }
 
     public func loadDetail(searchBook: SearchBook, source: BookSource) async -> BookDetailReport {
+        let started = LoadTiming.now()
+        let report = await HTMLDocumentScope.run {
+            await loadDetailInScope(searchBook: searchBook, source: source)
+        }
+        LoadTiming.log("详情", source: source.bookSourceName, since: started,
+                       detail: report.diagnostics.isEmpty ? "" : "\(report.diagnostics.count) 条诊断")
+        return report
+    }
+
+    private func loadDetailInScope(searchBook: SearchBook, source: BookSource) async -> BookDetailReport {
         var book = Book(
             bookUrl: searchBook.bookURL,
             name: searchBook.name,
@@ -152,7 +201,10 @@ public struct NetworkBookService: Sendable {
                 ?? nonempty(book.tocUrl)
                 ?? response.finalURL.absoluteString
             book.variable = encodeVariables(execution.variables)
-            return .init(book: book, diagnostics: diagnostics)
+            let reusable = snapshotRecorder == nil && Self.isPlainURL(searchBook.bookURL)
+                ? PrefetchedPage(requestURL: searchBook.bookURL, response: response)
+                : nil
+            return .init(book: book, diagnostics: diagnostics, detailPage: reusable)
         } catch {
             return .init(book: book, diagnostics: [diagnostic(error, stage: "detail", rule: searchBook.bookURL)])
         }
@@ -162,6 +214,55 @@ public struct NetworkBookService: Sendable {
         book: Book,
         source: BookSource,
         maxPages: Int = 20
+    ) async -> ChapterListReport {
+        await loadChapters(book: book, source: source, maxPages: maxPages, options: .init())
+    }
+
+    public func loadChapters(
+        book: Book,
+        source: BookSource,
+        maxPages: Int,
+        options: ChapterListLoadOptions
+    ) async -> ChapterListReport {
+        let started = LoadTiming.now()
+        let report = await HTMLDocumentScope.run {
+            await loadChaptersInScope(book: book, source: source, maxPages: maxPages, options: options)
+        }
+        LoadTiming.log("目录", source: source.bookSourceName, since: started,
+                       detail: "\(report.chapters.count) 章 / \(report.pagesVisited) 页")
+        return report
+    }
+
+    /// 与详情并行预取目录第一页（只对不含模板 / JS / 请求选项的普通网址）。失败返回 nil，
+    /// 之后目录加载会照常重新请求。
+    public func prefetchPage(_ url: String, book: Book, source: BookSource) async -> PrefetchedPage? {
+        guard snapshotRecorder == nil, Self.isPlainURL(url) else { return nil }
+        guard let response = try? await request(
+            url,
+            source: source,
+            stage: .toc,
+            baseURL: URL(string: book.bookUrl),
+            context: .init(variables: decodeVariables(book.variable), source: source, book: book)
+        ) else { return nil }
+        return .init(requestURL: url, response: response)
+    }
+
+    /// 普通的绝对网址：不含 `{{ }}` 模板、JS、`@get`、`<1,2>` 页码模板和 `,{...}` 请求选项。
+    /// 这类请求与当时的变量无关，可以提前或并发发出，结果与按顺序请求相同。
+    static func isPlainURL(_ value: String) -> Bool {
+        let lower = value.lowercased()
+        guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { return false }
+        if value.contains("{{") || value.contains("<") || value.contains("@get") || lower.contains("js:") || lower.contains("<js") {
+            return false
+        }
+        return value.range(of: #",\s*\{"#, options: .regularExpression) == nil
+    }
+
+    private func loadChaptersInScope(
+        book: Book,
+        source: BookSource,
+        maxPages: Int,
+        options: ChapterListLoadOptions
     ) async -> ChapterListReport {
         guard let rules = source.ruleToc,
               var listRule = nonempty(rules.chapterList) else {
@@ -184,18 +285,54 @@ public struct NetworkBookService: Sendable {
             source: source,
             book: book
         )
+        let pageLimit = max(maxPages, 1)
+        // 已取回的页面：详情页 / 预取的第一页（只用于第一个请求）。
+        var reusable = options.firstPages
+        // 并发预取回来、尚未解析的分页。
+        var prefetched: [String: Result<HTTPResponse, Error>] = [:]
+        var firstPageReported = false
+        // 大目录里绝大多数章节的变量表与上一章相同：相同就复用同一份编码结果（字符串共享存储）。
+        var lastVariables: [String: String]?
+        var lastEncoded: String?
 
-        while let pageURL = queue.first, visited.count < max(maxPages, 1) {
+        while let pageURL = queue.first, visited.count < pageLimit {
             queue.removeFirst()
             guard requested.insert(pageURL).inserted else { continue }
             do {
-                let response = try await request(
-                    pageURL,
-                    source: source,
-                    stage: .toc,
-                    baseURL: URL(string: book.bookUrl),
-                    context: .init(variables: sharedContext.variables, source: source, book: book)
-                )
+                let response: HTTPResponse
+                if visited.isEmpty, let index = reusable.firstIndex(where: { $0.matches(pageURL) }) {
+                    response = reusable[index].response
+                    reusable.removeAll()
+                } else if let stored = prefetched.removeValue(forKey: pageURL) {
+                    response = try stored.get()
+                } else {
+                    let requestContext = URLTemplateContext(variables: sharedContext.variables, source: source, book: book)
+                    let width = min(max(options.concurrentPages, 1), 8)
+                    var batch: [String] = []
+                    if width > 1, Self.isPlainURL(pageURL) {
+                        for candidate in queue where batch.count < width - 1 {
+                            guard visited.count + 1 + batch.count < pageLimit else { break }
+                            if Self.isPlainURL(candidate), !requested.contains(candidate),
+                               prefetched[candidate] == nil, !batch.contains(candidate) {
+                                batch.append(candidate)
+                            }
+                        }
+                    }
+                    if batch.isEmpty {
+                        response = try await request(
+                            pageURL,
+                            source: source,
+                            stage: .toc,
+                            baseURL: URL(string: book.bookUrl),
+                            context: requestContext
+                        )
+                    } else {
+                        let fetched = await fetchConcurrently([pageURL] + batch, source: source, book: book, context: requestContext)
+                        for (url, result) in fetched where url != pageURL { prefetched[url] = result }
+                        guard let own = fetched[pageURL] else { throw CancellationError() }
+                        response = try own.get()
+                    }
+                }
                 let canonicalURL = response.finalURL.absoluteString
                 guard visited.insert(pageIdentity(pageURL, finalURL: canonicalURL)).inserted else { continue }
                 let document = PageDocument(response: response)
@@ -237,7 +374,14 @@ public struct NetworkBookService: Sendable {
                     chapter.isVip = truthy(vip.joinedString)
                     chapter.isPay = truthy(pay.joinedString)
                     chapter.tag = nonempty(info.joinedString)
-                    chapter.variable = encodeVariables(itemContext.variables)
+                    if let lastVariables, lastVariables == itemContext.variables {
+                        chapter.variable = lastEncoded
+                    } else {
+                        let encoded = encodeVariables(itemContext.variables)
+                        lastVariables = itemContext.variables
+                        lastEncoded = encoded
+                        chapter.variable = encoded
+                    }
                     chapters.append(chapter)
                 }
                 let next = await evaluate(rules.nextTocUrl, in: document, context: pageContext)
@@ -247,6 +391,12 @@ public struct NetworkBookService: Sendable {
                     let absolute = resolve(value, against: response.finalURL)
                     if !requested.contains(absolute), !queue.contains(absolute) { queue.append(absolute) }
                 }
+                if !firstPageReported, let onFirstPage = options.onFirstPage {
+                    firstPageReported = true
+                    if !reverse, !queue.isEmpty, visited.count < pageLimit, !chapters.isEmpty {
+                        await onFirstPage(Self.numberedUnique(chapters))
+                    }
+                }
             } catch is CancellationError {
                 diagnostics.append(diagnostic(code: "toc.cancelled", message: "目录加载已取消", rule: pageURL))
                 break
@@ -255,17 +405,51 @@ public struct NetworkBookService: Sendable {
             }
         }
 
-        if !queue.isEmpty, visited.count >= max(maxPages, 1) {
+        if !queue.isEmpty, visited.count >= pageLimit {
             diagnostics.append(diagnostic(code: "toc.page_limit", message: "目录超过分页上限，未能完整加载，请调整书源分页规则。", rule: firstURL))
         }
         if reverse { chapters.reverse() }
-        var unique = Set<String>()
-        chapters = chapters.filter { unique.insert($0.url).inserted }
-        for index in chapters.indices { chapters[index].index = index }
+        chapters = Self.numberedUnique(chapters)
         if chapters.isEmpty {
             diagnostics.append(diagnostic(code: "toc.empty", message: "目录规则未解析到章节", rule: listRule))
         }
         return .init(chapters: chapters, diagnostics: diagnostics, pagesVisited: visited.count)
+    }
+
+    /// 按地址去重（保留第一次出现）并重新编号。
+    static func numberedUnique(_ chapters: [BookChapter]) -> [BookChapter] {
+        var unique = Set<String>()
+        var result = chapters.filter { unique.insert($0.url).inserted }
+        for index in result.indices { result[index].index = index }
+        return result
+    }
+
+    /// 同时请求几页目录（只做网络请求，不解析），按网址返回结果。
+    private func fetchConcurrently(
+        _ urls: [String],
+        source: BookSource,
+        book: Book,
+        context: URLTemplateContext
+    ) async -> [String: Result<HTTPResponse, Error>] {
+        let baseURL = URL(string: book.bookUrl)
+        return await withTaskGroup(of: (String, Result<HTTPResponse, Error>).self) { group in
+            for url in urls {
+                group.addTask {
+                    // 子任务会继承 TaskLocal；网络请求不应碰到父任务的解析缓存。
+                    await HTMLDocumentScope.$current.withValue(nil) {
+                        do {
+                            let response = try await request(url, source: source, stage: .toc, baseURL: baseURL, context: context)
+                            return (url, .success(response))
+                        } catch {
+                            return (url, .failure(error))
+                        }
+                    }
+                }
+            }
+            var results: [String: Result<HTTPResponse, Error>] = [:]
+            for await (url, result) in group { results[url] = result }
+            return results
+        }
     }
 
     public func loadContent(
@@ -274,6 +458,23 @@ public struct NetworkBookService: Sendable {
         source: BookSource,
         nextChapterURL: String? = nil,
         maxPages: Int = 20
+    ) async -> ChapterContentReport {
+        let started = LoadTiming.now()
+        let report = await HTMLDocumentScope.run {
+            await loadContentInScope(book: book, chapter: chapter, source: source,
+                                     nextChapterURL: nextChapterURL, maxPages: maxPages)
+        }
+        LoadTiming.log("正文", source: source.bookSourceName, since: started,
+                       detail: "\(chapter.title) · \(report.content.count) 字 / \(report.pagesVisited) 页")
+        return report
+    }
+
+    private func loadContentInScope(
+        book: Book,
+        chapter: BookChapter,
+        source: BookSource,
+        nextChapterURL: String?,
+        maxPages: Int
     ) async -> ChapterContentReport {
         guard let rules = source.ruleContent,
               let contentRule = nonempty(rules.content) else {
@@ -400,12 +601,19 @@ public struct NetworkBookService: Sendable {
         baseURL: URL? = nil,
         context: URLTemplateContext? = nil
     ) async throws -> HTTPResponse {
-        let prepared = try urlBuilder.prepare(
-            value,
-            context: context ?? .init(source: source),
-            baseURL: baseURL ?? URL(string: source.bookSourceUrl),
-            defaultHeaders: try BookSourceHeaderResolver().resolve(source)
-        )
+        // 书源 header 与 URL 模板里的 `{{ }}` 可能执行同步 JS（含 java.ajax 的信号量等待），
+        // 放到 GCD 线程上执行，不占用 Swift 协作线程池（和搜索一致）。
+        let urlBuilder = self.urlBuilder
+        let templateContext = context ?? .init(source: source)
+        let resolvedBase = baseURL ?? URL(string: source.bookSourceUrl)
+        let prepared = try await RuleExecutionWorker.run {
+            try urlBuilder.prepare(
+                value,
+                context: templateContext,
+                baseURL: resolvedBase,
+                defaultHeaders: try BookSourceHeaderResolver().resolve(source)
+            )
+        }
         let timeout = min(max(Double(source.respondTime) / 1_000, 15), 180)
         return try await networkPolicy.execute(
             prepared,
@@ -492,12 +700,14 @@ public struct NetworkBookService: Sendable {
         var rawText: String?
 
         init(response: HTTPResponse) {
-            if let json = response.decodedJSON {
+            // 只解码一次正文（decodedJSON 内部会再解码一遍 decodedText）。
+            let text = response.decodedText
+            if let json = try? JSONValue.decode(data: Data(text.utf8)) {
                 value = json
                 isHTML = false
-                rawText = response.decodedText
+                rawText = text
             } else {
-                value = .string(response.decodedText)
+                value = .string(text)
                 isHTML = true
             }
             baseURL = response.finalURL.absoluteString

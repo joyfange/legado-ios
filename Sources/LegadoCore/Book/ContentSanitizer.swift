@@ -55,7 +55,7 @@ struct ChapterHTMLFormatter {
     /// - SVG comment cards drawn by sources (热评 / 本章说) become plain text.
     /// - Other images keep a line of their own.
     func format(_ html: String, baseURL: URL) -> String {
-        guard let expression = try? NSRegularExpression(pattern: #"(?i)<(comment|img)\b[^>]*?/?>"#) else {
+        guard let expression = RegexCache.shared.optionalExpression(#"(?i)<(comment|img)\b[^>]*?/?>"#) else {
             return MetadataTextSanitizer().clean(html) ?? ""
         }
         var protected = html
@@ -128,7 +128,7 @@ struct ChapterHTMLFormatter {
 
     /// 书源画的气泡用的颜色（描边或文字色）。纯黑是书源的默认值，交给阅读器按主题配色。
     static func svgColor(_ svg: String) -> String? {
-        guard let re = try? NSRegularExpression(pattern: #"(?:stroke|fill)\s*=\s*"(#[0-9a-fA-F]{6})""#),
+        guard let re = RegexCache.shared.optionalExpression(#"(?:stroke|fill)\s*=\s*"(#[0-9a-fA-F]{6})""#),
               let m = re.firstMatch(in: svg, range: NSRange(location: 0, length: (svg as NSString).length)) else { return nil }
         let hex = (svg as NSString).substring(with: m.range(at: 1)).uppercased()
         return hex == "#000000" ? nil : hex
@@ -177,7 +177,7 @@ struct ChapterHTMLFormatter {
 
     static func attribute(_ name: String, in tag: String) -> String? {
         let pattern = "\\b" + name + "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')"
-        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+        guard let re = RegexCache.shared.optionalExpression(pattern, options: [.caseInsensitive]),
               let m = re.firstMatch(in: tag, range: NSRange(location: 0, length: (tag as NSString).length)) else { return nil }
         for i in 1...2 where m.range(at: i).location != NSNotFound {
             return (tag as NSString).substring(with: m.range(at: i))
@@ -192,7 +192,7 @@ struct ChapterHTMLFormatter {
 
     static func urlInCall(_ call: String) -> String? {
         let pattern = "(?:startBrowser(?:Await)?|showBrowser|showReadingBrowser|startBrowserDp)\\(\\s*['\"]([^'\"]+)['\"]"
-        guard let re = try? NSRegularExpression(pattern: pattern),
+        guard let re = RegexCache.shared.optionalExpression(pattern),
               let m = re.firstMatch(in: call, range: NSRange(location: 0, length: (call as NSString).length)) else { return nil }
         return (call as NSString).substring(with: m.range(at: 1))
     }
@@ -212,7 +212,7 @@ struct ChapterHTMLFormatter {
         for key in ["style", "type", "click", "js", "onClick"] {
             for pattern in ["[\"']" + key + "[\"']\\s*:\\s*\"(.*?)\"(?:\\s*[,}])", "[\"']" + key + "[\"']\\s*:\\s*'([^']*)'"] {
                 guard out[key] == nil,
-                      let re = try? NSRegularExpression(pattern: pattern),
+                      let re = RegexCache.shared.optionalExpression(pattern),
                       let m = re.firstMatch(in: json, range: NSRange(location: 0, length: (json as NSString).length)),
                       m.range(at: 1).location != NSNotFound else { continue }
                 out[key] = (json as NSString).substring(with: m.range(at: 1))
@@ -235,7 +235,7 @@ struct ChapterHTMLFormatter {
     static func countFromClick(_ click: String?) -> Int? {
         guard let click, !click.isEmpty else { return nil }
         let pattern = "createSvg[0-9]*\\(\\s*['\"]([^'\"]*)['\"]\\s*,\\s*['\"]([^'\"]*)['\"]\\s*,\\s*(-?\\d+)\\s*,\\s*(\\d+)"
-        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+        guard let re = RegexCache.shared.optionalExpression(pattern, options: [.caseInsensitive]),
               let m = re.firstMatch(in: click, range: NSRange(location: 0, length: (click as NSString).length)),
               let r = Range(m.range(at: 4), in: click) else { return nil }
         return Int(click[r])
@@ -244,7 +244,7 @@ struct ChapterHTMLFormatter {
     static func showCmtCount(_ click: String?) -> Int? {
         guard let click, !click.isEmpty else { return nil }
         let pattern = "showCmt\\(\\s*['\"]?[^,'\")]*['\"]?\\s*,\\s*['\"]?[^,'\")]*['\"]?\\s*,\\s*['\"]?[^,'\")]*['\"]?\\s*,\\s*['\"]?(\\d+)['\"]?"
-        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+        guard let re = RegexCache.shared.optionalExpression(pattern, options: [.caseInsensitive]),
               let m = re.firstMatch(in: click, range: NSRange(location: 0, length: (click as NSString).length)),
               let r = Range(m.range(at: 1), in: click) else { return nil }
         return Int(click[r])
@@ -276,7 +276,7 @@ struct ChapterHTMLFormatter {
 
     static func svgTexts(_ svg: String) -> [String] {
         let flat = svg.replacingOccurrences(of: "</?tspan\\b[^>]*>", with: "", options: [.regularExpression, .caseInsensitive])
-        guard let re = try? NSRegularExpression(pattern: "<text\\b[^>]*>([^<]*)</text>", options: [.caseInsensitive]) else { return [] }
+        guard let re = RegexCache.shared.optionalExpression("<text\\b[^>]*>([^<]*)</text>", options: [.caseInsensitive]) else { return [] }
         let ns = flat as NSString
         return re.matches(in: flat, range: NSRange(location: 0, length: ns.length)).map {
             var t = ns.substring(with: $0.range(at: 1))

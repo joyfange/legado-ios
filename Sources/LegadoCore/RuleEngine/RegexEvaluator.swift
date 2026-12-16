@@ -35,7 +35,7 @@ public struct RegexEvaluator: Sendable {
         }
         let expression: NSRegularExpression
         do {
-            expression = try NSRegularExpression(pattern: pattern)
+            expression = try RegexCache.shared.expression(pattern)
         } catch {
             throw RuleEngineError.malformedRule(rule: pattern, detail: error.localizedDescription)
         }
@@ -84,7 +84,7 @@ public struct RegexEvaluator: Sendable {
         }
         let expression: NSRegularExpression
         do {
-            expression = try NSRegularExpression(pattern: pattern)
+            expression = try RegexCache.shared.expression(pattern)
         } catch {
             if firstOnly { return replacement }
             return input.replacingOccurrences(of: pattern, with: replacement)
@@ -136,7 +136,7 @@ public struct RegexEvaluator: Sendable {
             throw RuleEngineError.resourceLimit(rule: pattern, detail: "正则超过资源限制或包含高风险嵌套量词")
         }
         let expression: NSRegularExpression
-        do { expression = try NSRegularExpression(pattern: pattern) }
+        do { expression = try RegexCache.shared.expression(pattern) }
         catch { throw RuleEngineError.malformedRule(rule: pattern, detail: error.localizedDescription) }
         let milliseconds = timeoutMilliseconds <= 0 ? 3_000 : min(timeoutMilliseconds, 60_000)
         let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(milliseconds) * 1_000_000
@@ -184,13 +184,17 @@ public struct RegexEvaluator: Sendable {
     }
 
     private func hasObviousNestedQuantifier(_ pattern: String) -> Bool {
+        RegexCache.shared.flag("nestedQuantifier", pattern: pattern) { Self.computeObviousNestedQuantifier(pattern) }
+    }
+
+    private static func computeObviousNestedQuantifier(_ pattern: String) -> Bool {
         // Reject clear cases such as (a+)+ and (\w*)*. A '+' inside a character
         // class/escape is not a quantifier, and bounded or delimited repeated
         // groups are not proof of catastrophic backtracking. Other expressions
         // remain protected by enumerateMatches' progress/deadline checks.
         let atom = #"^(?:\?:)?(?:\\[dDsSwW]|\\[^pPkKgG0-9]|\[(?:\\.|[^\]\\])*\]|[^\[\]()\\?*+{}|^$])(?:[+*]|\{[0-9]+,\})\??$"#
-        guard let repeatedAtom = try? NSRegularExpression(pattern: atom),
-              let unbounded = try? NSRegularExpression(pattern: #"^(?:[+*]|\{[0-9]+,\})(?!\+)"#) else { return false }
+        guard let repeatedAtom = RegexCache.shared.optionalExpression(atom),
+              let unbounded = RegexCache.shared.optionalExpression(#"^(?:[+*]|\{[0-9]+,\})(?!\+)"#) else { return false }
         var groups: [String.Index] = []
         var classDepth = 0
         var escaped = false
@@ -210,5 +214,162 @@ public struct RegexEvaluator: Sendable {
             }
         }
         return false
+    }
+}
+
+/// 编译失败时抛出的错误：保留 NSRegularExpression 原始的错误描述，
+/// 调用方取 `localizedDescription` 与直接编译时一致。
+public struct RegexCompileError: LocalizedError, Sendable {
+    public let message: String
+    public var errorDescription: String? { message }
+}
+
+/// 进程级正则编译缓存（带锁的 LRU）。
+///
+/// 规则引擎、净化规则、URL 模板里的正则大多是同一批模式反复使用（目录 2000 章 × 每章多条规则），
+/// 每次 `NSRegularExpression(pattern:)` 都重新编译。NSRegularExpression 本身不可变、可跨线程使用，
+/// 所以按 (pattern, options) 缓存编译结果；编译失败也缓存错误描述，避免反复编译坏规则。
+/// 容量有上限，满了按最近使用时间淘汰最旧的 1/4（不是整体清空），常用的几百条净化规则不会被挤掉。
+public final class RegexCache: @unchecked Sendable {
+    public static let shared = RegexCache()
+
+    private struct Key: Hashable {
+        let pattern: String
+        let options: UInt
+    }
+
+    private struct Entry {
+        let expression: NSRegularExpression?
+        let error: String?
+        var tick: UInt64
+    }
+
+    private let lock = NSLock()
+    private var entries: [Key: Entry] = [:]
+    private var flags: [String: (value: Bool, tick: UInt64)] = [:]
+    private var tick: UInt64 = 0
+    public let capacity: Int
+
+    public init(capacity: Int = 1_024) {
+        self.capacity = max(8, capacity)
+    }
+
+    /// 已缓存的编译结果数（测试用）。
+    public var count: Int {
+        lock.lock(); defer { lock.unlock() }
+        return entries.count
+    }
+
+    public func removeAll() {
+        lock.lock(); defer { lock.unlock() }
+        entries.removeAll()
+        flags.removeAll()
+    }
+
+    /// 取（或编译并缓存）一个正则。编译失败时抛出 `RegexCompileError`，描述与原始错误相同。
+    public func expression(_ pattern: String, options: NSRegularExpression.Options = []) throws -> NSRegularExpression {
+        let key = Key(pattern: pattern, options: options.rawValue)
+        lock.lock()
+        tick &+= 1
+        if var entry = entries[key] {
+            entry.tick = tick
+            entries[key] = entry
+            lock.unlock()
+            if let expression = entry.expression { return expression }
+            throw RegexCompileError(message: entry.error ?? "正则表达式无效")
+        }
+        lock.unlock()
+
+        // 编译放在锁外：长模式编译较慢，不阻塞其他线程取缓存。
+        let compiled: NSRegularExpression?
+        let failure: String?
+        do {
+            compiled = try NSRegularExpression(pattern: pattern, options: options)
+            failure = nil
+        } catch {
+            compiled = nil
+            failure = error.localizedDescription
+        }
+
+        lock.lock()
+        tick &+= 1
+        entries[key] = Entry(expression: compiled, error: failure, tick: tick)
+        if entries.count > capacity { evictOldest() }
+        lock.unlock()
+
+        if let compiled { return compiled }
+        throw RegexCompileError(message: failure ?? "正则表达式无效")
+    }
+
+    /// 与 `try? NSRegularExpression(...)` 等价的便捷写法。
+    public func optionalExpression(_ pattern: String, options: NSRegularExpression.Options = []) -> NSRegularExpression? {
+        try? expression(pattern, options: options)
+    }
+
+    /// 缓存一个只依赖 pattern 的布尔判断（例如“是否含高风险嵌套量词”）。
+    func flag(_ name: String, pattern: String, compute: () -> Bool) -> Bool {
+        let key = name + "\u{1F}" + pattern
+        lock.lock()
+        tick &+= 1
+        if let cached = flags[key] {
+            flags[key] = (cached.value, tick)
+            lock.unlock()
+            return cached.value
+        }
+        lock.unlock()
+        let value = compute()
+        lock.lock()
+        tick &+= 1
+        flags[key] = (value, tick)
+        if flags.count > capacity {
+            let drop = flags.sorted { $0.value.tick < $1.value.tick }.prefix(flags.count - capacity * 3 / 4)
+            for item in drop { flags[item.key] = nil }
+        }
+        lock.unlock()
+        return value
+    }
+
+    /// 调用方已持锁。
+    private func evictOldest() {
+        let target = capacity * 3 / 4
+        let drop = entries.sorted { $0.value.tick < $1.value.tick }.prefix(max(0, entries.count - target))
+        for item in drop { entries[item.key] = nil }
+    }
+}
+
+/// 带锁的有界缓存（近似 LRU：满了淘汰最久未用的 1/4）。用于规则解析结果等纯函数结果的缓存。
+public final class BoundedCache<Key: Hashable & Sendable, Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [Key: (value: Value, tick: UInt64)] = [:]
+    private var tick: UInt64 = 0
+    public let capacity: Int
+
+    public init(capacity: Int) { self.capacity = max(8, capacity) }
+
+    public var count: Int {
+        lock.lock(); defer { lock.unlock() }
+        return storage.count
+    }
+
+    public func value(for key: Key) -> Value? {
+        lock.lock(); defer { lock.unlock() }
+        guard let entry = storage[key] else { return nil }
+        tick &+= 1
+        storage[key] = (entry.value, tick)
+        return entry.value
+    }
+
+    public func insert(_ value: Value, for key: Key) {
+        lock.lock(); defer { lock.unlock() }
+        tick &+= 1
+        storage[key] = (value, tick)
+        guard storage.count > capacity else { return }
+        let drop = storage.sorted { $0.value.tick < $1.value.tick }.prefix(storage.count - capacity * 3 / 4)
+        for item in drop { storage[item.key] = nil }
+    }
+
+    public func removeAll() {
+        lock.lock(); defer { lock.unlock() }
+        storage.removeAll()
     }
 }

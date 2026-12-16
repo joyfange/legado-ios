@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(os)
+import os
+#endif
 
 public struct DiagnosticLogEntry: Codable, Identifiable, Sendable {
     public enum Level: String, Codable, CaseIterable, Sendable { case info, warning, error }
@@ -99,5 +102,33 @@ public final class DiagnosticLog: @unchecked Sendable {
     private func persist() throws {
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(entries).write(to: fileURL, options: .atomic)
+    }
+}
+
+/// 书源加载各阶段（搜索 / 发现 / 详情 / 目录 / 正文）的耗时记录。
+///
+/// - 打开「设置 → 记录日志」后，每个阶段结束时在诊断日志里记一条「耗时」分类的记录
+///   （如 `目录 · 某书源 · 1234 ms · 2000 章 / 3 页`），可在 App 的日志页查看或导出。
+/// - 同时发出 os_signpost 事件（subsystem `io.legado.ios`，category `SourceLoading`），
+///   连接 Xcode Instruments 的 os_signpost / Points of Interest 即可在时间线上看到。
+public enum LoadTiming {
+    #if canImport(os)
+    nonisolated(unsafe) private static let signpostLog = OSLog(subsystem: "io.legado.ios", category: "SourceLoading")
+    #endif
+
+    public static func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+
+    public static func milliseconds(since start: UInt64) -> Int {
+        Int((DispatchTime.now().uptimeNanoseconds &- start) / 1_000_000)
+    }
+
+    public static func log(_ stage: String, source: String, since start: UInt64, detail: String = "") {
+        let elapsed = milliseconds(since: start)
+        let suffix = detail.isEmpty ? "" : " · \(detail)"
+        #if canImport(os)
+        let message = "\(stage) · \(source) · \(elapsed) ms\(suffix)" as NSString
+        os_signpost(.event, log: signpostLog, name: "SourceLoading", "%{public}@", message)
+        #endif
+        DiagnosticLog.shared.record(.info, category: "耗时", message: "\(stage) · \(source) · \(elapsed) ms\(suffix)")
     }
 }
